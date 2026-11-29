@@ -450,6 +450,14 @@ class MemoryStoreClient:
         )
         return validate_presence_surface_permission(response, owner_id=owner_id, surface=surface)
 
+    async def list_delivered_suggestions(self, *, owner_id: str) -> dict[str, Any]:
+        if not isinstance(owner_id, str) or not owner_id.strip() or len(owner_id) > 120:
+            raise ValueError("suggestions_request_invalid")
+        return await self._get(
+            "/v1/proactive/suggestions",
+            params={"owner_id": owner_id, "delivery_status": "delivered"},
+        )
+
     async def get_proactive_preferences(self, *, owner_id: str) -> dict[str, Any]:
         if not isinstance(owner_id, str) or not owner_id.strip() or len(owner_id) > 120:
             raise ValueError("proactive_preferences_request_invalid")

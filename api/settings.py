@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     detailed_dependency_timing_enabled: bool = Field(
         default=False, alias="DETAILED_DEPENDENCY_TIMING_ENABLED",
     )
+    read_max_rounds: int = Field(default=3, alias="READ_MAX_ROUNDS", ge=1, le=3)
+    read_max_calls: int = Field(default=5, alias="READ_MAX_CALLS", ge=1, le=5)
+    read_max_inferences: int = Field(default=4, alias="READ_MAX_INFERENCES", ge=1, le=4)
     enable_runtime_overlays: bool = Field(default=False, alias="ENABLE_RUNTIME_OVERLAYS")
     progressive_feedback_enabled: bool = Field(
         default=False, alias="PROGRESSIVE_FEEDBACK_ENABLED",

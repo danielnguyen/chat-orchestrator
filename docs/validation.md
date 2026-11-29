@@ -491,3 +491,69 @@ Keep the transcript private and record the deployed revisions and bounded
 outcome. This procedure does not authorize worker inference, release, deployment,
 or operational-host access. Run the existing API suite and composed CI before
 merge; the live check is a later owner-run acceptance step.
+
+## Model-directed personal reads
+
+Tool-capable routes (`tools: true` in the existing model registry) offer fixed
+`search_personal_sources` and `read_recent_notifications` operations. DSA still
+requires its existing service configuration, but ordinary requests do not need
+`external_context`. Explicit opted-in evidence requests retain their existing route.
+No inference classifier or keyword router chooses these reads. Ordinary dialogue
+that does not select a tool still makes one answer call.
+
+Reads require the admitted owner/thread, a recognized surface, durable BMS
+`conversation_context_allowed`, and the existing provider and retrieval permission
+checks. Recognition follows the current #263 known-surface policy, including G2;
+unknown surfaces and denied conversations receive no ordinary read descriptors.
+Requests with mandatory persona containment also receive no ordinary read descriptors,
+and the executor rejects reads carrying a containment policy before calling either
+service. These APIs cannot enforce the full domain, artifact and relationship scope;
+source tags and notification delivery do not establish containment permission.
+Normal BMS retrieval continues to use its existing mandatory policy.
+CR action capabilities retain their existing authorization and confirmation flow.
+The two ordinary handlers never accept an owner, URL, HTTP method or action from
+the model. DSA inventory constrains searches to enabled, ready, read-only sources
+at low/medium sensitivity; local-only requests cannot call DSA. Provider restrictions
+are checked again after fallback before tool execution.
+
+Notification recall uses `GET /v1/proactive/suggestions` with server-derived owner
+and `delivery_status=delivered`. CO also checks owner, delivery timestamp (past seven
+days), and source references, returning at most five pages. It projects git and
+portfolio factual fields; it excludes unrestricted evidence, matched message content,
+delivery errors, credentials and generation traces. Empty results do not prove that
+no notification was ever delivered. Other source types are currently omitted.
+
+`READ_MAX_ROUNDS`, `READ_MAX_CALLS`, and `READ_MAX_INFERENCES` default to 3, 5, and 4;
+they can be lowered to 1 but cannot exceed those ceilings. Inference accounting
+includes the existing primary/fallback attempts. Invalid and duplicate calls consume
+the call budget; normalized repeated tool+arguments never execute twice. Follow-up
+calls have no transport retry/fallback, and the last inference receives no tools.
+All follow-ups retain the conversation and tool-result protocol, within the existing
+input budget. Tool content is explicitly untrusted and cannot select action handlers.
+
+Run `pytest api/tests` for client protocol, orchestration, privacy, action and replay
+regressions. `bash scripts/composed_smoke.sh` needs its documented disposable sibling
+checkouts; the existing composed GitHub workflow supplies them. Mock provider tests
+demonstrate protocol and boundaries, not live model quality or source availability.
+
+For the existing Loki CO container stream, retain its deployed stream selector and
+append this LogQL filter (replace the illustrative selector if its label differs):
+
+```logql
+{container="chat-orchestrator"} |= "ordinary_read component=chat-orchestrator" | logfmt
+```
+
+Filter `reason_code` for `duplicate_blocked`, `budget_exhausted`, `tool_failure`,
+`tool_denied`, `malformed_call`, `prompt_budget_exhausted` or `provider_failure`.
+Events include request ID, a fixed registered tool name (or `unregistered`), round
+and call counts; queries, arguments, results and exceptions are not logged.
+
+After owner-controlled release gates, use an authorized Telegram and G2 session to
+ask about an actually delivered fresh synthetic git/portfolio page, then ask a
+paraphrase in a fresh conversation. Verify delivery in BMS, the answer's triggering
+facts and source references, canonical response persistence, and correlated CO/BMS
+requests in Grafana. The historical suggestion
+`9adf7797-0f55-44d6-bbd6-1c003292b5d8` is usable only within the seven-day window.
+Also exercise DSA with actual configured sources and check ordinary jokes produce
+no DSA requests. Live inference requires the separately agreed owner budget;
+independent exact-head review and live owner acceptance remain distinct gates.
