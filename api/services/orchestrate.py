@@ -13647,6 +13647,9 @@ async def orchestrate_chat(
             and resolve_privacy_surface(effective_payload) != "unknown_surface"
             and not privacy_prompt_suppressed
             and not suppression_reason and not dependency_failure_reason
+            # These read APIs cannot enforce mandatory domain/relationship containment.
+            and not persona_containment_enabled
+            and mandatory_policy.containment_policy is None
             and _classifier_cloud_allowed(
                 provider=selected_provider, local_only=local_only,
                 routing_policy=routing_policy, effective_payload=effective_payload,
@@ -14032,6 +14035,7 @@ async def orchestrate_chat(
                     name=name, arguments=arguments, owner_id=payload["owner_id"],
                     request_id=request_id, dsa=dsa, memory_store=memory_store,
                     local_only=local_only,
+                    containment_policy=mandatory_policy.containment_policy,
                 )
 
             async def infer_read(read_messages, next_tools):

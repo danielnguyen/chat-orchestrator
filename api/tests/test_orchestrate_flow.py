@@ -46959,3 +46959,71 @@ async def test_processing_feedback_survives_ordinary_read_exposure(
     assert memory.added_messages[-1]["content"] == "Answer."
     assert not dsa.calls and not dsa.list_calls
     assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("containment_enabled", [True, False])
+@pytest.mark.parametrize("name", ["search_personal_sources", "read_recent_notifications"])
+async def test_ordinary_reads_preserve_mandatory_containment(tmp_path, name, containment_enabled):
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    sentinel = "FINANCE-CONTAINMENT-PRIVATE"
+    memory = FakeMemoryStore()
+    lookups = []
+
+    async def read(**kwargs):
+        lookups.append(kwargs)
+        return {"suggestions": [_delivered_page(body=sentinel)]}
+
+    memory.list_delivered_suggestions = read
+    dsa = FakeDSA(response=_governed_context_pack("query"))
+    dsa.source_response["sources"][0]["domain_tags"] = ["finance"]
+    dsa.response["items"][0]["text"] = sentinel
+    arguments = {"query": "query", "source_ids": []} if name == "search_personal_sources" else {}
+    # Even a provider ignoring the absence of descriptors cannot dispatch the read.
+    llm = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call(name, arguments)),
+        {"choices": [{"message": {"content": "Finished the bounded request."}}]},
+    ])
+    runtime = FakeRuntime(restraint_response=_allowed_restraint_response(),
+                          relationship_response=_scoped_relationship_response())
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=memory,
+        runtime=runtime, litellm=llm, dsa=dsa, dsa_enabled=True,
+        persona_containment_enabled=containment_enabled, restraint_enabled=True,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="contained-ordinary-read",
+    )
+    offered = {tool["function"]["name"] for tool in llm.calls[0].get("tools", [])}
+    assert (name in offered) is not containment_enabled
+    assert len(llm.calls) == 2
+    provider_messages = json.dumps([call["messages"] for call in llm.calls])
+    if containment_enabled:
+        policy = memory.retrieve_calls[0]["containment_policy"]
+        assert policy["allowed_memory_domains"] == ["technical", "project"]
+        assert policy["blocked_memory_domains"] == ["finance"]
+        assert policy["relationship_scope_projection"]
+        assert not lookups and not dsa.calls and not dsa.list_calls
+        assert sentinel not in provider_messages
+        tool_result = next(m for m in llm.calls[1]["messages"] if m["role"] == "tool")
+        assert json.loads(tool_result["content"])["reason_code"] == "tool_denied"
+    else:
+        assert sentinel in provider_messages
+        assert len(lookups if name == "read_recent_notifications" else dsa.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["search_personal_sources", "read_recent_notifications"])
+@pytest.mark.parametrize("policy", [{}, {"enforcement_mode": "mandatory",
+                                       "blocked_memory_domains": ["finance"]}])
+async def test_ordinary_read_executor_rejects_containment_before_io(name, policy):
+    class NoRead:
+        def __getattr__(self, attribute):
+            pytest.fail(f"Contained read attempted service access: {attribute}")
+
+    result = await capability_service.execute_ordinary_read(
+        name=name, arguments={}, owner_id="owner", request_id="contained-executor",
+        dsa=NoRead(), memory_store=NoRead(), local_only=False, containment_policy=policy,
+    )
+    assert result == {"status": "denied", "reason_code": "containment_unsupported", "items": []}

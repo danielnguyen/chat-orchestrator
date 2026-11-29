@@ -505,6 +505,11 @@ Reads require the admitted owner/thread, a recognized surface, durable BMS
 `conversation_context_allowed`, and the existing provider and retrieval permission
 checks. Recognition follows the current #263 known-surface policy, including G2;
 unknown surfaces and denied conversations receive no ordinary read descriptors.
+Requests with mandatory persona containment also receive no ordinary read descriptors,
+and the executor rejects reads carrying a containment policy before calling either
+service. These APIs cannot enforce the full domain, artifact and relationship scope;
+source tags and notification delivery do not establish containment permission.
+Normal BMS retrieval continues to use its existing mandatory policy.
 CR action capabilities retain their existing authorization and confirmation flow.
 The two ordinary handlers never accept an owner, URL, HTTP method or action from
 the model. DSA inventory constrains searches to enabled, ready, read-only sources

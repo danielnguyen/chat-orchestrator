@@ -2973,8 +2973,13 @@ def ordinary_read_arguments(name: str, raw: Any) -> dict[str, Any]:
 
 async def execute_ordinary_read(*, name: str, arguments: dict[str, Any],
                                 owner_id: str, request_id: str, dsa: Any,
-                                memory_store: Any, local_only: bool) -> dict[str, Any]:
+                                memory_store: Any, local_only: bool,
+                                containment_policy: dict[str, Any] | None = None) -> dict[str, Any]:
     """Server-owned read bindings; owner and endpoints never come from arguments."""
+    # Neither API can enforce the full mandatory memory/artifact/relationship scope.
+    # Source tags or delivery status cannot substitute for that request-level policy.
+    if containment_policy is not None:
+        return {"status": "denied", "reason_code": "containment_unsupported", "items": []}
     if name == "read_recent_notifications":
         response = await memory_store.list_delivered_suggestions(owner_id=owner_id)
         return project_delivered_suggestions(response, owner_id=owner_id)
