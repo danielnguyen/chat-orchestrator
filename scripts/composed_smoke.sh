@@ -8334,10 +8334,17 @@ PYCOMPAT
         and $p.response_shape.resolved_shape.spoken_output==$context.spoken_output
         and $p.response_shape.resolved_shape.active_task_mode==$context.active_task_mode' <<<"$trace" >/dev/null
     jq -e --arg scene "$scene" --argjson policies "$policies" '
-      [.calls[]|select(.kind=="chat")]|length==1 and (.[0]|.status=="ok" and .tool_count==0
+      [.calls[]|select(.kind=="chat")]|length==1 and (.[0]|.status=="ok"
+        and .tool_count==(.tool_names|length)
+        and ((.tool_names-["search_personal_sources","read_recent_notifications"])|length)==0
         and .scene_policy_match.scene_id==$scene
         and (($policies[]|select(.scene_id==$scene)|.content) as $content
           | any(.normalized_messages[]; .role=="system" and .content==$content)))' <<<"$calls" >/dev/null
+    jq -e '(.retrieval.prompt_assembly.ordinary_reads.call_count // 0)==0
+      and (.retrieval.prompt_assembly.capabilities.executor_call_count // 0)==0' <<<"$trace" >/dev/null
+    if [ "$tag" = unknown ]; then
+      jq -e '[.calls[]|select(.kind=="chat")]|all(.tool_count==0)' <<<"$calls" >/dev/null
+    fi
     if [ "$spoken" = true ]; then
       jq -e '.calls|any(.kind=="chat" and any(.normalized_messages[];
         .role=="system" and (.content|contains("Write for spoken delivery with plain, speakable text."))))' <<<"$calls" >/dev/null
@@ -8422,7 +8429,15 @@ assert_surface_lifecycle_turn() {
   jq -e '.calls | all(.kind|IN("chat","embedding","semantic_interpreter"))
     and (group_by(.kind)|all(length==1))' <<<"$calls" >/dev/null
   echo "Surface lifecycle turn: surface=$surface session=$status provider_counts=$(jq -c '[.calls[].kind]|group_by(.)|map({key:.[0],value:length})|from_entries' <<<"$calls")"
-  jq -e '[.calls[]|select(.kind=="chat")]|all(.tool_count==0)' <<<"$calls" >/dev/null
+  jq -e '[.calls[]|select(.kind=="chat")]|all(
+    .tool_count==(.tool_names|length)
+    and ((.tool_names-["search_personal_sources","read_recent_notifications"])|length)==0
+  )' <<<"$calls" >/dev/null
+  jq -e '(.retrieval.prompt_assembly.ordinary_reads.call_count // 0)==0
+    and (.retrieval.prompt_assembly.capabilities.executor_call_count // 0)==0' <<<"$trace" >/dev/null
+  if [ "$surface" = native_realtime_voice_fixture ]; then
+    jq -e '[.calls[]|select(.kind=="chat")]|all(.tool_count==0)' <<<"$calls" >/dev/null
+  fi
   jq -e '.action_events==0 and .confirmations==0' <<<"$(runtime_continuation_effect_counts "$owner" "$request")" >/dev/null
   assert_dsa_operation_counts "$(fetch_dsa_audit)" 0 0 0
 }

@@ -5313,13 +5313,19 @@ assert_ordinary_history_case() {
     [.calls[] | select(.kind == "chat")] as $answers
     | ($answers | length) == 1
     and $answers[0].model != "gpt-5-mini"
-    and $answers[0].tool_count == 0
+    and $answers[0].tool_count == ($answers[0].tool_names | length)
+    and (($answers[0].tool_names - ["search_personal_sources", "read_recent_notifications"]) | length) == 0
     and $answers[0].response_schema_name != "history_followup_classification"
     and any($answers[0].normalized_messages[]; .role == "user" and .content == $question)
     and all($answers[0].normalized_messages[].content;
       (contains("history_root_lineage") or contains("root_assistant_message_id")
        or contains("records_primary") or contains("google_sheets:")) | not)
   ' --arg question "$question"
+  # Offered ordinary reads must stay unexecuted for this context-only follow-up.
+  assert_jq "history.ordinary_followup.no_tool_execution" "$trace" '
+    (.retrieval.prompt_assembly.ordinary_reads.call_count // 0) == 0
+    and (.retrieval.prompt_assembly.capabilities.executor_call_count // 0) == 0
+  '
   assert_history_runtime_policy "$diagnostics" "$request_id" 1 ignored ignored
   assert_evidence_runtime_events "$diagnostics" "$request_id" 0 0 0 0
   assert_dsa_operation_counts "$audit" 0 0 0
