@@ -46869,3 +46869,93 @@ def test_ordinary_read_settings_reject_over_budget(setting, value):
         Settings(ORCH_API_KEY="test", MEMORY_STORE_BASE_URL="http://memory",
                  MEMORY_STORE_API_KEY="test", LITELLM_BASE_URL="http://provider",
                  **{setting: value})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["initial", "intermediate", "final"])
+@pytest.mark.parametrize("envelope", [None, [], {}, {"choices": None}, {"choices": []},
+                                      {"choices": [None]}, {"choices": [{"message": None}]}])
+async def test_ordinary_read_malformed_completion_envelopes_are_bounded(stage, envelope, caplog):
+    attempts, executions = [{}], []
+
+    async def execute(name, arguments):
+        executions.append(name)
+        return {"status": "ok", "items": []}
+
+    async def infer(messages, tools):
+        attempts.append({})
+        assert bool(tools) is (stage == "intermediate")
+        return envelope
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.chat_orchestrator.tools"):
+        result, trace, _ = await orchestrate_service._run_ordinary_reads(
+            completion=envelope if stage == "initial" else _ordinary_completion(
+                _ordinary_call("read_recent_notifications", {}),
+            ),
+            messages=[], tools=list(capability_service.ORDINARY_READ_TOOLS),
+            execute=execute, infer=infer, request_id="malformed-response",
+            model_calls=attempts, max_rounds=1 if stage == "final" else 3,
+            max_calls=5, max_inferences=4, input_budget=10000,
+        )
+    assert "couldn't complete" in result["choices"][0]["message"]["content"]
+    assert trace["reasons"][-1] == "malformed_call"
+    assert len(executions) == (0 if stage == "initial" else 1)
+    assert len(attempts) == (1 if stage == "initial" else 2)
+    assert "reason_code=malformed_call" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("envelope", [{"choices": [None]}, {"choices": [{"message": None}]}])
+async def test_ordinary_read_initial_malformed_completion_persists_safe_answer(tmp_path, envelope):
+    rules, models = _write_default_route_files(tmp_path)
+    memory, provider = FakeMemoryStore(), FakeLiteLLM(completion=envelope)
+    result = await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=memory,
+        runtime=FakeRuntime(), litellm=provider,
+        rules_path=str(rules), model_registry_path=str(models),
+        allow_manual_override=True, request_id="malformed-initial",
+    )
+    assert "couldn't complete" in result["answer"]
+    assert memory.added_messages[-1]["content"] == result["answer"]
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation_only", [False, True])
+@pytest.mark.parametrize("dsa_enabled", [False, True])
+async def test_processing_feedback_survives_ordinary_read_exposure(
+    tmp_path, monkeypatch, conversation_only, dsa_enabled,
+):
+    original = _write_default_route_files
+
+    def tool_routes(path):
+        rules, models = original(path)
+        models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                                   "    provider: cloud"))
+        return rules, models
+
+    monkeypatch.setattr(__import__(__name__), "_write_default_route_files", tool_routes)
+    runtime, memory, provider = (
+        _processing_feedback_runtime(), DurableWorkMemoryStore(), FakeLiteLLM(content="Answer."),
+    )
+    dsa, cues = FakeDSA(), []
+
+    def cue(value):
+        assert provider.calls == [] and memory.work["state"] == "running"
+        cues.append(value)
+
+    result, _, _, _ = await _run_timing_turn(
+        tmp_path, runtime=runtime, memory=memory, provider=provider,
+        payload=_processing_feedback_payload(), non_executing_conversation=conversation_only,
+        privacy_context_enabled=True, on_processing_eligible=cue,
+        dsa=dsa, dsa_enabled=dsa_enabled,
+    )
+    assert len(cues) == 1 and len(provider.calls) == 1
+    assert {tool["function"]["name"] for tool in provider.calls[0]["tools"]} == (
+        {"read_recent_notifications", "search_personal_sources"}
+        if dsa_enabled else {"read_recent_notifications"}
+    )
+    assert result["answer"] == "Answer." and memory.work["state"] == "completed"
+    assert memory.added_messages[-1]["content"] == "Answer."
+    assert not dsa.calls and not dsa.list_calls
+    assert runtime.capability_authority_calls == runtime.capability_flow_calls == []

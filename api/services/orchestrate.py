@@ -61,6 +61,7 @@ from services.capabilities import (
     CapabilityValidationError,
     ParsedCapabilityRequest,
     PendingActionContinuation,
+    _completion_message,
     authorize_and_execute_capability,
     capability_by_id,
     capability_follow_up_summary,
@@ -3656,8 +3657,7 @@ async def _run_ordinary_reads(
         )}}]}, trace, sources
 
     while True:
-        choices = completion.get("choices")
-        message = choices[0].get("message") if isinstance(choices, list) and choices else None
+        message = _completion_message(completion)
         if not isinstance(message, dict):
             return stop("malformed_call")
         calls = message.get("tool_calls")
@@ -3742,7 +3742,9 @@ async def _run_ordinary_reads(
         except Exception:
             return stop("provider_failure")
         if final:
-            message = (completion.get("choices") or [{}])[0].get("message", {})
+            message = _completion_message(completion)
+            if message is None:
+                return stop("malformed_call")
             if any(message.get(k) for k in ("tool_calls", "function_call", "capability_request")):
                 return stop("budget_exhausted")
             return completion, trace, sources
@@ -13736,7 +13738,9 @@ async def orchestrate_chat(
                     # Never move a policy call or enable a tool to produce this cue.
                     if (
                         (non_executing_conversation or not capability_registry_enabled)
-                        and not provider_tools
+                        # Fixed ordinary reads do not grant action authority or
+                        # change eligibility for this content-free processing cue.
+                        and not capability_descriptors
                         and response_action_mode == "shadow"
                         and interrupt_policy_mode == "off"
                         and payload.get("capability_confirmation") is None
@@ -14020,9 +14024,8 @@ async def orchestrate_chat(
                 )
                 raise
 
-        ordinary_read_used = _ordinary_read_completion(
-            (completion.get("choices") or [{}])[0].get("message")
-        )
+        initial_message = _completion_message(completion)
+        ordinary_read_used = initial_message is None or _ordinary_read_completion(initial_message)
         if ordinary_read_used:
             async def execute_read(name, arguments):
                 return await execute_ordinary_read(

@@ -1718,7 +1718,9 @@ def _normalize_relationship_context_arguments(arguments: dict[str, Any]) -> dict
     return {key: normalized[key] for key in sorted(normalized)}
 
 
-def _completion_message(completion: dict[str, Any]) -> dict[str, Any] | None:
+def _completion_message(completion: Any) -> dict[str, Any] | None:
+    if not isinstance(completion, dict):
+        return None
     choices = completion.get("choices")
     if not isinstance(choices, list) or not choices:
         return None
