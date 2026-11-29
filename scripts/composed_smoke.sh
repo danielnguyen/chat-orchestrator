@@ -7459,12 +7459,16 @@ scene_conversation_turn() {
         .included==false and .cognitive_runtime_compile_error=="companion_policy_unavailable"
         else .included==true and .scene_id==$scene and .scene_source==$source end)' <<<"$trace" >/dev/null
   jq -e --arg scene "$scene" --argjson policies "$SCENE_POLICIES" '
-    [.calls[]|select(.kind=="chat")] | length==1 and (.[0] | .status=="ok" and .tool_count==0
+    [.calls[]|select(.kind=="chat")] | length==1 and (.[0] | .status=="ok"
+      and .tool_count==(.tool_names|length)
+      and ((.tool_names-["search_personal_sources","read_recent_notifications"])|length)==0
       and .scene_policy_match.scene_id==$scene
       and (if $scene=="absent" then
         all(.normalized_messages[]; . as $message | all($policies[]|select(.content!=""); .content!=$message.content))
         else ($policies[]|select(.scene_id==$scene)|.content) as $policy
           | any(.normalized_messages[]; .role=="system" and .content==$policy) end))' <<<"$calls" >/dev/null
+  jq -e '(.retrieval.prompt_assembly.ordinary_reads.call_count // 0)==0
+    and (.retrieval.prompt_assembly.capabilities.executor_call_count // 0)==0' <<<"$trace" >/dev/null
   jq -e '[.calls[]|select(.kind=="chat")]|all(.sentinel_presence.scene_private==false)' <<<"$calls" >/dev/null
   case "$response|$trace|$calls" in *SCENE-OTHER-OWNER-PRIVATE*) return 1 ;; esac
   session="$(jq -er .retrieval.prompt_assembly.turn_state.runtime_session_id <<<"$trace")"
