@@ -1721,7 +1721,7 @@
                     }
                 },
                 "provider_attempt_count": 2,
-                "provider_tool_names": [["runtime_world_state_read"], []],
+                "provider_tool_names": [["runtime_world_state_read", "read_recent_notifications"], []],
                 "runtime_terminal_status": "completed"
             }
         },
@@ -1763,7 +1763,10 @@
                     }
                 },
                 "provider_attempt_count": 2,
-                "provider_tool_names": [["draft_local_message", "runtime_world_state_read"], []],
+                "provider_tool_names": [
+                    ["draft_local_message", "runtime_world_state_read", "read_recent_notifications"],
+                    []
+                ],
                 "runtime_terminal_status": "completed"
             }
         },

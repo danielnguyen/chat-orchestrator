@@ -22,6 +22,7 @@ models:
     cost_per_1k_tokens: 0
   chat_voice_openai:
     provider: cloud
+    tools: true
     structured_output: json_schema
     vision: false
     code: medium
@@ -30,6 +31,7 @@ models:
     cost_per_1k_tokens: 0.003
   chat_deep_openai:
     provider: cloud
+    tools: true
     structured_output: json_schema
     vision: false
     code: strong

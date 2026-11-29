@@ -732,3 +732,14 @@ async def test_reconciliation_validation_preserves_shared_client(managed_transpo
     responses.append({"interrupted_count": 0})
     assert await client.reconcile_interrupted_work() == {"interrupted_count": 0}
     assert len(calls) == 2 and len(constructions) == 1
+
+
+@pytest.mark.asyncio
+async def test_list_delivered_suggestions_contract(service):
+    client, responses, calls = service
+    responses.append({"suggestions": []})
+    assert await client.list_delivered_suggestions(owner_id="owner") == {"suggestions": []}
+    assert calls[0].method == "GET"
+    assert calls[0].url.path == "/v1/proactive/suggestions"
+    assert dict(calls[0].url.params) == {"owner_id": "owner", "delivery_status": "delivered"}
+    assert calls[0].headers["X-API-Key"] == "test-key"
