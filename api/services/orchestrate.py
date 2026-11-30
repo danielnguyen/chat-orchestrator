@@ -3709,6 +3709,11 @@ async def _run_ordinary_reads(
                                 result = await execute(name, arguments)
                                 if result.get("status") != "ok":
                                     reason = "tool_denied"
+                                else:
+                                    ordinary_read_log(
+                                        request_id, name, trace["round_count"],
+                                        trace["call_count"], "executed",
+                                    )
                             except Exception:
                                 reason = "tool_failure"
             if reason:
@@ -13638,29 +13643,61 @@ async def orchestrate_chat(
         )
         read_tools = []
         read_sources = []
-        # The request has already passed authenticated owner/thread admission. These
-        # reads use its durable surface permission, not per-capability CR grants.
-        read_eligible = (
-            not evidence_provider_call and not external_context_enabled
-            and pending_continuation is None and read_max_inferences >= 2
-            and surface_permission.get("conversation_context_allowed") is True
-            and resolve_privacy_surface(effective_payload) != "unknown_surface"
-            and not privacy_prompt_suppressed
-            and not suppression_reason and not dependency_failure_reason
-            # These read APIs cannot enforce mandatory domain/relationship containment.
-            and not persona_containment_enabled
-            and mandatory_policy.containment_policy is None
-            and _classifier_cloud_allowed(
+        # Only ordinary reads default to allowed for a validated absent BMS row.
+        # Presence, ambient listening and memory permissions keep their own gates.
+        permission_status = surface_permission["surface_permission_status"]
+        read_permission_allowed = (
+            permission_status == "unconfigured"
+            or surface_permission["conversation_context_allowed"] is True
+        )
+        read_unavailable_reason = next((reason for blocked, reason in (
+            (not evidence_provider_allowed, "provider_not_called"),
+            (evidence_provider_call, "evidence_route"),
+            (external_context_enabled, "external_context"),
+            (pending_continuation is not None, "pending_continuation"),
+            (read_max_inferences < 2, "inference_budget"),
+            (permission_status == "unavailable", "surface_permission_unavailable"),
+            (not read_permission_allowed, "surface_context_denied"),
+            (resolve_privacy_surface(effective_payload) == "unknown_surface", "unknown_surface"),
+            (privacy_prompt_suppressed, "privacy_suppressed"),
+            (bool(suppression_reason), "retrieval_suppressed"),
+            (bool(dependency_failure_reason), "dependency_failure"),
+            # These APIs cannot enforce mandatory domain/relationship containment.
+            (persona_containment_enabled or mandatory_policy.containment_policy is not None,
+             "mandatory_containment"),
+            (not _classifier_cloud_allowed(
                 provider=selected_provider, local_only=local_only,
                 routing_policy=routing_policy, effective_payload=effective_payload,
-            )
-            and registry.get(selected_model, {}).get("tools") is True
-        )
-        if read_eligible:
+            ), "provider_restricted"),
+            (registry.get(selected_model, {}).get("tools") is not True, "model_unsupported"),
+        ) if blocked), None)
+        if read_unavailable_reason is None:
             read_tools = [tool for tool in ORDINARY_READ_TOOLS
                           if tool["function"]["name"] != "search_personal_sources"
                           or (dsa_enabled and dsa is not None and not local_only)]
             provider_tools = [*provider_tools, *read_tools]
+        read_exposure = {
+            "offered_count": len(read_tools),
+            "offered_names": [tool["function"]["name"] for tool in read_tools],
+            "surface_permission_status": permission_status,
+            "reason_code": read_unavailable_reason or (
+                "unconfigured_allowed" if permission_status == "unconfigured"
+                else "configured_allowed"
+            ),
+            "source_search_reason": read_unavailable_reason or (
+                "local_only" if local_only else "dependency_unavailable"
+                if not dsa_enabled or dsa is None else "offered"
+            ),
+        }
+        prompt.trace["ordinary_read_exposure"] = read_exposure
+        logging.getLogger("uvicorn.error.chat_orchestrator.tools").info(
+            "ordinary_read_exposure component=chat-orchestrator request_id=%s "
+            "offered_count=%d offered_names=%s surface_permission_status=%s "
+            "reason_code=%s source_search_reason=%s",
+            request_id, read_exposure["offered_count"],
+            ",".join(read_exposure["offered_names"]) or "none", permission_status,
+            read_exposure["reason_code"], read_exposure["source_search_reason"],
+        )
         provider_descriptor_fingerprint = (
             None
             if evidence_provider_call

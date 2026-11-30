@@ -501,9 +501,13 @@ requires its existing service configuration, but ordinary requests do not need
 No inference classifier or keyword router chooses these reads. Ordinary dialogue
 that does not select a tool still makes one answer call.
 
-Reads require the admitted owner/thread, a recognized surface, durable BMS
-`conversation_context_allowed`, and the existing provider and retrieval permission
-checks. Recognition follows the current #263 known-surface policy, including G2;
+Reads require the admitted owner/thread, a recognized surface, and the existing
+provider and retrieval permission checks. A validated BMS absent-row response
+(`configured=false`, all three permission flags false, both timestamps null) allows
+ordinary reads by default. A configured row still requires
+`conversation_context_allowed=true`. Malformed, mismatched-owner/surface or unavailable
+permission responses withhold tools. This does not grant presence, ambient listening,
+proactive push or memory permissions. Recognition follows the current #263 known-surface policy, including G2;
 unknown surfaces and denied conversations receive no ordinary read descriptors.
 Requests with mandatory persona containment also receive no ordinary read descriptors,
 and the executor rejects reads carrying a containment policy before calling either
@@ -543,6 +547,25 @@ append this LogQL filter (replace the illustrative selector if its label differs
 {container="chat-orchestrator"} |= "ordinary_read component=chat-orchestrator" | logfmt
 ```
 
+The same logger emits `ordinary_read_exposure` before the initial provider call.
+Its bounded `offered_count`, fixed `offered_names`, `surface_permission_status`,
+`reason_code` and `source_search_reason` are also persisted under
+`retrieval.prompt_assembly.ordinary_read_exposure`. This is separate from governed
+`capability_descriptor_count`. Filter exposure events with:
+
+```logql
+{container="chat-orchestrator"} |= "ordinary_read_exposure component=chat-orchestrator" | logfmt
+```
+
+`unconfigured_allowed` versus `configured_allowed` explains positive exposure;
+`surface_context_denied`, `surface_permission_unavailable`, `unknown_surface`,
+`model_unsupported`, `provider_restricted`, and `mandatory_containment` distinguish
+blocked cases. `source_search_reason=dependency_unavailable` explains why only
+notification recall is offered when DSA is absent. An offered tool with no execution
+event distinguishes model choice from an exposure failure. Successful read execution
+logs `reason_code=executed`; existing loop trace counters/reasons remain available.
+No query, result, owner, conversation, source ID or credential is added to these events.
+
 Filter `reason_code` for `duplicate_blocked`, `budget_exhausted`, `tool_failure`,
 `tool_denied`, `malformed_call`, `prompt_budget_exhausted` or `provider_failure`.
 Events include request ID, a fixed registered tool name (or `unregistered`), round
@@ -557,3 +580,21 @@ requests in Grafana. The historical suggestion
 Also exercise DSA with actual configured sources and check ordinary jokes produce
 no DSA requests. Live inference requires the separately agreed owner budget;
 independent exact-head review and live owner acceptance remain distinct gates.
+
+
+Issue #268 source and test evidence: G2 Gateway `16af4de93b3103b4d8489a43e12b87dcae0ec499`
+`src/routes/turn.ts` sends `surface=g2`, profile `mavis`, scene `companion`, private
+sensitivity, wearable-HUD context, and voice-transcribed input as `voice_mediated`
+with `spoken_output=false`. Its client sends JSON without feedback negotiation;
+conversation-only negotiation is tested separately, not assumed from `allow_deferred`.
+The checked-in CO default rule selects `chat_voice_openai`, whose registry entry
+supports tools. Issue #268 records that same route in all four failed live requests.
+The BMS no-row contract is `api/main.py` at
+`6a7b10dba8ab1b80dc90c807fa1ff70db5bfad58`.
+
+The regression uses these actual routing files, real LiteLLM/BMS/DSA clients with
+HTTP fixtures, both original questions and unfamiliar paraphrases, plus authenticated
+CO HTTP requests and canonical persistence. The fixtures explicitly choose tool calls;
+they prove eligibility and protocol execution, not actual model selection of a tool
+or deployed success. Owner-run acceptance after merge/deployment must still check the
+original notification and Jeep questions, unfamiliar paraphrases and ordinary chat.
