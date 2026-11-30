@@ -47027,3 +47027,218 @@ async def test_ordinary_read_executor_rejects_containment_before_io(name, policy
         dsa=NoRead(), memory_store=NoRead(), local_only=False, containment_policy=policy,
     )
     assert result == {"status": "denied", "reason_code": "containment_unsupported", "items": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["g2", "telegram"])
+@pytest.mark.parametrize("question,tool_name", [
+    ("what was the proactive notification about?", "read_recent_notifications"),
+    ("What occasioned the little update you sent earlier?", "read_recent_notifications"),
+    ("When did I last service the Jeep?", "search_personal_sources"),
+    ("Can you find the most recent workshop visit for my vehicle?", "search_personal_sources"),
+    ("Tell me a whimsical story", None),
+])
+@pytest.mark.parametrize("conversation_only", [False, True])
+async def test_unconfigured_reads_with_deployed_route_and_wire_contracts(
+    monkeypatch, caplog, surface, question, tool_name, conversation_only,
+):
+    from pathlib import Path
+
+    from clients.data_source_aggregator import DataSourceAggregatorClient
+    from clients.litellm import LiteLLMClient
+
+    requests = []
+    source = FakeDSA().source_response["sources"][0]
+    pack = _governed_context_pack(question)
+    pack["sources_used"] = [source["source_id"]]
+    pack["items"][0].update(source_id=source["source_id"], source_ref="service:record")
+    pack.pop("diagnostics")
+    answer = "Synthetic provider answer"
+
+    def handle(request):
+        requests.append(request)
+        if request.url.path == "/v1/presence/surface-permissions":
+            assert dict(request.url.params) == {"owner_id": "owner", "surface": surface}
+            # Exact BMS no-row response, not an affirmative permission fixture.
+            return httpx.Response(200, json={
+                "owner_id": "owner", "surface": surface, "configured": False,
+                "conversation_context_allowed": False, "proactive_presence_allowed": False,
+                "ambient_listening_allowed": False, "created_at": None, "updated_at": None,
+            })
+        if request.url.path == "/v1/proactive/suggestions":
+            assert dict(request.url.params) == {"owner_id": "owner", "delivery_status": "delivered"}
+            return httpx.Response(200, json={"suggestions": [_delivered_page()]})
+        if request.url.path == "/v1/sources":
+            return httpx.Response(200, json={"sources": [source]})
+        if request.url.path == "/v1/context-pack":
+            assert json.loads(request.content)["query"] == question
+            return httpx.Response(200, json=pack)
+        assert request.url.path == "/v1/chat/completions"
+        body = json.loads(request.content)
+        assert body["model"] == "chat_voice_openai"
+        results = [m for m in body["messages"] if m["role"] == "tool"]
+        if not results:
+            assert body["tool_choice"] == "auto"
+            assert {t["function"]["name"] for t in body["tools"]} == {
+                "search_personal_sources", "read_recent_notifications",
+            }
+            if tool_name:
+                args = {"query": question} if tool_name == "search_personal_sources" else {}
+                return httpx.Response(200, json=_ordinary_completion(
+                    _ordinary_call(tool_name, args),
+                ))
+        else:
+            result = json.loads(results[0]["content"])
+            assert "tool_denied" not in str(result)
+            assert ("observed_drift" if tool_name == "read_recent_notifications"
+                    else "service:record") in str(result)
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client_type(
+        **kwargs, transport=httpx.MockTransport(handle),
+    ))
+    memory = FakeMemoryStore()
+    bms = MemoryStoreClient("http://bms", "test-private-key")
+    await bms.open()
+    memory.get_presence_surface_permission = bms.get_presence_surface_permission
+    memory.list_delivered_suggestions = bms.list_delivered_suggestions
+    # G2 gateway src/routes/turn.ts: voice_transcribed ask, current turn only.
+    payload = _base_payload(
+        surface=surface, client_id="synthetic-client", requested_profile="mavis",
+        requested_scene="companion", allow_deferred=True, delivery_wait_ms=15000,
+        response_mode="normal", brief_type="general", interrupt_policy_mode="off",
+        messages=[{"role": "user", "content": question}],
+        surface_context={
+            "surface_type": "wearable_hud", "interaction_mode": "voice_mediated",
+            "spoken_output": False, "active_task_mode": True, "latency_preference": "low",
+            "verbosity_target": "short", "allows_expansion": False, "output_format": "plain_text",
+            "style_envelope": {"directness": "high", "warmth": "medium",
+                               "playfulness_budget": "none", "sentence_length": "short",
+                               "technical_density": "low", "formality_range": "casual",
+                               "repetition_sensitivity": "high"},
+        } if surface == "g2" else {"surface_category": "telegram_private"},
+    )
+    router = Path(__file__).resolve().parents[1] / "router"
+    try:
+        with caplog.at_level(logging.INFO):
+            out = await orchestrate_chat(
+                payload=payload, memory_store=memory, runtime=FakeRuntime(),
+                litellm=LiteLLMClient("http://provider"),
+                dsa=DataSourceAggregatorClient("http://dsa"), dsa_enabled=True,
+                rules_path=str(router / "rules.yaml"),
+                model_registry_path=str(router / "model_registry.yaml"), allow_manual_override=True,
+                request_id="wire-contract", non_executing_conversation=conversation_only,
+                privacy_context_enabled=True, evidence_acquisition_enabled=True,
+            )
+    finally:
+        await bms.close()
+    assert out["selected_model"] == "chat_voice_openai"
+    assert out["answer"] == memory.added_messages[-1]["content"] == answer
+    paths = [r.url.path for r in requests]
+    assert paths.count("/v1/chat/completions") == (2 if tool_name else 1)
+    assert paths.count("/v1/proactive/suggestions") == (tool_name == "read_recent_notifications")
+    assert paths.count("/v1/context-pack") == (tool_name == "search_personal_sources")
+    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
+    exposure = trace["ordinary_read_exposure"]
+    assert exposure == {
+        "offered_count": 2,
+        "offered_names": [t["function"]["name"] for t in capability_service.ORDINARY_READ_TOOLS],
+        "surface_permission_status": "unconfigured", "reason_code": "unconfigured_allowed",
+        "source_search_reason": "offered",
+    }
+    assert trace.get("ordinary_reads", {}).get("call_count", 0) == bool(tool_name)
+    events = "\n".join(r.getMessage() for r in caplog.records if "ordinary_read" in r.getMessage())
+    assert "offered_count=2" in events and "reason_code=unconfigured_allowed" in events
+    assert ("reason_code=executed" in events) == bool(tool_name)
+    for private in (question, answer, "test-private-key", "synthetic-client", "page-1", "event-1"):
+        assert private not in events
+        assert private not in json.dumps(exposure)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,reason", [
+    ("unconfigured", "unconfigured_allowed"), ("affirmative", "configured_allowed"),
+    ("denied", "surface_context_denied"), ("unavailable", "surface_permission_unavailable"),
+    ("malformed", "surface_permission_unavailable"),
+    ("wrong_owner", "surface_permission_unavailable"),
+    ("wrong_surface", "surface_permission_unavailable"),
+    ("timestamp", "surface_permission_unavailable"), ("flag", "surface_permission_unavailable"),
+    ("unknown", "unknown_surface"), ("unsupported", "model_unsupported"),
+    ("provider", "provider_restricted"), ("containment", "mandatory_containment"),
+    ("no_dsa", "unconfigured_allowed"),
+])
+async def test_unconfigured_read_exposure_reasons(tmp_path, caplog, case, reason):
+    rules, models = _write_default_route_files(tmp_path)
+    if case != "unsupported":
+        models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                                   "    provider: cloud"))
+    surface = "unknown_surface" if case == "unknown" else "g2"
+    memory, llm = FakeMemoryStore(), FakeLiteLLM()
+    permission = {
+        "owner_id": "owner", "surface": surface, "configured": False,
+        "conversation_context_allowed": False, "proactive_presence_allowed": False,
+        "ambient_listening_allowed": False, "created_at": None, "updated_at": None,
+    }
+    if case in {"affirmative", "denied"}:
+        permission.update(configured=True, conversation_context_allowed=case == "affirmative",
+                          created_at="2026-11-01T00:00:00Z", updated_at="2026-11-01T00:00:00Z")
+    if case == "malformed":
+        permission.pop("configured")
+    if case == "wrong_owner":
+        permission["owner_id"] = "private-other-owner"
+    if case == "wrong_surface":
+        permission["surface"] = "telegram"
+    if case == "timestamp":
+        permission["updated_at"] = "2026-11-01T00:00:00Z"
+    if case == "flag":
+        permission["conversation_context_allowed"] = True
+    if case == "unavailable":
+        memory.permission_error = RuntimeError("PRIVATE dependency failure")
+    memory.permission_response = permission
+    with caplog.at_level(logging.INFO):
+        await orchestrate_chat(
+            payload=_base_payload(surface=surface, surface_context=(
+                {"sensitivity_level": "highly_sensitive"} if case == "provider" else {})),
+            memory_store=memory, runtime=FakeRuntime(), litellm=llm,
+            dsa=FakeDSA(), dsa_enabled=case != "no_dsa",
+            rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+            request_id="exposure-negative", persona_containment_enabled=case == "containment",
+        )
+    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
+    exposure = trace["ordinary_read_exposure"]
+    assert exposure["reason_code"] == reason
+    expected = 1 if case == "no_dsa" else 2 if case in {"unconfigured", "affirmative"} else 0
+    assert exposure["offered_count"] == expected
+    assert len(llm.calls) == 1
+    assert len(llm.calls[0].get("tools", [])) == expected
+    if case == "no_dsa":
+        assert exposure["source_search_reason"] == "dependency_unavailable"
+    events = "\n".join(r.getMessage() for r in caplog.records if "ordinary_read" in r.getMessage())
+    assert f"reason_code={reason}" in events
+    assert f"offered_count={expected}" in events
+    assert "PRIVATE" not in events and "private-other-owner" not in events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["desktop", "mobile", "voice", "car", "notification", "web"])
+async def test_other_known_surfaces_offer_reads_without_rows(tmp_path, surface):
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    memory, llm = FakeMemoryStore(), FakeLiteLLM()
+    memory.permission_response = {
+        "owner_id": "owner", "surface": surface, "configured": False,
+        "conversation_context_allowed": False, "proactive_presence_allowed": False,
+        "ambient_listening_allowed": False, "created_at": None, "updated_at": None,
+    }
+    await orchestrate_chat(
+        payload=_base_payload(surface=surface), memory_store=memory,
+        runtime=FakeRuntime(), litellm=llm,
+        dsa=FakeDSA(), dsa_enabled=True, rules_path=str(rules), model_registry_path=str(models),
+        allow_manual_override=True, request_id="known-no-row", privacy_context_enabled=True,
+    )
+    assert len(llm.calls) == 1
+    assert {t["function"]["name"] for t in llm.calls[0]["tools"]} == (
+        capability_service.ORDINARY_READ_NAMES
+    )

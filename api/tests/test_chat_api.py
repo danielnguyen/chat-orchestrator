@@ -2068,3 +2068,67 @@ async def test_surface_privacy_is_retained_on_continuation_and_deferred_completi
     assert all(("prior history" in str(call)) is (surface != "unknown_surface")
                for call in provider.calls)
     assert bool(main.runtime.privacy_context_calls) is (surface == "unknown_surface")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["g2", "telegram"])
+@pytest.mark.parametrize("use_tool", [False, True])
+async def test_unconfigured_surface_reads_through_authenticated_chat(
+    delivery_flow, monkeypatch, surface, use_tool,
+):
+    from pathlib import Path
+
+    from services.capabilities import ORDINARY_READ_NAMES
+    from test_orchestrate_flow import (
+        FakeDSA,
+        SequenceLiteLLM,
+        _delivered_page,
+        _ordinary_call,
+        _ordinary_completion,
+    )
+
+    main, memory, _, _, _, _, _ = delivery_flow
+    router = Path(__file__).resolve().parents[1] / "router"
+    monkeypatch.setattr(main.settings, "router_rules_path", str(router / "rules.yaml"))
+    monkeypatch.setattr(main.settings, "model_registry_path", str(router / "model_registry.yaml"))
+    monkeypatch.setattr(main.settings, "dsa_enabled", True)
+    monkeypatch.setattr(main, "dsa", FakeDSA())
+    memory.permission_response = {
+        "owner_id": "owner", "surface": surface, "configured": False,
+        "conversation_context_allowed": False, "proactive_presence_allowed": False,
+        "ambient_listening_allowed": False, "created_at": None, "updated_at": None,
+    }
+    lookups = []
+
+    async def read(**kwargs):
+        lookups.append(kwargs)
+        return {"suggestions": [_delivered_page()]}
+
+    monkeypatch.setattr(memory, "list_delivered_suggestions", read, raising=False)
+    completions = [{"choices": [{"message": {"content": "Canonical answer."}}]}]
+    if use_tool:
+        completions.insert(0, _ordinary_completion(_ordinary_call("read_recent_notifications", {})))
+    provider = SequenceLiteLLM(completions)
+    monkeypatch.setattr(main, "litellm", provider)
+    payload = _full_chat_payload(
+        surface=surface, requested_profile="mavis", requested_scene="companion",
+        allow_deferred=True, delivery_wait_ms=15000,
+        surface_context={"surface_type": "wearable_hud", "interaction_mode": "voice_mediated",
+                         "spoken_output": False} if surface == "g2" else {},
+        messages=[{"role": "user", "content": "What brought on your earlier heads-up?"}],
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                 base_url="http://testserver") as client:
+        response = await client.post(
+            "/v1/chat", json=payload,
+            headers={"X-API-Key": "orch-test"},
+        )
+    assert response.status_code == 200
+    assert response.json()["selected_model"] == "chat_voice_openai"
+    assert response.json()["answer"] == memory.added_messages[-1]["content"] == "Canonical answer."
+    assert memory.work["state"] == "completed"
+    assert len(provider.calls) == (2 if use_tool else 1)
+    assert {t["function"]["name"] for t in provider.calls[0]["tools"]} == ORDINARY_READ_NAMES
+    assert lookups == ([{"owner_id": "owner"}] if use_tool else [])
+    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
+    assert trace["ordinary_read_exposure"]["reason_code"] == "unconfigured_allowed"
