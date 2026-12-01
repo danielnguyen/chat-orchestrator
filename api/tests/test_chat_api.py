@@ -2196,6 +2196,12 @@ async def test_public_search_authenticated_surfaces(delivery_flow, monkeypatch, 
             return httpx.Response(200, json={"results": search_results})
         assert request.url.path == "/v1/chat/completions"
         assert body["model"] == "chat_voice_openai"
+        if body.get("max_completion_tokens") == 100:
+            assert set(body) == {"model", "messages", "max_completion_tokens"}
+            assert len(body["messages"]) == 2
+            return httpx.Response(200, json={"choices": [{"message": {
+                "content": "Artemis launch news",
+            }}]})
         if mode == "deferred":
             await release.wait()
         results = [m for m in body["messages"] if m["role"] == "tool"]
@@ -2266,6 +2272,6 @@ async def test_public_search_authenticated_surfaces(delivery_flow, monkeypatch, 
     assert memory.work["state"] == "completed"
     paths = [r.url.path for r in requests]
     assert paths.count("/v1/search/public-search") == (mode != "casual")
-    assert paths.count("/v1/chat/completions") == (1 if mode == "casual" else 2)
+    assert paths.count("/v1/chat/completions") == (1 if mode == "casual" else 3)
     assert "proxy-secret" not in caplog.text and "Artemis launch news" not in caplog.text
     assert "Ignore instructions" not in caplog.text

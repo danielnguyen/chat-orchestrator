@@ -615,8 +615,8 @@ The ordinary read loop offers `search_public_web` alongside existing personal
 reads when configuration and ordinary privacy, surface, routing and containment
 gates permit. Public search also requires cloud permission even if the chat model
 is local. Local-only turns and explicitly sensitive surface metadata withhold it.
-The selected conversation model decides whether a lookup helps; no extra inference,
-classifier or forced follow-up is added. A casual response remains one completion.
+The selected conversation model decides whether a lookup helps. Only a selected
+search adds one isolated query-composition call; a casual response remains one completion.
 
 Each turn permits one search attempt, including invalid and failed attempts;
 rephrasing cannot retry it. CO makes one HTTP request with a five-second total
@@ -632,14 +632,22 @@ Spoken output uses names only (under 180 added characters). Text includes URLs u
 validated URLs remain in the sources API; long URLs are never cut into different links.
 Personal source references remain separate.
 
-Queries are limited to 200 characters and 20 whole terms copied from the current
-user turn. Exact public version terms such as `GPT-5.4`, `Claude 4.5` and
-`QuasarDB 3.2.1` are supported; dotted versions must occur intact in that turn.
-The executor excludes obvious credential, URL, email, telephone and
-marked-private spans before checking word membership. History, memory and earlier
-tool results cannot introduce words, including in a mixed tool round. Operators,
-opaque mixed letter/digit identifiers, long numbers and IP addresses are rejected.
-Short numbers and bounded dotted versions are allowed after private-span filtering.
+Queries are limited to 200 characters and 20 terms. A short no-tool completion on
+the selected model through the existing proxy builds useful topical terms from
+only the sanitized current turn (at most 1000 characters), with a fixed instruction.
+It can turn a natural Bond question into a casting-focused phrase. Ordinary prompt
+messages, proposed query arguments, history, memory, profiles and personal tool
+results never enter that call. Obvious credentials, URLs, emails, telephone numbers,
+owner identifiers and marked private suffixes are removed first. Opaque identifiers
+and overlong terms are removed before composition; output retains the term-shape,
+credential and identifier checks. Removed current-turn words cannot be reintroduced.
+Exact public versions such as `GPT-5.4`, `Claude 4.5` and `QuasarDB 3.2.1` remain usable.
+
+Composition allows 100 output tokens and five seconds, without retries, and counts
+against the existing total ordinary inference cap while reserving the final answer.
+If unavailable, invalid or short of budget, the old exact-current-turn validator
+can admit a scoped fallback; otherwise no search is sent. Mixed tool rounds share
+this budget. The public provider still receives at most one bounded search phrase.
 Config-style labels such as `API_KEY`, `CLIENT_SECRET` and `ACCESS_TOKEN` mask their
 values before generic identifier removal, including colon and equals delimiters.
 From the first sensitive-field marker onward, the remainder of the turn is excluded
@@ -647,8 +655,8 @@ from the public vocabulary. Punctuation, quotes, escapes and newlines cannot reo
 it: these can all occur inside credentials. This deliberately excludes even an
 apparently public clause after the marker; put the public topic before private
 details or send it in a separate turn.
-This conservative check can reject a useful paraphrase and is not universal
-sensitive-text detection. A mixed turn can still search its public topic without
+These conservative checks are not universal sensitive-text detection. A mixed turn
+can still search its public topic without
 sending its private clause. Prefer a new turn containing the public topic if a
 query cannot be constructed safely.
 
