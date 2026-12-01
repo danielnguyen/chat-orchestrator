@@ -123,3 +123,57 @@ async def test_litellm_chat_supports_strict_bounded_classifier_request(monkeypat
         },
         "timeout": 3.0,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["ok", "redirect", "oversized", "invalid_json", "timeout"])
+async def test_named_public_search_wire_bounds(monkeypatch, mode):
+    import json
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert str(request.url) == "https://proxy.example/v1/search/named-tool"
+        assert request.headers["Authorization"] == "Bearer secret"
+        assert request.headers["X-Request-ID"] == "rid"
+        assert json.loads(request.content) == {"query": "Artemis news", "max_results": 5}
+        if mode == "timeout":
+            raise httpx.ReadTimeout("private error")
+        if mode == "redirect":
+            return httpx.Response(307, headers={"location": "https://other.example"})
+        if mode == "oversized":
+            return httpx.Response(200, content=b"x" * 65537)
+        if mode == "invalid_json":
+            return httpx.Response(200, content=b"not json")
+        return httpx.Response(200, json={"results": []})
+
+    client_type = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        assert kwargs["timeout"] == 5 and kwargs["follow_redirects"] is False
+        return client_type(**kwargs, transport=httpx.MockTransport(handle))
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    client = LiteLLMClient("https://proxy.example/", "secret", search_tool_name="named-tool")
+    if mode == "ok":
+        assert await client.search_public_web(request_id="rid", query="Artemis news") == {
+            "results": [],
+        }
+    else:
+        with pytest.raises((httpx.HTTPError, ValueError)):
+            await client.search_public_web(request_id="rid", query="Artemis news")
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["", "../other", "name?key=secret", "https://other.example"])
+async def test_invalid_search_configuration_never_sends(monkeypatch, name):
+    def forbidden(**kwargs):
+        pytest.fail("unconfigured search created an HTTP client")
+
+    monkeypatch.setattr(httpx, "AsyncClient", forbidden)
+    client = LiteLLMClient("https://proxy.example", search_tool_name=name)
+    assert client.search_tool_name == ""
+    with pytest.raises(ValueError, match="search_unconfigured"):
+        await client.search_public_web(request_id="rid", query="Artemis news")

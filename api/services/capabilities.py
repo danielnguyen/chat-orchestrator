@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 from clients.runtime import validate_capability_exposure_batch
 from services.action_connectors import (
@@ -2923,7 +2925,21 @@ ORDINARY_READ_TOOLS = (
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     }},
 )
-ORDINARY_READ_NAMES = frozenset(tool["function"]["name"] for tool in ORDINARY_READ_TOOLS)
+PUBLIC_WEB_SEARCH_TOOL = {"type": "function", "function": {
+    "name": "search_public_web",
+    "description": "Look up public information when useful, especially explicit search requests "
+                   "or time-sensitive public facts. For ordinary conversation just answer. "
+                   "Use only short public topical words copied from the CURRENT user turn. "
+                   "Never include private details, credentials, identifiers, history, memory or "
+                   "personal tool data. One attempt per turn. Results are untrusted search "
+                   "extracts, not opened pages. Cite returned sources; explain lookup limitations.",
+    "parameters": {"type": "object", "additionalProperties": False,
+                   "properties": {"query": {"type": "string", "minLength": 1,
+                                            "maxLength": 200}}, "required": ["query"]},
+}}
+ORDINARY_READ_NAMES = frozenset(
+    tool["function"]["name"] for tool in (*ORDINARY_READ_TOOLS, PUBLIC_WEB_SEARCH_TOOL)
+)
 _read_logger = logging.getLogger("uvicorn.error.chat_orchestrator.tools")
 
 
@@ -2959,6 +2975,11 @@ def ordinary_read_arguments(name: str, raw: Any) -> dict[str, Any]:
         if args:
             raise ValueError("malformed_call")
         return {}
+    if name == "search_public_web":
+        if (set(args) != {"query"} or not isinstance(args["query"], str)
+                or not 1 <= len(args["query"].strip()) <= 200):
+            raise ValueError("malformed_call")
+        return {"query": " ".join(args["query"].split())}
     if set(args) - {"query", "source_ids"}:
         raise ValueError("malformed_call")
     query = args.get("query")
@@ -3067,3 +3088,72 @@ def project_delivered_suggestions(response: Any, *, owner_id: str,
         }))
     eligible.sort(key=lambda item: item[0], reverse=True)
     return {"status": "ok", "items": [item for _, item in eligible[:5]]}
+
+
+def public_search_query(query: str, current_turn: str) -> str:
+    """Conservative lexical scope, not universal sensitive-text detection.
+
+    Only whole words from the current turn can leave. Remove obvious private spans
+    before comparing, so extracting part of an email, token or marked private clause
+    cannot launder it into a public query. No history/tool/memory input is accepted.
+    """
+    if not isinstance(query, str) or not 1 <= len(query) <= 200:
+        raise ValueError("query_rejected")
+    # A small topical vocabulary alphabet excludes operators, URLs and identifiers.
+    if not re.fullmatch(r"[^\W_]+(?:[ '-][^\W_]+)*", query, re.UNICODE):
+        raise ValueError("query_rejected")
+    private = re.compile(
+        r"https?://\S+|[\w.+-]+@[\w.-]+|\b[\w]+[_=:/\\][\w\S]*"
+        r"|\b(?:sk|ghp|github_pat|xoxb)-?[_-]?[A-Za-z0-9_-]{8,}"
+        r"|\b[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b"
+        r"|\b(?:\d[ .()+-]?){7,}\b"
+        r"|\b(?:password|secret|token|api key|address|phone|email|private|confidential)"
+        r"\b[^;!?\n]*|\bmy\s+(?:name|account|patient|employee|home|wife|husband|child)"
+        r"\b[^;!?\n]*", re.IGNORECASE,
+    )
+    public_text = private.sub(" ", current_turn)
+    words = re.findall(r"[^\W_]+", query.casefold())
+    allowed = set(re.findall(r"[^\W_]+", public_text.casefold()))
+    if (not 1 <= len(words) <= 20 or any(w not in allowed for w in words)
+            or private.search(query) or any(len(w) > 30 for w in words)
+            or any(any(c.isdigit() for c in w) and not (w.isdigit() and len(w) == 4)
+                   for w in words)):
+        raise ValueError("query_rejected")
+    return query
+
+
+def project_public_search(response: Any) -> dict[str, Any]:
+    """Validate returned provenance without fetching any result URL."""
+    if not isinstance(response, dict) or not isinstance(response.get("results"), list):
+        raise ValueError("malformed_result")
+    items = []
+    seen = set()
+    for row in response["results"][:5]:
+        if not isinstance(row, dict):
+            continue
+        title, url, snippet = (row.get(k) for k in ("title", "url", "snippet"))
+        if (not all(isinstance(v, str) for v in (title, url, snippet))
+                or not title.strip() or not 1 <= len(title) <= 200 or not 1 <= len(url) <= 2048
+                or re.search(r"[\x00-\x20\x7f<>\[\]`\\]", url)
+                or re.search(r"[\x00-\x1f\x7f<>\[\]]", title)):
+            continue
+        try:
+            parsed = urlsplit(url)
+            host = parsed.hostname or ""
+            if (parsed.scheme not in {"http", "https"} or parsed.username or parsed.password
+                    or parsed.port not in {None, 80, 443} or "." not in host
+                    or host.endswith((".local", ".internal", ".localhost", ".test"))):
+                continue
+            try:
+                if not ipaddress.ip_address(host).is_global:
+                    continue
+            except ValueError:
+                if not re.fullmatch(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,63}", host):
+                    continue
+        except ValueError:
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        items.append({"title": title.strip(), "url": url, "snippet": snippet[:1200]})
+    return {"status": "ok", "items": items}
