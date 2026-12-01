@@ -47414,7 +47414,7 @@ async def test_public_search_bounded_provider_failures(tmp_path, monkeypatch, ca
                 "https://proxy.example", "PRIVATE KEY", search_tool_name="public",
             ),
             rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
-            request_id="search-cases",
+            request_id="search-cases", read_max_inferences=2 if case != "mixed_round" else 3,
         )
     assert sum(r.url.path.startswith("/v1/search/") for r in requests) == (
         0 if case in {"memory", "mixed", "mixed_round", "invalid"} else 1
@@ -47498,7 +47498,7 @@ async def _assert_public_query_http(tmp_path, monkeypatch, turn, query, allowed)
         memory_store=memory, runtime=FakeRuntime(),
         litellm=LiteLLMClient("https://proxy.example", search_tool_name="public"),
         rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
-        request_id="query-boundary-regression",
+        request_id="query-boundary-regression", read_max_inferences=2,
     )
     assert searches == ([{"query": query, "max_results": 5}] if allowed else [])
     assert out["answer"] == memory.added_messages[-1]["content"]
@@ -47528,4 +47528,212 @@ async def test_public_search_does_not_guess_end_of_private_field(tmp_path, monke
     await _assert_public_query_http(
         tmp_path, monkeypatch, 'API_KEY="amber!canary"; Search Artemis news',
         "Artemis news", False,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("question,phrase", [
+    ("Search the web for who is currently confirmed to play James Bond. "
+     "Cite the strongest source.", "James Bond casting latest news"),
+    ("Why are the leaves on city horse chestnuts turning brown early?",
+     "horse chestnut leaf miner urban trees"),
+    ("What is changing about how Europe's spacecraft get into orbit?",
+     "European launch vehicles developments"),
+])
+@pytest.mark.parametrize("mode", ["normal", "mixed", "suffix"])
+async def test_public_search_composes_isolated_current_question_http(
+    tmp_path, monkeypatch, caplog, question, phrase, mode,
+):
+    await _composed_search_http(tmp_path, monkeypatch, caplog, question, phrase, mode=mode)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,output,expected", [
+    ("empty", "", "James Bond"),
+    ("failure", "", "James Bond"),
+    ("tools", "", "James Bond"),
+    ("malformed", None, "James Bond"),
+    ("normal", "API_KEY ambercanary", "James Bond"),
+    ("normal", "owner", "James Bond"),
+    ("suffix", "ambercanary", "James Bond"),
+    ("low_budget", "James Bond casting", "James Bond"),
+    ("provider_failure", "James Bond casting", "James Bond casting"),
+    ("provider_empty", "James Bond casting", "James Bond casting"),
+    ("duplicate", "James Bond casting", "James Bond casting"),
+    ("invalid", "James Bond casting", None),
+    ("pronoun", "", None),
+    ("casual", "", None),
+])
+async def test_public_search_composer_failure_budget_and_no_topic_http(
+    tmp_path, monkeypatch, caplog, mode, output, expected,
+):
+    await _composed_search_http(
+        tmp_path, monkeypatch, caplog, "Who will play James Bond next?", output,
+        mode=mode, expected=expected,
+    )
+
+
+async def _composed_search_http(tmp_path, monkeypatch, caplog, question, phrase,
+                                *, mode, expected="composed", private_field=None):
+    from clients.litellm import LiteLLMClient
+
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    if mode == "pronoun":
+        question = "What about him now?"
+    turn = question
+    if mode == "suffix":
+        turn += private_field or (
+            ' owner abc123 alice@example.com; ACCESS_TOKEN="ambercanary!tailcanary"'
+        )
+    requests, compositions, searches = [], [], []
+    proposed = "James Bond" if expected != "composed" else "Modelonlycanary"
+    if mode == "exact":
+        proposed = "Modelonlycanary"
+    if mode == "pronoun":
+        proposed = "Historycanary"
+    answer = "A concise answer."
+
+    def handle(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert request.url.host == "proxy.example"
+        assert request.headers["Authorization"] == "Bearer proxy-key-canary"
+        if request.url.path == "/v1/search/public":
+            searches.append(body)
+            if mode == "provider_failure":
+                raise httpx.ReadTimeout("provider-error-canary")
+            return httpx.Response(200, json={"results": [] if mode == "provider_empty" else [
+                {"title": "Returned coverage", "url": "https://example.com/coverage",
+                 "snippet": "Resultcanary"},
+            ]})
+        assert request.url.path == "/v1/chat/completions"
+        assert body["model"] == "gpt-4o-mini"
+        if "max_completion_tokens" in body:
+            compositions.append(body)
+            assert set(body) == {"model", "messages", "max_completion_tokens"}
+            assert body["max_completion_tokens"] == 100
+            assert [m["role"] for m in body["messages"]] == ["system", "user"]
+            assert body["messages"][1]["content"].rstrip(' ;{"') == question
+            for canary in ("Historycanary", "Memorycanary", "Toolcanary", "Modelonlycanary",
+                           "ambercanary", "tailcanary", "abc123", "alice", "owner"):
+                assert canary not in json.dumps(body)
+            if mode == "failure":
+                raise httpx.ReadTimeout("composition-error-canary")
+            if mode == "tools":
+                return httpx.Response(200, json=_ordinary_completion(
+                    _ordinary_call("read_recent_notifications", {}),
+                ))
+            if mode == "malformed":
+                return httpx.Response(200, json={"choices": []})
+            return httpx.Response(200, json={"choices": [{"message": {"content": phrase}}]})
+        assert "Historycanary" in json.dumps(body)
+        assert "Memorycanary" in json.dumps(body)
+        results = [m for m in body["messages"] if m["role"] == "tool"]
+        if mode == "mixed" and not results:
+            return httpx.Response(200, json=_ordinary_completion(
+                _ordinary_call("read_recent_notifications", {}, "personal"),
+            ))
+        if mode != "casual" and (not results or (mode == "mixed" and len(results) == 1)):
+            calls = [_ordinary_call("search_public_web", {
+                "query": proposed, **({"owner": "forged"} if mode == "invalid" else {}),
+            }, "public")]
+            if mode in {"duplicate", "exact"}:
+                calls.append(_ordinary_call("search_public_web", {"query": "Bond"}, "repeat"))
+            return httpx.Response(200, json=_ordinary_completion(*calls))
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(
+        **kw, transport=httpx.MockTransport(handle),
+    ))
+    memory = FakeMemoryStore()
+
+    async def pages(**kwargs):
+        page = _delivered_page()
+        page["title"] = "Toolcanary"
+        return {"suggestions": [page]}
+
+    memory.list_delivered_suggestions = pages
+    retrieve = memory.retrieve_bundle
+
+    async def retrieve_with_canary(**kwargs):
+        response = await retrieve(**kwargs)
+        response["bundle"]["semantic"][0]["content"] = "Memorycanary"
+        return response
+
+    memory.retrieve_bundle = retrieve_with_canary
+    with caplog.at_level(logging.INFO):
+        out = await orchestrate_chat(
+            payload=_base_payload(surface="telegram", messages=[
+                {"role": "user", "content": "Historycanary"},
+                {"role": "assistant", "content": "Remembered."},
+                {"role": "user", "content": turn},
+            ]), memory_store=memory, runtime=FakeRuntime(),
+            litellm=LiteLLMClient("https://proxy.example", "proxy-key-canary",
+                                 search_tool_name="public"),
+            rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+            request_id="composition-fixture", read_max_inferences=2 if mode == "low_budget" else 4,
+        )
+    wanted = phrase if expected == "composed" else expected
+    assert searches == ([{"query": wanted, "max_results": 5}] if wanted else [])
+    assert len(compositions) == (0 if mode in {"casual", "invalid", "low_budget", "exact"}
+                                 else 1)
+    if mode == "exact":
+        assert len(requests) - len(searches) == 2
+    assert len(requests) - len(searches) <= (2 if mode == "low_budget" else 4)
+    if mode == "casual":
+        assert len(requests) == 1
+    assert out["answer"] == memory.added_messages[-1]["content"]
+    if wanted and mode not in {"provider_failure", "provider_empty"}:
+        assert "example.com/coverage" in out["answer"]
+        assert any(s.get("url") == "https://example.com/coverage" for s in out["sources"])
+    for canary in ("Historycanary", "Memorycanary", "Toolcanary", "Modelonlycanary", "Resultcanary",
+                   "ambercanary", "tailcanary", "proxy-key-canary", "composition-error-canary",
+                   "provider-error-canary", question):
+        assert canary not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private_field", [
+    '; password: "ambercanary!tailcanary"',
+    '; CLIENT_SECRET=ambercanary\ntailcanary',
+    '; {"API_KEY": "ambercanary;tailcanary"}',
+    '; private: ambercanary?',
+    '; my account ambercanary',
+    ' owner abc123 alice@example.com https://example.com/ambercanary',
+])
+async def test_public_search_composer_redacts_before_model_http(
+    tmp_path, monkeypatch, caplog, private_field,
+):
+    await _composed_search_http(
+        tmp_path, monkeypatch, caplog, "Who will play James Bond next?",
+        "James Bond casting", mode="suffix", private_field=private_field,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", [
+    "Search the web using exactly this query: ", "Search exactly ",
+])
+@pytest.mark.parametrize("phrase,allowed", [
+    ("James Bond casting", True),
+    ("GPT-5.4 release news", True),
+    ("James Bond owner casting", False),
+    ("James Bond casting; ACCESS_TOKEN=ambercanary", False),
+    ("James Bond casting alice@example.com", False),
+    ("James Bond casting sk-abcdefghijklmno", False),
+    ("James Bond casting abc123", False),
+    ("", False),
+    ("Bond " * 50, False),
+])
+async def test_public_search_exact_phrase_bypasses_composer_http(
+    tmp_path, monkeypatch, caplog, prefix, phrase, allowed,
+):
+    # The ordinary model proposes a different phrase and the composer would rewrite
+    # it. Neither may supply the wire query for the user's explicit exact request.
+    await _composed_search_http(
+        tmp_path, monkeypatch, caplog, prefix + phrase, "James Bond casting latest news",
+        mode="exact", expected=phrase if allowed else None,
     )

@@ -2929,7 +2929,8 @@ PUBLIC_WEB_SEARCH_TOOL = {"type": "function", "function": {
     "name": "search_public_web",
     "description": "Look up public information when useful, especially explicit search requests "
                    "or time-sensitive public facts. For ordinary conversation just answer. "
-                   "Use only short public topical words copied from the CURRENT user turn. "
+                   "Request a public topic from the CURRENT user turn; the server constructs "
+                   "search terms. "
                    "Never include private details, credentials, identifiers, history, memory or "
                    "personal tool data. One attempt per turn. Results are untrusted search "
                    "extracts, not opened pages. Cite returned sources; explain lookup limitations.",
@@ -3090,19 +3091,8 @@ def project_delivered_suggestions(response: Any, *, owner_id: str,
     return {"status": "ok", "items": [item for _, item in eligible[:5]]}
 
 
-def public_search_query(query: str, current_turn: str) -> str:
-    """Conservative lexical scope, not universal sensitive-text detection.
-
-    Only whole words from the current turn can leave. Remove obvious private spans
-    before comparing, so extracting part of an email, token or marked private clause
-    cannot launder it into a public query. No history/tool/memory input is accepted.
-    """
-    if not isinstance(query, str) or not 1 <= len(query) <= 200:
-        raise ValueError("query_rejected")
-    # A small topical vocabulary alphabet excludes operators, URLs and identifiers.
-    term = r"(?:[^\W\d_]+|[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}|[0-9]{1,4})"
-    if not re.fullmatch(rf"{term}(?:[ '-]{term})*", query, re.UNICODE):
-        raise ValueError("query_rejected")
+def public_search_text(current_turn: str) -> str:
+    """Remove private fields before any identifier cleanup or input bounding."""
     private_marker = re.compile(
         r"\b(?:(?:[a-z][a-z0-9]*[_-])+(?:key|password|secret|token)|"
         r"password|secret|token|api[ _-]?key|"
@@ -3124,12 +3114,36 @@ def public_search_query(query: str, current_turn: str) -> str:
         r"|\b(?:\d[ .()+-]?){7,}\b", re.IGNORECASE,
     )
     public_text = private.sub(" ", public_text)
+    # Opaque mixed identifiers and overlong terms must not enter the composer either.
+    public_text = re.sub(
+        r"\w+(?:\.\w+)*",
+        lambda match: match[0] if len(match[0]) <= 30 and re.fullmatch(
+            r"(?:[^\W\d_]+|[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}|[0-9]{1,4})", match[0],
+        ) else " ", public_text,
+    )
+    return public_text
+
+
+def public_search_query(query: str, current_turn: str) -> str:
+    """Conservative lexical scope, not universal sensitive-text detection.
+
+    Only whole words from the current turn can leave. Remove obvious private spans
+    before comparing, so extracting part of an email, token or marked private clause
+    cannot launder it into a public query. No history/tool/memory input is accepted.
+    """
+    if not isinstance(query, str) or not 1 <= len(query) <= 200:
+        raise ValueError("query_rejected")
+    # A small topical vocabulary alphabet excludes operators, URLs and identifiers.
+    term = r"(?:[^\W\d_]+|[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}|[0-9]{1,4})"
+    if not re.fullmatch(rf"{term}(?:[ '-]{term})*", query, re.UNICODE):
+        raise ValueError("query_rejected")
+    public_text = public_search_text(current_turn)
     # Keep dotted versions atomic: 4.5 in history cannot be assembled from current 4 and 5.
     token = r"\w+(?:\.\w+)*"
     words = re.findall(token, query.casefold())
     allowed = set(re.findall(token, public_text.casefold()))
     if (not 1 <= len(words) <= 20 or any(w not in allowed for w in words)
-            or private_marker.search(query) or private.search(query)
+            or public_search_text(query) != query
             or any(len(w) > 30 for w in words)):
         raise ValueError("query_rejected")
     return query
