@@ -635,7 +635,11 @@ Personal source references remain separate.
 Queries are limited to 200 characters and 20 terms. A short no-tool completion on
 the selected model through the existing proxy builds useful topical terms from
 only the sanitized current turn (at most 1000 characters), with a fixed instruction.
-It can turn a natural Bond question into a casting-focused phrase. Ordinary prompt
+It can turn a natural Bond question into a casting-focused phrase.
+`Search the web using exactly this query: James Bond casting` (or `Search exactly
+James Bond casting`) instead uses the explicitly supplied phrase after existing
+validation against the sanitized turn, with no composition call. If that exact
+phrase contains private or invalid terms, no substitute query is sent. Ordinary prompt
 messages, proposed query arguments, history, memory, profiles and personal tool
 results never enter that call. Obvious credentials, URLs, emails, telephone numbers,
 owner identifiers and marked private suffixes are removed first. Opaque identifiers

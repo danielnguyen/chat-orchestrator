@@ -14102,6 +14102,21 @@ async def orchestrate_chat(
                     if len(clean_turn) > 1000:
                         clean_turn = clean_turn[:1001].rsplit(" ", 1)[0][:1000]
                     clean_turn = " ".join(clean_turn.split())
+                    query = None
+                    # An explicit exact phrase is user data, never a model-proposed query.
+                    # Validate the original phrase against the sanitized turn so redaction
+                    # cannot silently turn it into a different search.
+                    exact = re.fullmatch(
+                        r"\s*(?:search the web using exactly this query:\s*|"
+                        r"search exactly\s+)(.*?)\s*", last_user_text,
+                        flags=re.IGNORECASE | re.DOTALL,
+                    )
+                    if exact is not None:
+                        try:
+                            query = public_search_query(exact[1], clean_turn)
+                        except ValueError:
+                            return {"status": "unavailable", "reason_code": "query_rejected",
+                                    "items": []}
                     compose_messages = [
                         {"role": "system", "content": (
                             "Build one short public web search phrase from the "
@@ -14117,12 +14132,11 @@ async def orchestrate_chat(
                         )},
                         {"role": "user", "content": clean_turn},
                     ]
-                    query = None
                     compose_input = len(json.dumps(compose_messages).encode("utf-8")) // 3
                     input_limit = prompt.trace.get("prompt_budget", {}).get(
                         "effective_hard_input_budget", 8000,
                     )
-                    if (clean_turn and compose_input <= input_limit
+                    if (query is None and clean_turn and compose_input <= input_limit
                             and len(model_calls) < read_max_inferences - 1):
                         compose_started = perf_counter()
                         compose_status = "failed"

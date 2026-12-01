@@ -47533,12 +47533,12 @@ async def test_public_search_does_not_guess_end_of_private_field(tmp_path, monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("question,phrase", [
-    ("Who is going to play the next James Bond?", "James Bond casting latest news"),
+    ("Search the web for who is currently confirmed to play James Bond. "
+     "Cite the strongest source.", "James Bond casting latest news"),
     ("Why are the leaves on city horse chestnuts turning brown early?",
      "horse chestnut leaf miner urban trees"),
     ("What is changing about how Europe's spacecraft get into orbit?",
      "European launch vehicles developments"),
-    ("Search exactly James Bond casting", "James Bond casting"),
 ])
 @pytest.mark.parametrize("mode", ["normal", "mixed", "suffix"])
 async def test_public_search_composes_isolated_current_question_http(
@@ -47589,6 +47589,8 @@ async def _composed_search_http(tmp_path, monkeypatch, caplog, question, phrase,
         )
     requests, compositions, searches = [], [], []
     proposed = "James Bond" if expected != "composed" else "Modelonlycanary"
+    if mode == "exact":
+        proposed = "Modelonlycanary"
     if mode == "pronoun":
         proposed = "Historycanary"
     answer = "A concise answer."
@@ -47637,7 +47639,7 @@ async def _composed_search_http(tmp_path, monkeypatch, caplog, question, phrase,
             calls = [_ordinary_call("search_public_web", {
                 "query": proposed, **({"owner": "forged"} if mode == "invalid" else {}),
             }, "public")]
-            if mode == "duplicate":
+            if mode in {"duplicate", "exact"}:
                 calls.append(_ordinary_call("search_public_web", {"query": "Bond"}, "repeat"))
             return httpx.Response(200, json=_ordinary_completion(*calls))
         return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
@@ -47676,7 +47678,10 @@ async def _composed_search_http(tmp_path, monkeypatch, caplog, question, phrase,
         )
     wanted = phrase if expected == "composed" else expected
     assert searches == ([{"query": wanted, "max_results": 5}] if wanted else [])
-    assert len(compositions) == (0 if mode in {"casual", "invalid", "low_budget"} else 1)
+    assert len(compositions) == (0 if mode in {"casual", "invalid", "low_budget", "exact"}
+                                 else 1)
+    if mode == "exact":
+        assert len(requests) - len(searches) == 2
     assert len(requests) - len(searches) <= (2 if mode == "low_budget" else 4)
     if mode == "casual":
         assert len(requests) == 1
@@ -47705,4 +47710,30 @@ async def test_public_search_composer_redacts_before_model_http(
     await _composed_search_http(
         tmp_path, monkeypatch, caplog, "Who will play James Bond next?",
         "James Bond casting", mode="suffix", private_field=private_field,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", [
+    "Search the web using exactly this query: ", "Search exactly ",
+])
+@pytest.mark.parametrize("phrase,allowed", [
+    ("James Bond casting", True),
+    ("GPT-5.4 release news", True),
+    ("James Bond owner casting", False),
+    ("James Bond casting; ACCESS_TOKEN=ambercanary", False),
+    ("James Bond casting alice@example.com", False),
+    ("James Bond casting sk-abcdefghijklmno", False),
+    ("James Bond casting abc123", False),
+    ("", False),
+    ("Bond " * 50, False),
+])
+async def test_public_search_exact_phrase_bypasses_composer_http(
+    tmp_path, monkeypatch, caplog, prefix, phrase, allowed,
+):
+    # The ordinary model proposes a different phrase and the composer would rewrite
+    # it. Neither may supply the wire query for the user's explicit exact request.
+    await _composed_search_http(
+        tmp_path, monkeypatch, caplog, prefix + phrase, "James Bond casting latest news",
+        mode="exact", expected=phrase if allowed else None,
     )
