@@ -642,6 +642,11 @@ opaque mixed letter/digit identifiers, long numbers and IP addresses are rejecte
 Short numbers and bounded dotted versions are allowed after private-span filtering.
 Config-style labels such as `API_KEY`, `CLIENT_SECRET` and `ACCESS_TOKEN` mask their
 values before generic identifier removal, including colon and equals delimiters.
+From the first sensitive-field marker onward, the remainder of the turn is excluded
+from the public vocabulary. Punctuation, quotes, escapes and newlines cannot reopen
+it: these can all occur inside credentials. This deliberately excludes even an
+apparently public clause after the marker; put the public topic before private
+details or send it in a separate turn.
 This conservative check can reject a useful paraphrase and is not universal
 sensitive-text detection. A mixed turn can still search its public topic without
 sending its private clause. Prefer a new turn containing the public topic if a

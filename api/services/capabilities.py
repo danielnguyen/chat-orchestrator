@@ -3103,26 +3103,34 @@ def public_search_query(query: str, current_turn: str) -> str:
     term = r"(?:[^\W\d_]+|[0-9]{1,3}(?:\.[0-9]{1,3}){1,2}|[0-9]{1,4})"
     if not re.fullmatch(rf"{term}(?:[ '-]{term})*", query, re.UNICODE):
         raise ValueError("query_rejected")
-    private = re.compile(
-        # Marked clauses must win over generic identifiers (e.g. "password:").
+    private_marker = re.compile(
         r"\b(?:(?:[a-z][a-z0-9]*[_-])+(?:key|password|secret|token)|"
         r"password|secret|token|api[ _-]?key|"
         r"client[ -]secret|access[ -]token|authorization|bearer|credential|ssn|"
-        r"address|phone|email|private|confidential)\b[^;!?\n]*"
-        r"|\bmy\s+(?:name|account|patient|employee|home|wife|husband|child)\b[^;!?\n]*"
-        r"|https?://\S+|[\w.+-]+@[\w.-]+|\b[\w]+[_=:/\\][\w\S]*"
+        r"address|phone|email|private|confidential)\b"
+        r"|\bmy\s+(?:name|account|patient|employee|home|wife|husband|child)\b",
+        re.IGNORECASE,
+    )
+    # Credential values may contain any punctuation, quotes or newlines. Once a
+    # sensitive field starts, no later text is an unambiguous public topic. Locate
+    # it BEFORE identifier removal, which could otherwise consume the field label.
+    marker = private_marker.search(current_turn)
+    public_text = current_turn[:marker.start()] if marker else current_turn
+    private = re.compile(
+        r"https?://\S+|[\w.+-]+@[\w.-]+|\b[\w]+[_=:/\\][\w\S]*"
         r"|\b(?:sk|ghp|github_pat|xoxb)-?[_-]?[A-Za-z0-9_-]{8,}"
         r"|\b[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b"
         r"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b"
         r"|\b(?:\d[ .()+-]?){7,}\b", re.IGNORECASE,
     )
-    public_text = private.sub(" ", current_turn)
+    public_text = private.sub(" ", public_text)
     # Keep dotted versions atomic: 4.5 in history cannot be assembled from current 4 and 5.
     token = r"\w+(?:\.\w+)*"
     words = re.findall(token, query.casefold())
     allowed = set(re.findall(token, public_text.casefold()))
     if (not 1 <= len(words) <= 20 or any(w not in allowed for w in words)
-            or private.search(query) or any(len(w) > 30 for w in words)):
+            or private_marker.search(query) or private.search(query)
+            or any(len(w) > 30 for w in words)):
         raise ValueError("query_rejected")
     return query
 

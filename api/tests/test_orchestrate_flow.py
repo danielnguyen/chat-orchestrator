@@ -47502,3 +47502,30 @@ async def _assert_public_query_http(tmp_path, monkeypatch, turn, query, allowed)
     )
     assert searches == ([{"query": query, "max_results": 5}] if allowed else [])
     assert out["answer"] == memory.added_messages[-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private_field", [
+    "API_KEY=amber!canary", "CLIENT_SECRET=amber?canary", "ACCESS_TOKEN=amber;canary",
+    'password: "amber!canary"', "password: 'amber?canary'", 'API_KEY="amber;canary"',
+    'password: "amber\\\"!canary"', 'password: "amber\ncanary"',
+    "API_KEY=amber\ncanary", "private: amber!canary", "my account: amber?canary",
+    'settings=API_KEY: amber!canary', '{"API_KEY": "amber!canary"}',
+])
+@pytest.mark.parametrize("query,allowed", [
+    ("amber", False), ("canary", False), ("Artemis news", True),
+])
+async def test_public_search_complete_private_values_http(
+    tmp_path, monkeypatch, private_field, query, allowed,
+):
+    await _assert_public_query_http(
+        tmp_path, monkeypatch, f"Search Artemis news; {private_field}", query, allowed,
+    )
+
+
+@pytest.mark.asyncio
+async def test_public_search_does_not_guess_end_of_private_field(tmp_path, monkeypatch):
+    await _assert_public_query_http(
+        tmp_path, monkeypatch, 'API_KEY="amber!canary"; Search Artemis news',
+        "Artemis news", False,
+    )
