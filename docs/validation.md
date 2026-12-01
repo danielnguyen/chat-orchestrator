@@ -626,13 +626,22 @@ characters and snippets up to 1200 characters. It never opens result URLs.
 Provider snippets are explicitly untrusted. Deterministic source records and the
 canonical answer's search-source suffix use only validated returned titles/URLs;
 the suffix follows the same privacy shaping, persistence and deferred delivery as
-the answer. Personal source references remain separate.
+the answer. It shows at most two names (60 characters each) and notes further sources.
+Spoken output uses names only (under 180 added characters). Text includes URLs up to
+160 characters, otherwise their hostname (under 500 added characters total). Full
+validated URLs remain in the sources API; long URLs are never cut into different links.
+Personal source references remain separate.
 
-Queries are limited to 200 characters and 20 whole words copied from the current
-user turn. The executor excludes obvious credential, URL, email, telephone and
+Queries are limited to 200 characters and 20 whole terms copied from the current
+user turn. Exact public version terms such as `GPT-5.4`, `Claude 4.5` and
+`QuasarDB 3.2.1` are supported; dotted versions must occur intact in that turn.
+The executor excludes obvious credential, URL, email, telephone and
 marked-private spans before checking word membership. History, memory and earlier
 tool results cannot introduce words, including in a mixed tool round. Operators,
-identifier-like tokens and most numbers other than four-digit years are rejected.
+opaque mixed letter/digit identifiers, long numbers and IP addresses are rejected.
+Short numbers and bounded dotted versions are allowed after private-span filtering.
+Config-style labels such as `API_KEY`, `CLIENT_SECRET` and `ACCESS_TOKEN` mask their
+values before generic identifier removal, including colon and equals delimiters.
 This conservative check can reject a useful paraphrase and is not universal
 sensitive-text detection. A mixed turn can still search its public topic without
 sending its private clause. Prefer a new turn containing the public topic if a

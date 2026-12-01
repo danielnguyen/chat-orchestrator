@@ -47426,3 +47426,79 @@ async def test_public_search_bounded_provider_failures(tmp_path, monkeypatch, ca
         assert any(s["source_ref"]["ref_type"] == "event_log" for s in out["sources"])
     for value in ("Hidden Nebula", "PRIVATE KEY", "SECRET QUERY FAILURE", "Artemis news"):
         assert value not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", [
+    "API_KEY", "CLIENT_SECRET", "ACCESS_TOKEN", "AWS_SECRET_ACCESS_KEY",
+])
+@pytest.mark.parametrize("delimiter", [": ", "=", " "])
+@pytest.mark.parametrize("query,allowed", [("amber canary", False), ("Artemis news", True)])
+async def test_public_search_config_credentials_http(tmp_path, monkeypatch, label, delimiter,
+                                                    query, allowed):
+    await _assert_public_query_http(
+        tmp_path, monkeypatch, f"Search Artemis news; {label}{delimiter}amber canary",
+        query, allowed,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,turn,allowed", [
+    ("GPT-5.4", "Search current GPT-5.4 release news", True),
+    ("Claude 4.5", "Find Claude 4.5 release news", True),
+    ("QuasarDB 3.2", "Find QuasarDB 3.2 release news", True),
+    ("QuasarDB 3.2.1", "Find QuasarDB 3.2.1 release news", True),
+    ("Claude 4", "Search Claude 4 news", True),
+    ("GPT-5.4", "Search GPT releases 5 and 4", False),
+    ("QuasarDB 3.2", "Search QuasarDB releases 3.1 and 4.2", False),
+    ("abc123", "Find abc123", False),
+    ("123456789", "Find 123456789", False),
+    ("192.168.1.1", "Find 192.168.1.1", False),
+    ("192.168", "Find 192.168.1.1", False),
+    ("3.2", "Artemis news; ACCESS_TOKEN: 3.2", False),
+])
+async def test_public_search_versions_http(tmp_path, monkeypatch, query, turn, allowed):
+    await _assert_public_query_http(tmp_path, monkeypatch, turn, query, allowed)
+
+
+async def _assert_public_query_http(tmp_path, monkeypatch, turn, query, allowed):
+    from clients.litellm import LiteLLMClient
+
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    searches = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        if request.url.path == "/v1/search/public":
+            searches.append(body)
+            return httpx.Response(200, json={"results": [
+                {"title": "Release notes", "url": "https://example.com/releases",
+                 "snippet": "News"},
+            ]})
+        assert request.url.path == "/v1/chat/completions"
+        if not any(m["role"] == "tool" for m in body["messages"]):
+            return httpx.Response(200, json=_ordinary_completion(
+                _ordinary_call("search_public_web", {"query": query}),
+            ))
+        result = json.loads(next(m["content"] for m in body["messages"] if m["role"] == "tool"))
+        assert result["status"] == ("ok" if allowed else "unavailable")
+        if not allowed:
+            assert result["reason_code"] == "query_rejected"
+        return httpx.Response(200, json={"choices": [{"message": {"content": "A short answer."}}]})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(
+        **kw, transport=httpx.MockTransport(handle),
+    ))
+    memory = FakeMemoryStore()
+    out = await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[{"role": "user", "content": turn}]),
+        memory_store=memory, runtime=FakeRuntime(),
+        litellm=LiteLLMClient("https://proxy.example", search_tool_name="public"),
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="query-boundary-regression",
+    )
+    assert searches == ([{"query": query, "max_results": 5}] if allowed else [])
+    assert out["answer"] == memory.added_messages[-1]["content"]

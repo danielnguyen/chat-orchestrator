@@ -77,6 +77,7 @@ from services.capabilities import (
     production_capability_registry,
     project_public_search,
     provider_text,
+    public_search_attribution,
     public_search_query,
     restore_pending_action_request,
     validate_and_digest_capability_request,
@@ -14731,8 +14732,10 @@ async def orchestrate_chat(
         public_sources = [source for source in read_sources if "url" in source]
         if public_sources:
             # Append before canonical persistence/deferred delivery and privacy shaping.
-            answer += "\n\nSearch sources: " + "; ".join(
-                f"{source['title']} — {source['url']}" for source in public_sources
+            context = effective_payload.get("surface_context") or {}
+            answer += public_search_attribution(
+                public_sources, spoken=(context.get("spoken_output") is True
+                                        or context.get("output_format") == "speech"),
             )
         elif any(reason in {"query_rejected", "search_unavailable", "search_no_results"}
                  for reason in prompt.trace.get("ordinary_reads", {}).get("reasons", [])):
