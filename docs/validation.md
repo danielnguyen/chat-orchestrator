@@ -598,3 +598,83 @@ CO HTTP requests and canonical persistence. The fixtures explicitly choose tool 
 they prove eligibility and protocol execution, not actual model selection of a tool
 or deployed success. Owner-run acceptance after merge/deployment must still check the
 original notification and Jeep questions, unfamiliar paraphrases and ordinary chat.
+
+## Selective public web search
+
+`LITELLM_SEARCH_TOOL_NAME` is the single optional CO setting. Leave it empty to
+keep public search unavailable. At owner-controlled rollout, it must name an
+existing public search tool on the configured `LITELLM_BASE_URL`, accessible with
+CO's existing `LITELLM_API_KEY`. Names contain only letters, numbers, `_` and `-`
+(up to 120 characters). No provider key, alternate endpoint or client opt-in is
+introduced. The installed proxy version, configured backend and key/team access
+must be verified by the owner; this change does not provision or enable them.
+The [LiteLLM named search endpoint](https://docs.litellm.ai/docs/proxy/ui_search_tools)
+accepts `POST /v1/search/{name}` with `query` and `max_results`.
+
+The ordinary read loop offers `search_public_web` alongside existing personal
+reads when configuration and ordinary privacy, surface, routing and containment
+gates permit. Public search also requires cloud permission even if the chat model
+is local. Local-only turns and explicitly sensitive surface metadata withhold it.
+The selected conversation model decides whether a lookup helps; no extra inference,
+classifier or forced follow-up is added. A casual response remains one completion.
+
+Each turn permits one search attempt, including invalid and failed attempts;
+rephrasing cannot retry it. CO makes one HTTP request with a five-second total
+limit, no redirect or transport retry, and a 64 KiB response cap. It projects at
+most five results with titles up to 200 characters, public HTTP(S) URLs up to 2048
+characters and snippets up to 1200 characters. It never opens result URLs.
+Provider snippets are explicitly untrusted. Deterministic source records and the
+canonical answer's search-source suffix use only validated returned titles/URLs;
+the suffix follows the same privacy shaping, persistence and deferred delivery as
+the answer. It shows at most two names (60 characters each) and notes further sources.
+Spoken output uses names only (under 180 added characters). Text includes URLs up to
+160 characters, otherwise their hostname (under 500 added characters total). Full
+validated URLs remain in the sources API; long URLs are never cut into different links.
+Personal source references remain separate.
+
+Queries are limited to 200 characters and 20 whole terms copied from the current
+user turn. Exact public version terms such as `GPT-5.4`, `Claude 4.5` and
+`QuasarDB 3.2.1` are supported; dotted versions must occur intact in that turn.
+The executor excludes obvious credential, URL, email, telephone and
+marked-private spans before checking word membership. History, memory and earlier
+tool results cannot introduce words, including in a mixed tool round. Operators,
+opaque mixed letter/digit identifiers, long numbers and IP addresses are rejected.
+Short numbers and bounded dotted versions are allowed after private-span filtering.
+Config-style labels such as `API_KEY`, `CLIENT_SECRET` and `ACCESS_TOKEN` mask their
+values before generic identifier removal, including colon and equals delimiters.
+From the first sensitive-field marker onward, the remainder of the turn is excluded
+from the public vocabulary. Punctuation, quotes, escapes and newlines cannot reopen
+it: these can all occur inside credentials. This deliberately excludes even an
+apparently public clause after the marker; put the public topic before private
+details or send it in a separate turn.
+This conservative check can reject a useful paraphrase and is not universal
+sensitive-text detection. A mixed turn can still search its public topic without
+sending its private clause. Prefer a new turn containing the public topic if a
+query cannot be constructed safely.
+
+Use the ordinary-read log filters above. `offered_names` containing
+`search_public_web` confirms exposure. Its absence with otherwise allowed reads
+means the optional configuration or public/cloud restriction should be checked.
+`query_rejected`, `search_budget_exhausted`, `search_unavailable` and
+`search_no_results` distinguish bounded execution outcomes; `malformed_call` also
+covers invalid parameters. `search_unavailable` deliberately does not expose HTTP
+bodies or distinguish credential errors from provider failures. Check the configured
+name and owner-approved proxy access when investigating. CO does not log raw
+queries, snippets or credentials. An empty/failed search is not evidence that a
+claim is false or that any page was read.
+
+Fixture validation: `pytest api/tests -k 'public_search or ordinary_read'` exercises
+provider-shaped calls, authenticated G2/Telegram/Alexa payloads, another profile,
+canonical synchronous/deferred answers, no-lookup conversation, denied paths,
+private/history-only terms, mixed personal reads, repeated attempts and failures.
+Run the full API suite and unchanged composed functional CI before acceptance.
+Synthetic choices prove transport and safeguards, not live model judgment.
+
+After owner-approved backend enablement and rollout, use existing supported caller
+payloads to check a current public claim (including the Bond-style question), an
+unfamiliar paraphrase, a simple non-search question, and a research turn where a
+specific observation or material follow-up improves the answer. Check source links,
+profile voice and exact durable/deferred answer text on Vega and Telegram; check
+Alexa where its deployed path is available. Do not impose a suggestion or question
+quota. Live provider calls, backend provisioning, deployment and real-user acceptance
+remain owner-run; this draft build uses only fixtures.

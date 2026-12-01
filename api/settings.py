@@ -112,6 +112,8 @@ class Settings(BaseSettings):
     dsa_api_key: str | None = Field(default=None, alias="DSA_API_KEY")
 
     litellm_base_url: str = Field(..., alias="LITELLM_BASE_URL")
+    litellm_search_tool_name: str = Field(default="", alias="LITELLM_SEARCH_TOOL_NAME",
+                                         pattern=r"^[A-Za-z0-9_-]{0,120}$")
     litellm_api_key: str | None = Field(default=None, alias="LITELLM_API_KEY")
 
     router_rules_path: str = Field(default="/app/api/router/rules.yaml", alias="ROUTER_RULES_PATH")

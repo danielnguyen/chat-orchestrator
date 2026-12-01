@@ -226,6 +226,7 @@ memory_store = MemoryStoreClient(
 litellm = LiteLLMClient(
     base_url=settings.litellm_base_url,
     api_key=settings.litellm_api_key,
+    search_tool_name=settings.litellm_search_tool_name,
     timeout_ms=settings.request_timeout_ms,
 )
 runtime = (

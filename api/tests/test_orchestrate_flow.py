@@ -47240,5 +47240,292 @@ async def test_other_known_surfaces_offer_reads_without_rows(tmp_path, surface):
     )
     assert len(llm.calls) == 1
     assert {t["function"]["name"] for t in llm.calls[0]["tools"]} == (
-        capability_service.ORDINARY_READ_NAMES
+        capability_service.ORDINARY_READ_NAMES - {"search_public_web"}
+    )
+
+
+@pytest.mark.parametrize("query,turn,allowed", [
+    ("Artemis news", "Please search Artemis news today", True),
+    ("Artemis news", "Artemis news; my email is alice@example.com", True),
+    ("Artemis news", "Artemis news; password swordfish", True),
+    ("swordfish", "Artemis news; password swordfish", False),
+    ("swordfish", "Artemis news; password: swordfish", False),
+    ("swordfish", "Artemis news; Bearer swordfish", False),
+    ("swordfish", "Artemis news; Authorization: swordfish", False),
+    ("swordfish", "Artemis news; secret: swordfish", False),
+    ("alice", "Artemis news; email alice@example.com", False),
+    ("com", "Artemis news; email alice@example.com", False),
+    ("beta", "Artemis news; password alpha.beta", False),
+    ("abcd", "Record 12345678-abcd-abcd-abcd-123456789abc", False),
+    ("Hidden Nebula", "What did I mention earlier?", False),
+    ("secret", "My account secret; find Artemis news", False),
+    ("Artemis 2026", "Artemis 2026 news", True),
+    ("5551234567", "My phone is 5551234567", False),
+    ("abc123", "Use abc123", False),
+    ("sk-secretabcdefgh", "Search sk-secretabcdefgh", False),
+    ("example", "Look at https://example.com/private", False),
+    ("site:example.com", "site:example.com", False),
+    ("a " * 110, "a " * 110, False),
+])
+def test_public_search_current_turn_scope(query, turn, allowed):
+    if allowed:
+        assert capability_service.public_search_query(query, turn) == query
+    else:
+        with pytest.raises(ValueError, match="query_rejected"):
+            capability_service.public_search_query(query, turn)
+
+
+@pytest.mark.parametrize("url", ["file:///secret", "https://localhost/x", "http://127.0.0.1/",
+                                 "http://127.1/", "http://[::1]/", "https://10.0.0.1/",
+                                 "https://user:pass@example.com/", "https://host.internal/",
+                                 "https://example.com/\nforged", "javascript:alert(1)",
+                                 "https://example.com/)[forged](https://evil.com)"])
+def test_public_search_rejects_nonpublic_provenance(url):
+    assert capability_service.project_public_search({"results": [
+        {"title": "Title", "url": url, "snippet": "Text"},
+    ]})["items"] == []
+
+
+def test_public_search_projection_is_bounded_and_ignores_forged_fields():
+    result = capability_service.project_public_search({"results": [
+        {"title": f"Source {i}", "url": f"https://example.com/{i}", "snippet": "x" * 4000,
+         "source_ref": "forged", "owner_id": "other"} for i in range(10)
+    ]})
+    assert len(result["items"]) == 5
+    assert all(set(item) == {"title", "url", "snippet"} and len(item["snippet"]) == 1200
+               for item in result["items"])
+    for malformed in (None, [], {}, {"results": "bad"}):
+        with pytest.raises(ValueError):
+            capability_service.project_public_search(malformed)
+    assert capability_service.project_public_search({"results": [None, {},
+        {"title": "[Forged](http://evil)", "url": "https://example.com", "snippet": "x"},
+    ]})["items"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["unknown", "denied", "unavailable", "local_only",
+                                 "sensitive", "containment", "unconfigured"])
+async def test_public_search_denied_paths_never_search(tmp_path, case):
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    memory = FakeMemoryStore()
+    provider = SequenceLiteLLM([_ordinary_completion(
+        _ordinary_call("search_public_web", {"query": "Artemis news"}),
+    ), {"choices": [{"message": {"content": "Lookup unavailable."}}]}])
+    provider.search_tool_name = "" if case == "unconfigured" else "search"
+
+    async def forbidden(**kwargs):
+        pytest.fail("denied search reached provider")
+
+    provider.search_public_web = forbidden
+    payload = _base_payload(surface="unknown_surface" if case == "unknown" else "telegram",
+                            messages=[{"role": "user", "content": "Artemis news"}])
+    if case in {"denied", "unavailable"}:
+        memory.permission_response = {"owner_id": "owner", "surface": "telegram",
+                                      "configured": True, "conversation_context_allowed": False}
+        if case == "unavailable":
+            memory.permission_response = {"invalid": True}
+    if case == "local_only":
+        payload["sensitivity"] = "local_only"
+        models.write_text(models.read_text().replace("provider: cloud", "provider: local"))
+        rules.write_text(rules.read_text().replace("provider: cloud", "provider: local"))
+    if case == "sensitive":
+        payload["surface_context"] = {"sensitivity_level": "highly_sensitive"}
+    await orchestrate_chat(
+        payload=payload, memory_store=memory, runtime=FakeRuntime(), litellm=provider,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="search-denied", persona_containment_enabled=case == "containment",
+    )
+    assert all("search_public_web" not in [t["function"]["name"] for t in c.get("tools", [])]
+               for c in provider.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["repeat", "reworded", "memory", "mixed", "mixed_round", "invalid",
+                                 "timeout", "wrong_key", "malformed", "empty"])
+async def test_public_search_bounded_provider_failures(tmp_path, monkeypatch, case, caplog):
+    from clients.litellm import LiteLLMClient
+
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    requests = []
+    query = "Hidden Nebula" if case in {"memory", "mixed", "mixed_round"} else "Artemis news"
+    args = {"query": query, **({"endpoint": "https://evil"} if case == "invalid" else {})}
+
+    def handle(request):
+        requests.append(request)
+        body = json.loads(request.content)
+        if request.url.path == "/v1/search/public":
+            assert body == {"query": "Artemis news", "max_results": 5}
+            if case == "timeout":
+                raise httpx.ReadTimeout("SECRET QUERY FAILURE")
+            if case == "wrong_key":
+                return httpx.Response(403, json={"secret": "SECRET QUERY FAILURE"})
+            if case == "malformed":
+                return httpx.Response(200, json={"results": "SECRET QUERY FAILURE"})
+            return httpx.Response(200, json={"results": [] if case == "empty" else [
+                {"title": "NASA", "url": "https://nasa.gov/", "snippet": "Launch update"},
+            ]})
+        tool_results = [m for m in body["messages"] if m["role"] == "tool"]
+        if case == "mixed_round" and len(tool_results) == 1:
+            assert "Hidden Nebula" in tool_results[0]["content"]
+            return httpx.Response(200, json=_ordinary_completion(
+                _ordinary_call("search_public_web", args, "public"),
+            ))
+        if not tool_results:
+            if case == "mixed_round":
+                return httpx.Response(200, json=_ordinary_completion(
+                    _ordinary_call("read_recent_notifications", {}, "personal"),
+                ))
+            calls = [_ordinary_call("search_public_web", args)]
+            if case == "mixed":
+                calls.insert(0, _ordinary_call("read_recent_notifications", {}, "personal"))
+            if case in {"repeat", "reworded"}:
+                calls.append(_ordinary_call("search_public_web", {
+                    "query": "news Artemis" if case == "reworded" else query,
+                }, "again"))
+            return httpx.Response(200, json=_ordinary_completion(*calls))
+        return httpx.Response(200, json={"choices": [{
+            "message": {"content": "A bounded answer."},
+        }]})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(
+        **kw, transport=httpx.MockTransport(handle),
+    ))
+    memory = FakeMemoryStore()
+
+    async def pages(**kwargs):
+        page = _delivered_page()
+        page["title"] = "Hidden Nebula"
+        return {"suggestions": [page]}
+
+    memory.list_delivered_suggestions = pages
+    with caplog.at_level(logging.INFO):
+        out = await orchestrate_chat(
+            payload=_base_payload(surface="telegram", messages=[
+                {"role": "user", "content": "Hidden Nebula"},
+                {"role": "assistant", "content": "Remembered."},
+                {"role": "user", "content": "Find Artemis news"},
+            ]), memory_store=memory, runtime=FakeRuntime(),
+            litellm=LiteLLMClient(
+                "https://proxy.example", "PRIVATE KEY", search_tool_name="public",
+            ),
+            rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+            request_id="search-cases",
+        )
+    assert sum(r.url.path.startswith("/v1/search/") for r in requests) == (
+        0 if case in {"memory", "mixed", "mixed_round", "invalid"} else 1
+    )
+    assert out["answer"] == memory.added_messages[-1]["content"]
+    public = [s for s in out["sources"] if "url" in s]
+    assert len(public) == (case in {"repeat", "reworded"})
+    if case in {"mixed", "mixed_round"}:
+        assert any(s["source_ref"]["ref_type"] == "event_log" for s in out["sources"])
+    for value in ("Hidden Nebula", "PRIVATE KEY", "SECRET QUERY FAILURE", "Artemis news"):
+        assert value not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", [
+    "API_KEY", "CLIENT_SECRET", "ACCESS_TOKEN", "AWS_SECRET_ACCESS_KEY",
+])
+@pytest.mark.parametrize("delimiter", [": ", "=", " "])
+@pytest.mark.parametrize("query,allowed", [("amber canary", False), ("Artemis news", True)])
+async def test_public_search_config_credentials_http(tmp_path, monkeypatch, label, delimiter,
+                                                    query, allowed):
+    await _assert_public_query_http(
+        tmp_path, monkeypatch, f"Search Artemis news; {label}{delimiter}amber canary",
+        query, allowed,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,turn,allowed", [
+    ("GPT-5.4", "Search current GPT-5.4 release news", True),
+    ("Claude 4.5", "Find Claude 4.5 release news", True),
+    ("QuasarDB 3.2", "Find QuasarDB 3.2 release news", True),
+    ("QuasarDB 3.2.1", "Find QuasarDB 3.2.1 release news", True),
+    ("Claude 4", "Search Claude 4 news", True),
+    ("GPT-5.4", "Search GPT releases 5 and 4", False),
+    ("QuasarDB 3.2", "Search QuasarDB releases 3.1 and 4.2", False),
+    ("abc123", "Find abc123", False),
+    ("123456789", "Find 123456789", False),
+    ("192.168.1.1", "Find 192.168.1.1", False),
+    ("192.168", "Find 192.168.1.1", False),
+    ("3.2", "Artemis news; ACCESS_TOKEN: 3.2", False),
+])
+async def test_public_search_versions_http(tmp_path, monkeypatch, query, turn, allowed):
+    await _assert_public_query_http(tmp_path, monkeypatch, turn, query, allowed)
+
+
+async def _assert_public_query_http(tmp_path, monkeypatch, turn, query, allowed):
+    from clients.litellm import LiteLLMClient
+
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    searches = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        if request.url.path == "/v1/search/public":
+            searches.append(body)
+            return httpx.Response(200, json={"results": [
+                {"title": "Release notes", "url": "https://example.com/releases",
+                 "snippet": "News"},
+            ]})
+        assert request.url.path == "/v1/chat/completions"
+        if not any(m["role"] == "tool" for m in body["messages"]):
+            return httpx.Response(200, json=_ordinary_completion(
+                _ordinary_call("search_public_web", {"query": query}),
+            ))
+        result = json.loads(next(m["content"] for m in body["messages"] if m["role"] == "tool"))
+        assert result["status"] == ("ok" if allowed else "unavailable")
+        if not allowed:
+            assert result["reason_code"] == "query_rejected"
+        return httpx.Response(200, json={"choices": [{"message": {"content": "A short answer."}}]})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(
+        **kw, transport=httpx.MockTransport(handle),
+    ))
+    memory = FakeMemoryStore()
+    out = await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[{"role": "user", "content": turn}]),
+        memory_store=memory, runtime=FakeRuntime(),
+        litellm=LiteLLMClient("https://proxy.example", search_tool_name="public"),
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="query-boundary-regression",
+    )
+    assert searches == ([{"query": query, "max_results": 5}] if allowed else [])
+    assert out["answer"] == memory.added_messages[-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("private_field", [
+    "API_KEY=amber!canary", "CLIENT_SECRET=amber?canary", "ACCESS_TOKEN=amber;canary",
+    'password: "amber!canary"', "password: 'amber?canary'", 'API_KEY="amber;canary"',
+    'password: "amber\\\"!canary"', 'password: "amber\ncanary"',
+    "API_KEY=amber\ncanary", "private: amber!canary", "my account: amber?canary",
+    'settings=API_KEY: amber!canary', '{"API_KEY": "amber!canary"}',
+])
+@pytest.mark.parametrize("query,allowed", [
+    ("amber", False), ("canary", False), ("Artemis news", True),
+])
+async def test_public_search_complete_private_values_http(
+    tmp_path, monkeypatch, private_field, query, allowed,
+):
+    await _assert_public_query_http(
+        tmp_path, monkeypatch, f"Search Artemis news; {private_field}", query, allowed,
+    )
+
+
+@pytest.mark.asyncio
+async def test_public_search_does_not_guess_end_of_private_field(tmp_path, monkeypatch):
+    await _assert_public_query_http(
+        tmp_path, monkeypatch, 'API_KEY="amber!canary"; Search Artemis news',
+        "Artemis news", False,
     )
