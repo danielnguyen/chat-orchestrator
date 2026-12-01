@@ -3103,13 +3103,14 @@ def public_search_query(query: str, current_turn: str) -> str:
     if not re.fullmatch(r"[^\W_]+(?:[ '-][^\W_]+)*", query, re.UNICODE):
         raise ValueError("query_rejected")
     private = re.compile(
-        r"https?://\S+|[\w.+-]+@[\w.-]+|\b[\w]+[_=:/\\][\w\S]*"
+        # Marked clauses must win over generic identifiers (e.g. "password:").
+        r"\b(?:password|secret|token|api key|authorization|bearer|credential|ssn|"
+        r"address|phone|email|private|confidential)\b[^;!?\n]*"
+        r"|\bmy\s+(?:name|account|patient|employee|home|wife|husband|child)\b[^;!?\n]*"
+        r"|https?://\S+|[\w.+-]+@[\w.-]+|\b[\w]+[_=:/\\][\w\S]*"
         r"|\b(?:sk|ghp|github_pat|xoxb)-?[_-]?[A-Za-z0-9_-]{8,}"
         r"|\b[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\b"
-        r"|\b(?:\d[ .()+-]?){7,}\b"
-        r"|\b(?:password|secret|token|api key|address|phone|email|private|confidential)"
-        r"\b[^;!?\n]*|\bmy\s+(?:name|account|patient|employee|home|wife|husband|child)"
-        r"\b[^;!?\n]*", re.IGNORECASE,
+        r"|\b(?:\d[ .()+-]?){7,}\b", re.IGNORECASE,
     )
     public_text = private.sub(" ", current_turn)
     words = re.findall(r"[^\W_]+", query.casefold())
