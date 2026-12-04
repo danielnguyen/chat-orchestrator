@@ -3,11 +3,16 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
+from clients.mcp import MCPServerConfig
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    mcp_servers: list[MCPServerConfig] = Field(
+        default_factory=list, alias="MCP_SERVERS", max_length=4,
+    )
+
     orch_api_key: str = Field(..., alias="ORCH_API_KEY")
 
     memory_store_base_url: str = Field(..., alias="MEMORY_STORE_BASE_URL")

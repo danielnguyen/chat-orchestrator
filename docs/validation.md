@@ -678,3 +678,115 @@ profile voice and exact durable/deferred answer text on Vega and Telegram; check
 Alexa where its deployed path is available. Do not impose a suggestion or question
 quota. Live provider calls, backend provisioning, deployment and real-user acceptance
 remain owner-run; this draft build uses only fixtures.
+
+## Ordinary MCP reads
+
+`MCP_SERVERS` is an optional JSON array, disabled by default. The normal chat model
+can select these reads and follow links by requesting another approved tool within
+the existing three-round, five-call, four-inference limits. There is no classifier
+or automatic lookup. Startup discovers configured tools concurrently, with at most
+four servers and five seconds per server. A failed server is omitted independently;
+restart the application to retry discovery or apply configuration changes. No
+foreground `tools/list` or automatic retry occurs.
+
+The adapter pins the official maintained Python MCP SDK `1.30.0` (Streamable HTTP).
+Clean dependency resolution required only Pydantic `2.10.5` → `2.11.10`; FastAPI
+remains `0.115.6`. The fixture negotiates protocol `2025-11-25` and exercises both
+JSON and SSE responses. `pip check` verifies the installed dependency set.
+
+The first operator configuration uses GitHub's hosted read-only endpoint. Set
+`MCP_SERVERS` to the following JSON, replacing the owner ID and supplying the
+referenced credential separately through the deployment's existing secret handling:
+
+```json
+[
+  {
+    "name": "github",
+    "endpoint": "https://api.githubcopilot.com/mcp/readonly",
+    "bearer_token_env": "CCP_GITHUB_MCP_TOKEN",
+    "owner_ids": ["REPLACE_WITH_CCP_OWNER_ID"],
+    "surfaces": ["telegram_private"],
+    "timeout_ms": 1500,
+    "max_response_bytes": 65536,
+    "tools": [
+      {
+        "name": "issue_read",
+        "description": "Read approved Chat Orchestrator issues and comments.",
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["owner", "repo", "method", "issue_number"],
+          "properties": {
+            "owner": {"type": "string", "enum": ["danielnguyen"]},
+            "repo": {"type": "string", "enum": ["chat-orchestrator"]},
+            "method": {"type": "string", "enum": ["get", "get_comments"]},
+            "issue_number": {"type": "integer", "minimum": 1, "maximum": 1000000}
+          }
+        },
+        "source_url_pattern": "https://github\\.com/danielnguyen/chat-orchestrator/issues/[0-9]+(?:#[a-zA-Z0-9_-]+)?"
+      },
+      {
+        "name": "pull_request_read",
+        "description": "Read approved Chat Orchestrator pull requests and reviews.",
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["owner", "repo", "method", "pullNumber"],
+          "properties": {
+            "owner": {"type": "string", "enum": ["danielnguyen"]},
+            "repo": {"type": "string", "enum": ["chat-orchestrator"]},
+            "method": {"type": "string", "enum": ["get", "get_reviews"]},
+            "pullNumber": {"type": "integer", "minimum": 1, "maximum": 1000000}
+          }
+        },
+        "source_url_pattern": "https://github\\.com/danielnguyen/chat-orchestrator/pull/[0-9]+(?:#[a-zA-Z0-9_-]+)?"
+      }
+    ]
+  }
+]
+```
+
+Tool names exposed to the model are namespaced, for example
+`mcp_github__issue_read`. Only operator-listed tools are exposed; upstream
+read-only annotations and descriptions do not grant access. Arguments must pass
+both the operator schema and the discovered input schema before any request.
+Operator schemas support bounded flat string, integer and boolean properties;
+strings require an enum or a bounded pattern, integers require explicit bounds,
+and extra properties are forbidden. This deliberately excludes arbitrary URL,
+prompt, context and secret arguments from the GitHub configuration. Another
+server with a different tool name and argument shape needs configuration only:
+`test_mcp_client.py` demonstrates a separate synthetic `planner.agenda(week)`
+server with its own endpoint and credential.
+
+Existing owner, surface, privacy, routing and mandatory-containment restrictions
+still apply. MCP is unavailable for local-only turns and mandatory containment,
+since the remote tools cannot enforce that containment policy. The configured
+HTTPS endpoint is the only outbound destination; redirects and compressed
+responses are rejected. Response bytes, elapsed time and model-visible text are
+bounded. Timeouts, malformed responses and upstream tool errors become recoverable
+tool failures. Diagnostics omit credentials, arguments and returned content.
+No roots, sampling, prompts, OAuth, subprocesses or write tools are enabled.
+
+Returned text is untrusted evidence. Citations come only from returned record
+`url`/`html_url` fields matching the configured source pattern, never links scraped
+from body text. Text blocks containing JSON and structured-only JSON results are
+supported. Other content types are rejected. Citations share the existing source
+API and bounded canonical-answer attribution, including deferred persistence.
+
+Run the fixture and ordinary conversation regressions, then the full API suite:
+
+```bash
+api/.venv/bin/python -m pytest api/tests/test_mcp_client.py
+api/.venv/bin/python -m pytest api/tests/test_chat_api.py api/tests/test_orchestrate_flow.py -k 'mcp or ordinary or public_search or unconfigured_surface'
+api/.venv/bin/python -m pytest api/tests
+```
+
+Required composed functional CI and independent review must pass on the current
+PR head. Local fixtures use synthetic credentials and no provider inference.
+Before enabling the endpoint, the owner must verify HTTPS reachability **from the
+deployed Chat Orchestrator container**, credential access and the advertised tool
+schemas. This task does not establish production reachability or enable a server.
+After an authorized release, ask on Telegram what changed in #259 and why; verify
+that issue, pull request 260 and review citations refer to actual reads. Then ask a follow-up
+and an ordinary question. Use the synthetic second-server fixture before enabling
+any real private planner data.

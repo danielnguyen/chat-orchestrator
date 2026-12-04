@@ -2954,8 +2954,8 @@ def ordinary_read_log(request_id: str, name: str, round_count: int,
     )
 
 
-def ordinary_read_arguments(name: str, raw: Any) -> dict[str, Any]:
-    if name not in ORDINARY_READ_NAMES or not isinstance(raw, str):
+def ordinary_read_arguments(name: str, raw: Any, *, mcp: bool = False) -> dict[str, Any]:
+    if (name not in ORDINARY_READ_NAMES and not mcp) or not isinstance(raw, str):
         raise ValueError("malformed_call")
     if len(raw.encode("utf-8")) > MAX_ARGUMENT_BYTES:
         raise ValueError("malformed_call")
@@ -2971,6 +2971,8 @@ def ordinary_read_arguments(name: str, raw: Any) -> dict[str, Any]:
     args = json.loads(raw, object_pairs_hook=unique_pairs)
     if not isinstance(args, dict):
         raise ValueError("malformed_call")
+    if mcp:
+        return args
     if name == "read_recent_notifications":
         if args:
             raise ValueError("malformed_call")
@@ -3172,7 +3174,8 @@ def project_public_search(response: Any) -> dict[str, Any]:
     return {"status": "ok", "items": items}
 
 
-def public_search_attribution(sources: list[dict[str, Any]], *, spoken: bool) -> str:
+def public_search_attribution(sources: list[dict[str, Any]], *, spoken: bool,
+                              label: str = "Search sources") -> str:
     """Keep canonical attribution short; complete URLs remain in the sources API."""
     entries = []
     for source in sources[:2]:
@@ -3188,4 +3191,4 @@ def public_search_attribution(sources: list[dict[str, Any]], *, spoken: bool) ->
     suffix = "; ".join(entries)
     if len(sources) > 2:
         suffix += f"; and {len(sources) - 2} more sources"
-    return ("\n\nSearch sources: " + suffix + ".") if entries else ""
+    return ("\n\n" + label + ": " + suffix + ".") if entries else ""
