@@ -13,6 +13,7 @@ from uuid import uuid4
 import httpx
 from clients.data_source_aggregator import DataSourceAggregatorClient
 from clients.litellm import LiteLLMClient
+from clients.mcp import MCPClient
 from clients.memory_store import (
     MemoryStoreClient,
     _validate_conversation_projection,
@@ -192,6 +193,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await memory_client.open()
         memory_opened = True
         await memory_client.reconcile_interrupted_work()
+        await mcp_client.refresh()
         yield
     finally:
         _presence_stopping = True
@@ -217,6 +219,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Chat Orchestrator", version="0.1.0", lifespan=lifespan)
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+mcp_client = MCPClient(settings.mcp_servers)
 
 memory_store = MemoryStoreClient(
     base_url=settings.memory_store_base_url,
@@ -577,6 +581,7 @@ async def chat(body: ChatRequest, request: Request = None) -> ChatResponse:
             interrupt_policy_mode=body.interrupt_policy_mode,
             dsa=dsa,
             dsa_enabled=settings.dsa_enabled,
+            mcp_client=mcp_client,
             read_max_rounds=settings.read_max_rounds,
             read_max_calls=settings.read_max_calls,
             read_max_inferences=settings.read_max_inferences,

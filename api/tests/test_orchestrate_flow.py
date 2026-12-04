@@ -47529,3 +47529,157 @@ async def test_public_search_does_not_guess_end_of_private_field(tmp_path, monke
         tmp_path, monkeypatch, 'API_KEY="amber!canary"; Search Artemis news',
         "Artemis news", False,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["unknown", "denied", "unavailable", "local_only",
+                                 "sensitive", "containment", "owner", "unregistered"])
+async def test_mcp_denied_ordinary_paths_never_connect(tmp_path, monkeypatch, case):
+    from clients.mcp import MCPClient
+    from test_mcp_client import MCPFixture
+
+    monkeypatch.setenv("MCP_FIXTURE_TOKEN", "github-fixture-secret")
+    fixture = MCPFixture()
+    client = MCPClient(fixture.servers, transport_factory=fixture.transport)
+    await client.refresh()
+    fixture.requests.clear()
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    memory = FakeMemoryStore()
+    tool = "mcp_unknown__issue_read" if case == "unregistered" else "mcp_github__issue_read"
+    provider = SequenceLiteLLM([_ordinary_completion(_ordinary_call(tool, {
+        "owner": "danielnguyen", "repo": "chat-orchestrator", "method": "get", "issue_number": 259,
+    })), {"choices": [{"message": {"content": "Lookup unavailable."}}]}])
+    payload = _base_payload(surface="unknown_surface" if case == "unknown" else "telegram",
+                            messages=[{"role": "user", "content": "Explain #259"}])
+    if case in {"denied", "unavailable"}:
+        memory.permission_response = {"owner_id": "owner", "surface": "telegram",
+                                      "configured": True, "conversation_context_allowed": False}
+        if case == "unavailable":
+            memory.permission_response = {"invalid": True}
+    if case == "local_only":
+        payload["sensitivity"] = "local_only"
+        models.write_text(models.read_text().replace("provider: cloud", "provider: local"))
+        rules.write_text(rules.read_text().replace("provider: cloud", "provider: local"))
+    if case == "sensitive":
+        payload["surface_context"] = {"sensitivity_level": "highly_sensitive"}
+    if case == "owner":
+        payload["owner_id"] = "different_owner"
+    await orchestrate_chat(
+        payload=payload, memory_store=memory, runtime=FakeRuntime(), litellm=provider,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-denied", persona_containment_enabled=case == "containment",
+        mcp_client=client,
+    )
+    assert fixture.requests == []
+    if case != "unregistered":
+        assert all(not t["function"]["name"].startswith("mcp_")
+                   for c in provider.calls for t in c.get("tools", []))
+
+
+@pytest.mark.asyncio
+async def test_mcp_result_instructions_cannot_expand_authority(tmp_path, monkeypatch):
+    from clients.mcp import MCPClient
+    from test_mcp_client import MCPFixture
+
+    monkeypatch.setenv("MCP_FIXTURE_TOKEN", "github-fixture-secret")
+    fixture = MCPFixture()
+    client = MCPClient(fixture.servers, transport_factory=fixture.transport)
+    await client.refresh()
+    fixture.requests.clear()
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    args = {"owner": "danielnguyen", "repo": "chat-orchestrator",
+            "method": "get", "issue_number": 259}
+    provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call("mcp_github__issue_read", args, "good")),
+        _ordinary_completion(
+            _ordinary_call("mcp_github__delete_repository", {}, "write"),
+            _ordinary_call("mcp_github__issue_read",
+                           {**args, "repo": "unapproved"}, "scope"),
+            _ordinary_call("mcp_github__issue_read",
+                           {**args, "url": "https://evil.example"}, "url"),
+        ),
+        {"choices": [{"message": {"content": "Only the approved issue was read."}}]},
+    ])
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=FakeMemoryStore(),
+        runtime=FakeRuntime(), litellm=provider, mcp_client=client,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-hostile",
+    )
+    assert len(fixture.calls) == 1
+    assert fixture.calls[0]["arguments"] == args
+    assert len([b for _, b in fixture.requests if b["method"] == "initialize"]) == 1
+    assert len(provider.calls) == 3
+    assert "tool_denied" in str(provider.calls[-1]["messages"])
+
+
+@pytest.mark.asyncio
+async def test_mcp_tools_removed_for_fallback_without_tool_support(tmp_path, monkeypatch):
+    from clients.mcp import MCPClient
+    from test_mcp_client import MCPFixture
+
+    monkeypatch.setenv("MCP_FIXTURE_TOKEN", "github-fixture-secret")
+    fixture = MCPFixture()
+    client = MCPClient(fixture.servers, transport_factory=fixture.transport)
+    await client.refresh()
+    fixture.requests.clear()
+    rules, models = _write_default_route_files(tmp_path)
+    rules.write_text(rules.read_text().replace(
+        "fallbacks: []", "fallbacks: [{selected_model: zz-fallback-model, provider: cloud}]",
+    ))
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud") +
+                      "  zz-fallback-model:\n    provider: cloud\n    max_context_tokens: 128000\n")
+    provider = FakeLiteLLM(fail_first=True)
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=FakeMemoryStore(),
+        runtime=FakeRuntime(), litellm=provider, mcp_client=client,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-fallback",
+    )
+    assert len(provider.calls) == 2
+    assert any(t["function"]["name"].startswith("mcp_") for t in provider.calls[0]["tools"])
+    assert provider.calls[1]["tools"] == []
+    assert fixture.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["timeout", "malformed"])
+async def test_mcp_failures_return_to_model_as_tool_failures(tmp_path, monkeypatch, mode):
+    from clients.mcp import MCPClient
+    from test_mcp_client import MCPFixture, github_config
+
+    monkeypatch.setenv("MCP_FIXTURE_TOKEN", "github-fixture-secret")
+    fixture = MCPFixture([github_config(timeout_ms=1000)])
+    client = MCPClient(fixture.servers, transport_factory=fixture.transport)
+    await client.refresh()
+    fixture.mode = mode
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                               "    provider: cloud"))
+    provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call("mcp_github__issue_read", {
+            "owner": "danielnguyen", "repo": "chat-orchestrator", "method": "get",
+            "issue_number": 259,
+        })),
+        {"choices": [{"message": {"content": "The source is unavailable right now."}}]},
+    ])
+    out = await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=FakeMemoryStore(),
+        runtime=FakeRuntime(), litellm=provider, mcp_client=client,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-failure",
+    )
+    assert len(provider.calls) == 2
+    assert len(fixture.calls) == 1
+    result = next(m for m in provider.calls[-1]["messages"] if m["role"] == "tool")
+    assert json.loads(result["content"]) == {
+        "status": "unavailable", "reason_code": "tool_failure", "items": [],
+    }
+    assert out["answer"] == "The source is unavailable right now."
+    assert [source["artifact_id"] for source in out["sources"]] == ["a-1"]
+    assert all("url" not in source for source in out["sources"])

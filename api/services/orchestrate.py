@@ -3628,7 +3628,8 @@ def _ordinary_read_completion(message: Any) -> bool:
     return isinstance(calls, list) and any(
         isinstance(call, dict) and isinstance(call.get("function"), dict)
         and isinstance(call["function"].get("name"), str)
-        and call["function"]["name"] in ORDINARY_READ_NAMES for call in calls
+        and (call["function"]["name"] in ORDINARY_READ_NAMES
+             or call["function"]["name"].startswith("mcp_")) for call in calls
     )
 
 
@@ -3707,7 +3708,9 @@ async def _run_ordinary_reads(
                     if name == "search_public_web":
                         public_search_attempted = True
                     try:
-                        arguments = ordinary_read_arguments(name, call["function"].get("arguments"))
+                        arguments = ordinary_read_arguments(
+                            name, call["function"].get("arguments"), mcp=name.startswith("mcp_"),
+                        )
                     except (ValueError, TypeError, RecursionError):
                         reason = "malformed_call"
                     else:
@@ -3720,8 +3723,13 @@ async def _run_ordinary_reads(
                                 result = await execute(name, arguments)
                                 if result.get("status") != "ok":
                                     reason = (result.get("reason_code", "tool_denied")
-                                              if name == "search_public_web" else "tool_denied")
+                                              if name == "search_public_web" else "tool_failure"
+                                              if name.startswith("mcp_")
+                                              and result.get("status") == "unavailable"
+                                              else "tool_denied")
                                 else:
+                                    if name.startswith("mcp_"):
+                                        trace["mcp_read"] = True
                                     ordinary_read_log(
                                         request_id, name, trace["round_count"],
                                         trace["call_count"], "executed",
@@ -3735,7 +3743,7 @@ async def _run_ordinary_reads(
                 result = {"status": "unavailable", "reason_code": reason, "items": []}
             if result is not None:
                 for item in result.get("items", []):
-                    if name == "search_public_web":
+                    if name == "search_public_web" or (name.startswith("mcp_") and "url" in item):
                         sources.append({"title": item["title"], "url": item["url"],
                                         "source_ref": {"ref_type": "external_source",
                                                        "ref_id": item["url"]}})
@@ -9938,6 +9946,7 @@ async def orchestrate_chat(
     interrupt_policy_mode: str = "off",
     dsa: DataSourceAggregatorClient | None = None,
     dsa_enabled: bool = False,
+    mcp_client: Any | None = None,
     read_max_rounds: int = 3,
     read_max_calls: int = 5,
     read_max_inferences: int = 4,
@@ -13697,6 +13706,15 @@ async def orchestrate_chat(
                         effective_payload=effective_payload,
                     )):
                 read_tools.append(PUBLIC_WEB_SEARCH_TOOL)
+            if (mcp_client is not None and not local_only
+                    and _classifier_cloud_allowed(
+                        provider="cloud", local_only=local_only, routing_policy=routing_policy,
+                        effective_payload=effective_payload,
+                    )):
+                read_tools.extend(mcp_client.descriptors(
+                    owner_id=payload["owner_id"],
+                    surface=resolve_privacy_surface(effective_payload),
+                ))
             provider_tools = [*provider_tools, *read_tools]
         read_exposure = {
             "offered_count": len(read_tools),
@@ -13951,8 +13969,9 @@ async def orchestrate_chat(
                         routing_policy=routing_policy, effective_payload=effective_payload,
                     )
                 ):
+                    read_names = {tool["function"]["name"] for tool in read_tools}
                     provider_tools = [t for t in provider_tools
-                                      if t["function"]["name"] not in ORDINARY_READ_NAMES]
+                                      if t["function"]["name"] not in read_names]
                     read_tools = []
                 fallback_started = perf_counter()
                 try:
@@ -14090,6 +14109,15 @@ async def orchestrate_chat(
         ordinary_read_used = initial_message is None or _ordinary_read_completion(initial_message)
         if ordinary_read_used:
             async def execute_read(name, arguments):
+                if name.startswith("mcp_") and mcp_client is not None:
+                    return await mcp_client.read(
+                        name, arguments, owner_id=payload["owner_id"],
+                        surface=resolve_privacy_surface(effective_payload),
+                        allowed=read_unavailable_reason is None and name in {
+                            tool["function"]["name"] for tool in read_tools
+                        }, local_only=local_only,
+                        containment_policy=mandatory_policy.containment_policy,
+                    )
                 if name == "search_public_web":
                     try:
                         query = public_search_query(arguments["query"], last_user_text)
@@ -14734,7 +14762,10 @@ async def orchestrate_chat(
             # Append before canonical persistence/deferred delivery and privacy shaping.
             context = effective_payload.get("surface_context") or {}
             answer += public_search_attribution(
-                public_sources, spoken=(context.get("spoken_output") is True
+                public_sources, label=("Sources" if prompt.trace.get(
+                    "ordinary_reads", {},
+                ).get("mcp_read") else "Search sources"),
+                spoken=(context.get("spoken_output") is True
                                         or context.get("output_format") == "speech"),
             )
         elif any(reason in {"query_rejected", "search_unavailable", "search_no_results"}
