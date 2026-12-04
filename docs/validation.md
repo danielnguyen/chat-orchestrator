@@ -787,6 +787,6 @@ Before enabling the endpoint, the owner must verify HTTPS reachability **from th
 deployed Chat Orchestrator container**, credential access and the advertised tool
 schemas. This task does not establish production reachability or enable a server.
 After an authorized release, ask on Telegram what changed in #259 and why; verify
-that issue, PR #260 and review citations refer to actual reads. Then ask a follow-up
+that issue, pull request 260 and review citations refer to actual reads. Then ask a follow-up
 and an ordinary question. Use the synthetic second-server fixture before enabling
 any real private planner data.
