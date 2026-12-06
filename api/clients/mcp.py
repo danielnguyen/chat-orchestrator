@@ -307,7 +307,8 @@ def _admit_remote_schema(schema, operator_schema):
         if (not isinstance(prop, dict)
                 or set(prop) - {"type", "enum", "description", "default", "title", "minimum",
                                 "maximum", "minLength", "maxLength", "pattern"}
-                or prop.get("type") not in {"string", "integer", "boolean"}
+                or (prop.get("type") not in {"string", "integer", "boolean"}
+                    and not (prop.get("type") == "number" and operator["type"] == "integer"))
                 or ("pattern" in prop and prop["pattern"] != operator.get("pattern"))):
             return None
         admitted[name] = prop
