@@ -111,6 +111,13 @@ class Settings(BaseSettings):
     dsa_enabled: bool = Field(default=False, alias="DSA_ENABLED")
     dsa_api_key: str | None = Field(default=None, alias="DSA_API_KEY")
 
+    mcp_enabled: bool = Field(default=False, alias="MCP_ENABLED")
+    mcp_gateway_url: str | None = Field(default=None, alias="MCP_GATEWAY_URL")
+    mcp_gateway_api_key: str | None = Field(default=None, alias="MCP_GATEWAY_API_KEY", repr=False)
+    mcp_allow_private_http: bool = Field(default=False, alias="MCP_ALLOW_PRIVATE_HTTP")
+    mcp_timeout_ms: int = Field(default=15000, alias="MCP_TIMEOUT_MS", ge=100, le=30000)
+    mcp_refresh_seconds: int = Field(default=60, alias="MCP_REFRESH_SECONDS", ge=5, le=3600)
+
     litellm_base_url: str = Field(..., alias="LITELLM_BASE_URL")
     litellm_search_tool_name: str = Field(default="", alias="LITELLM_SEARCH_TOOL_NAME",
                                          pattern=r"^[A-Za-z0-9_-]{0,120}$")
@@ -152,6 +159,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_claim_capture_runtime(self) -> Settings:
+        if self.mcp_enabled and not self.mcp_gateway_url:
+            raise ValueError("MCP_ENABLED requires MCP_GATEWAY_URL")
         if self.progressive_feedback_enabled and (
             not self.cognitive_runtime_base_url or not all((
                 self.cognitive_runtime_interaction_governance_enabled,

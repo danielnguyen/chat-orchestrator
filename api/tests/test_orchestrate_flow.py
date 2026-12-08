@@ -47529,3 +47529,479 @@ async def test_public_search_does_not_guess_end_of_private_field(tmp_path, monke
         tmp_path, monkeypatch, 'API_KEY="amber!canary"; Search Artemis news',
         "Artemis news", False,
     )
+
+
+# Input schemas captured from planner b9727647 and GitHub MCP v2.3.0 through
+# Agentgateway v1.8.1. These are protocol fixtures, not operator policy.
+_MCP_CONVERSATION_TOOLS = [{'name': 'planner_compare_career_scenarios',
+  'description': 'Temporary comparison of 1–5 gross annual salaries from a job-change age. '
+                 'Preferred retirement defaults to the saved age; searches the first passing '
+                 'full-retirement date through age 65 or plan end using illustrative Ontario '
+                 'payroll and saved personal saving. Does not save changes.',
+  'inputSchema': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
+                  'type': 'object',
+                  'properties': {'jobChangeAge': {'type': 'number',
+                                                  'minimum': 18,
+                                                  'exclusiveMaximum': 65},
+                                 'annualGrossSalaries': {'minItems': 1,
+                                                         'maxItems': 5,
+                                                         'type': 'array',
+                                                         'items': {'$ref': '#/$defs/__schema0'}},
+                                 'preferredRetirementAge': {'type': 'number',
+                                                            'minimum': 19,
+                                                            'maximum': 65}},
+                  'required': ['jobChangeAge', 'annualGrossSalaries'],
+                  'additionalProperties': False,
+                  '$defs': {'__schema0': {'type': 'number', 'minimum': 0, 'maximum': 1000000}}},
+  'annotations': {'readOnlyHint': True,
+                  'destructiveHint': False,
+                  'idempotentHint': True,
+                  'openWorldHint': False}},
+ {'name': 'github_issue_read',
+  'description': 'Get information about a specific issue in a GitHub repository.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'issue_number': {'type': 'number',
+                                                  'description': 'The number of the issue'},
+                                 'method': {'type': 'string',
+                                            'description': 'The read operation to perform on a '
+                                                           'single issue.\n'
+                                                           'Options are:\n'
+                                                           '1. get - Get issue details. Also '
+                                                           'returns best-effort hierarchy flags '
+                                                           '(`has_parent`, `has_children`); '
+                                                           '`parent` and `sub_issues_summary` '
+                                                           'are optional relationship summaries, '
+                                                           'and `closed_by_pull_requests` '
+                                                           'summarizes the pull requests '
+                                                           'configured to close the issue as '
+                                                           '`total_count` plus up to 5 '
+                                                           '`references`.\n'
+                                                           '2. get_comments - Get issue '
+                                                           'comments.\n'
+                                                           '3. get_sub_issues - Get sub-issues '
+                                                           '(children) of the issue.\n'
+                                                           '4. get_parent - Get the parent '
+                                                           'issue, if this issue is a sub-issue '
+                                                           'of another.\n'
+                                                           '5. get_labels - Get labels assigned '
+                                                           'to the issue.\n',
+                                            'enum': ['get',
+                                                     'get_comments',
+                                                     'get_sub_issues',
+                                                     'get_parent',
+                                                     'get_labels']},
+                                 'owner': {'type': 'string',
+                                           'description': 'The owner of the repository',
+                                           'x-mcp-header': 'owner'},
+                                 'page': {'type': 'number',
+                                          'description': 'Page number for pagination (min 1)',
+                                          'minimum': 1},
+                                 'perPage': {'type': 'number',
+                                             'description': 'Results per page for pagination '
+                                                            '(min 1, max 100)',
+                                             'minimum': 1,
+                                             'maximum': 100},
+                                 'repo': {'type': 'string',
+                                          'description': 'The name of the repository',
+                                          'x-mcp-header': 'repo'}},
+                  'required': ['method', 'owner', 'repo', 'issue_number']},
+  'annotations': {'title': 'Get issue details', 'readOnlyHint': True, 'idempotentHint': False}},
+ {'name': 'github_pull_request_read',
+  'description': 'Get information on a specific pull request in GitHub repository.',
+  'inputSchema': {'type': 'object',
+                  'properties': {'after': {'type': 'string',
+                                           'description': 'Cursor for pagination, used only by '
+                                                          'the get_review_comments method. Pass '
+                                                          'the endCursor from the previous '
+                                                          "page's PageInfo to fetch the next "
+                                                          'page.'},
+                                 'method': {'type': 'string',
+                                            'description': 'Action to specify what pull request '
+                                                           'data needs to be retrieved from '
+                                                           'GitHub. \n'
+                                                           'Possible options: \n'
+                                                           ' 1. get - Get details of a specific '
+                                                           'pull request.\n'
+                                                           ' 2. get_diff - Get the diff of a '
+                                                           'pull request.\n'
+                                                           ' 3. get_status - Get combined commit '
+                                                           'status of a head commit in a pull '
+                                                           'request.\n'
+                                                           ' 4. get_files - Get the list of '
+                                                           'files changed in a pull request. Use '
+                                                           'with pagination parameters to '
+                                                           'control the number of results '
+                                                           'returned.\n'
+                                                           ' 5. get_commits - Get the list of '
+                                                           'commits on a pull request. Use with '
+                                                           'pagination parameters to control the '
+                                                           'number of results returned.\n'
+                                                           ' 6. get_review_comments - Get review '
+                                                           'threads on a pull request. Each '
+                                                           'thread contains logically grouped '
+                                                           'review comments made on the same '
+                                                           'code location during pull request '
+                                                           'reviews. Returns thread metadata and '
+                                                           'comments with nullable current and '
+                                                           'original line-range coordinates '
+                                                           '(line, start_line, original_line, '
+                                                           'original_start_line). Current '
+                                                           'coordinates are omitted when '
+                                                           'unavailable, such as for outdated '
+                                                           'comments. Use cursor-based '
+                                                           'pagination (perPage, after) to '
+                                                           'control results.\n'
+                                                           ' 7. get_reviews - Get the reviews on '
+                                                           'a pull request. When asked for '
+                                                           'review comments, use '
+                                                           'get_review_comments method. Use with '
+                                                           'pagination parameters to control the '
+                                                           'number of results returned.\n'
+                                                           ' 8. get_comments - Get comments on a '
+                                                           'pull request. Use this if user '
+                                                           "doesn't specifically want review "
+                                                           'comments. Use with pagination '
+                                                           'parameters to control the number of '
+                                                           'results returned.\n'
+                                                           ' 9. get_check_runs - Get check runs '
+                                                           'for the head commit of a pull '
+                                                           'request. Check runs are the '
+                                                           'individual CI/CD jobs and checks '
+                                                           'that run on the PR.\n',
+                                            'enum': ['get',
+                                                     'get_diff',
+                                                     'get_status',
+                                                     'get_files',
+                                                     'get_commits',
+                                                     'get_review_comments',
+                                                     'get_reviews',
+                                                     'get_comments',
+                                                     'get_check_runs']},
+                                 'owner': {'type': 'string',
+                                           'description': 'Repository owner',
+                                           'x-mcp-header': 'owner'},
+                                 'page': {'type': 'number',
+                                          'description': 'Page number for pagination (min 1)',
+                                          'minimum': 1},
+                                 'perPage': {'type': 'number',
+                                             'description': 'Results per page for pagination '
+                                                            '(min 1, max 100)',
+                                             'minimum': 1,
+                                             'maximum': 100},
+                                 'pullNumber': {'type': 'number',
+                                                'description': 'Pull request number'},
+                                 'repo': {'type': 'string',
+                                          'description': 'Repository name',
+                                          'x-mcp-header': 'repo'}},
+                  'required': ['method', 'owner', 'repo', 'pullNumber']},
+  'annotations': {'title': 'Get details for a single pull request',
+                  'readOnlyHint': True,
+                  'idempotentHint': False}}]
+
+
+class ConversationMCPGateway:
+    """Keep real catalog validation and replace only the remote execution boundary."""
+
+    def __init__(self):
+        from clients.mcp import CatalogSnapshot
+
+        self.catalog = CatalogSnapshot.from_tools(copy.deepcopy(_MCP_CONVERSATION_TOOLS))
+        self.names = {
+            tool["name"]: next(iter(CatalogSnapshot.from_tools([tool]).names))
+            for tool in _MCP_CONVERSATION_TOOLS
+        }
+        self.calls = []
+        self.snapshots = []
+        self.responses = []
+
+    def snapshot(self):
+        self.snapshots.append(self.catalog)
+        return self.catalog
+
+    async def call_tool(self, snapshot, name, arguments, *, request_id):
+        assert name in snapshot.names
+        self.calls.append((snapshot, name, copy.deepcopy(arguments), request_id))
+        if self.responses:
+            response = self.responses.pop(0)
+            if isinstance(response, BaseException):
+                raise response
+            return response
+        return {"status": "ok", "items": [{
+            "source_ref": "mcp:fixture:salary-comparison",
+            "text": "Synthetic comparison result.",
+        }]}
+
+
+def _mcp_route_files(tmp_path):
+    rules, models = _write_default_route_files(tmp_path)
+    models.write_text(models.read_text().replace("    provider: cloud",
+                                               "    tools: true\n    provider: cloud"))
+    return rules, models
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "unknown", "denied", "unavailable", "wrong_owner", "wrong_surface",
+    "local_only", "sensitive", "containment", "unsupported",
+])
+async def test_mcp_conversation_denials_prevent_execution(tmp_path, case):
+    rules, models = _mcp_route_files(tmp_path)
+    gateway, memory = ConversationMCPGateway(), FakeMemoryStore()
+    name = gateway.names["planner_compare_career_scenarios"]
+    provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call(name, {
+            "jobChangeAge": 40, "annualGrossSalaries": [75000.25],
+        })),
+        {"choices": [{"message": {"content": "The lookup is unavailable."}}]},
+    ])
+    payload = _base_payload(surface="unknown_surface" if case == "unknown" else "telegram")
+    if case in {"denied", "wrong_owner", "wrong_surface"}:
+        permission = await memory.get_presence_surface_permission(
+            owner_id="owner", surface="telegram",
+        )
+        if case == "denied":
+            permission["conversation_context_allowed"] = False
+        elif case == "wrong_owner":
+            permission["owner_id"] = "another-owner"
+        else:
+            permission["surface"] = "g2"
+        memory.permission_response = permission
+    if case == "unavailable":
+        memory.permission_error = RuntimeError("PRIVATE permission failure")
+    if case == "local_only":
+        payload["sensitivity"] = "local_only"
+        rules.write_text(rules.read_text().replace("provider: cloud", "provider: local"))
+        models.write_text(models.read_text().replace("provider: cloud", "provider: local"))
+    if case == "sensitive":
+        payload["surface_context"] = {"sensitivity_level": "highly_sensitive"}
+    if case == "unsupported":
+        models.write_text(models.read_text().replace("    tools: true\n", ""))
+    await orchestrate_chat(
+        payload=payload, memory_store=memory, runtime=FakeRuntime(), litellm=provider,
+        mcp=gateway, rules_path=str(rules), model_registry_path=str(models),
+        allow_manual_override=True, request_id="mcp-denied",
+        persona_containment_enabled=case == "containment",
+    )
+    assert gateway.calls == []
+    assert all(not (gateway.catalog.names & {t["function"]["name"]
+               for t in call.get("tools", [])}) for call in provider.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [
+    {"jobChangeAge": 40, "annualGrossSalaries": ["75000"]},
+    {"jobChangeAge": 65, "annualGrossSalaries": [75000]},
+    {"jobChangeAge": 40, "annualGrossSalaries": []},
+    {"jobChangeAge": 40, "annualGrossSalaries": [75000], "owner_id": "another-owner"},
+])
+async def test_mcp_invalid_arguments_do_not_reach_gateway(tmp_path, arguments):
+    rules, models = _mcp_route_files(tmp_path)
+    gateway = ConversationMCPGateway()
+    provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call(gateway.names["planner_compare_career_scenarios"],
+                                             arguments)),
+        {"choices": [{"message": {"content": "The comparison could not be read."}}]},
+    ])
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=FakeMemoryStore(),
+        runtime=FakeRuntime(), litellm=provider, mcp=gateway,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-invalid",
+    )
+    assert gateway.calls == []
+    result = next(m for m in provider.calls[-1]["messages"] if m["role"] == "tool")
+    assert json.loads(result["content"])["reason_code"] == "malformed_call"
+
+
+@pytest.mark.asyncio
+async def test_mcp_mixed_action_unknown_duplicate_and_failure_preserve_read_budget(
+    tmp_path, caplog,
+):
+    rules, models = _mcp_route_files(tmp_path)
+    gateway, memory, runtime = ConversationMCPGateway(), FakeMemoryStore(), FakeRuntime()
+    name = gateway.names["planner_compare_career_scenarios"]
+    args = {"jobChangeAge": 40, "annualGrossSalaries": [75000.25]}
+    gateway.responses = [RuntimeError("PRIVATE remote error"), {"status": "ok", "items": [
+        {"source_ref": "mcp:fixture:second-comparison", "text": "PRIVATE source body"},
+    ]}]
+    provider = SequenceLiteLLM([
+        _ordinary_completion(
+            _ordinary_call(name, args, "one"),
+            _ordinary_call("send_message", {"body": "PRIVATE action argument"}, "two"),
+            _ordinary_call(name, args, "three"),
+        ),
+        _ordinary_completion(
+            _ordinary_call("mcp_unknown", {}, "four"),
+            _ordinary_call(name, {**args, "jobChangeAge": 41}, "five"),
+            _ordinary_call(name, {**args, "jobChangeAge": 42}, "six"),
+        ),
+        {"choices": [{"message": {"content": "The second comparison is available."}}]},
+    ])
+    with caplog.at_level(logging.INFO):
+        result = await orchestrate_chat(
+            payload=_base_payload(surface="telegram"), memory_store=memory, runtime=runtime,
+            litellm=provider, mcp=gateway, rules_path=str(rules),
+            model_registry_path=str(models), allow_manual_override=True, request_id="mcp-mixed",
+        )
+    assert len(gateway.calls) == 2 and len(provider.calls) == 3
+    assert provider.calls[-1]["tools"] == []
+    assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
+    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]["ordinary_reads"]
+    assert trace["call_count"] == 5 and trace["round_count"] == 2
+    assert {"tool_failure", "tool_denied", "duplicate_blocked", "budget_exhausted"} <= set(
+        trace["reasons"],
+    )
+    assert any(s["source_ref"]["ref_id"] == "mcp:fixture:second-comparison"
+               for s in result["sources"])
+    assert "PRIVATE" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_mcp_provider_fallback_removes_dynamic_tools(tmp_path):
+    rules, models = _mcp_route_files(tmp_path)
+    rules.write_text(rules.read_text().replace(
+        "      fallbacks: []", "      fallbacks:\n"
+        "        - selected_model: z-fallback\n          provider: cloud",
+    ))
+    models.write_text(models.read_text() + "  z-fallback:\n    provider: cloud\n"
+                      "    max_context_tokens: 128000\n")
+    gateway = ConversationMCPGateway()
+    name = gateway.names["planner_compare_career_scenarios"]
+    provider = SequenceLiteLLM([
+        RuntimeError("primary failed"),
+        _ordinary_completion(_ordinary_call(name, {
+            "jobChangeAge": 40, "annualGrossSalaries": [75000.25],
+        })),
+        {"choices": [{"message": {"content": "The lookup is unavailable."}}]},
+    ])
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=FakeMemoryStore(),
+        runtime=FakeRuntime(), litellm=provider, mcp=gateway,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-fallback",
+    )
+    assert gateway.catalog.names <= {t["function"]["name"]
+                                     for t in provider.calls[0]["tools"]}
+    assert all(not gateway.catalog.names.intersection(t["function"]["name"]
+               for t in call.get("tools", [])) for call in provider.calls[1:])
+    assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_catalog_refresh_does_not_change_inflight_snapshot(tmp_path):
+    from clients.mcp import CatalogSnapshot
+
+    rules, models = _mcp_route_files(tmp_path)
+    gateway, memory = ConversationMCPGateway(), FakeMemoryStore()
+    snapshot = gateway.catalog
+    name = gateway.names["planner_compare_career_scenarios"]
+    arguments = {"jobChangeAge": 40, "annualGrossSalaries": [75000.25]}
+
+    class RefreshingProvider(SequenceLiteLLM):
+        async def chat(self, **kwargs):
+            response = await super().chat(**kwargs)
+            # Simulate the lifecycle refresher replacing the catalog after turn admission.
+            gateway.catalog = CatalogSnapshot.from_tools([])
+            return response
+
+    provider = RefreshingProvider([
+        _ordinary_completion(_ordinary_call(name, arguments, "first")),
+        _ordinary_completion(_ordinary_call(name, {**arguments, "jobChangeAge": 41}, "second")),
+        {"choices": [{"message": {"content": "Two comparisons read."}}]},
+    ])
+    result = await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=memory,
+        runtime=FakeRuntime(), litellm=provider, mcp=gateway,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-refresh",
+    )
+    assert result["answer"] == "Two comparisons read."
+    assert len(gateway.calls) == 2
+    assert all(call[0] is snapshot for call in gateway.calls)
+    assert gateway.catalog.names == frozenset()
+    provider = FakeLiteLLM(content="Ordinary conversation continues.")
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=FakeMemoryStore(),
+        runtime=FakeRuntime(), litellm=provider, mcp=gateway,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-refreshed-turn",
+    )
+    assert not snapshot.names.intersection(t["function"]["name"]
+                                          for t in provider.calls[0].get("tools", []))
+    assert len(gateway.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_initial_prompt_budget(tmp_path):
+    from clients.mcp import CatalogSnapshot
+
+    rules, models = _mcp_route_files(tmp_path)
+    models.write_text(models.read_text().replace("max_context_tokens: 128000",
+                                               "max_context_tokens: 8192"))
+    gateway, memory = ConversationMCPGateway(), FakeMemoryStore()
+    gateway.catalog = CatalogSnapshot.from_tools([
+        {"name": f"configured_read_{index}", "description": "Read a configured record. " * 40,
+         "inputSchema": {"type": "object", "properties": {}},
+         "annotations": {"readOnlyHint": True}}
+        for index in range(32)
+    ])
+    assert len(gateway.catalog.names) == 32
+    provider = FakeLiteLLM(content="Ordinary conversation remains available.")
+    result = await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=memory,
+        runtime=FakeRuntime(), litellm=provider, mcp=gateway,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-initial-budget",
+    )
+    assert result["answer"] == memory.added_messages[-1]["content"] == (
+        "Ordinary conversation remains available."
+    )
+    assert len(provider.calls) == 1 and gateway.calls == []
+    offered = {tool["function"]["name"] for tool in provider.calls[0].get("tools", [])}
+    assert offered == {"read_recent_notifications"}
+    assert not offered.intersection(gateway.catalog.names)
+    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
+    assert trace["ordinary_read_exposure"]["mcp_reason"] == "prompt_budget_exhausted"
+    assert trace["ordinary_read_exposure"]["reason_code"] == "configured_allowed"
+    budget = trace["prompt_budget"]["effective_hard_input_budget"]
+    actual = [provider.calls[0]["messages"], provider.calls[0]["tools"]]
+    assert len(json.dumps(actual).encode()) // 3 <= budget
+    with_catalog = [actual[0], [*actual[1], *gateway.catalog.descriptors()]]
+    assert len(json.dumps(with_catalog).encode()) // 3 > budget
+
+
+@pytest.mark.asyncio
+async def test_mcp_source_urls_preserve_canonical_references_without_search_attribution(tmp_path):
+    rules, models = _mcp_route_files(tmp_path)
+    gateway, memory = ConversationMCPGateway(), FakeMemoryStore()
+    url = "https://github.com/danielnguyen/chat-orchestrator/issues/275"
+    result_ref = "mcp:fixture:issue-read"
+    gateway.responses = [{"status": "ok", "items": [{
+        "source_ref": result_ref, "text": f"The issue is open. {url}", "source_urls": [url],
+    }]}]
+    provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call(gateway.names["github_issue_read"], {
+            "owner": "danielnguyen", "repo": "chat-orchestrator",
+            "issue_number": 275, "method": "get",
+        })),
+        {"choices": [{"message": {"content": "The issue is open."}}]},
+    ])
+    result = await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=memory,
+        runtime=FakeRuntime(), litellm=provider, mcp=gateway,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="mcp-source-reference",
+    )
+    assert len(gateway.calls) == 1 and len(provider.calls) == 2
+    # Validate the same response model used by /v1/chat, including its source records.
+    response = ChatResponse.model_validate(result).model_dump()
+    assert response["answer"] == memory.added_messages[-1]["content"] == "The issue is open."
+    assert "Search sources:" not in response["answer"]
+    assert {"source_ref": {"ref_type": "external_source", "ref_id": result_ref}} in (
+        response["sources"]
+    )
+    assert {"source_type": "mcp", "url": url,
+            "source_ref": {"ref_type": "external_source", "ref_id": url}} in response["sources"]
+    references = memory.trace_calls[-1]["payload"]["references"]
+    assert {"ref_type": "external_source", "ref_id": result_ref} in references
+    assert {"ref_type": "external_source", "ref_id": url} in references

@@ -3623,12 +3623,13 @@ def _capability_follow_up_messages(summary: dict[str, Any]) -> list[dict[str, st
     ]
 
 
-def _ordinary_read_completion(message: Any) -> bool:
+def _ordinary_read_completion(message: Any, read_names=ORDINARY_READ_NAMES) -> bool:
     calls = message.get("tool_calls") if isinstance(message, dict) else None
     return isinstance(calls, list) and any(
         isinstance(call, dict) and isinstance(call.get("function"), dict)
         and isinstance(call["function"].get("name"), str)
-        and call["function"]["name"] in ORDINARY_READ_NAMES for call in calls
+        and (call["function"]["name"] in read_names
+             or call["function"]["name"].startswith("mcp_")) for call in calls
     )
 
 
@@ -3636,7 +3637,7 @@ async def _run_ordinary_reads(
     *, completion: dict[str, Any], messages: list[dict[str, Any]],
     tools: list[dict[str, Any]], execute: Any, infer: Any, request_id: str,
     model_calls: list[dict[str, Any]], max_rounds: int, max_calls: int,
-    max_inferences: int, input_budget: int,
+    max_inferences: int, input_budget: int, catalog: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     """Bounded provider-protocol loop. Action capabilities never enter this executor."""
     trace = {"round_count": 0, "call_count": 0, "reasons": []}
@@ -3707,7 +3708,9 @@ async def _run_ordinary_reads(
                     if name == "search_public_web":
                         public_search_attempted = True
                     try:
-                        arguments = ordinary_read_arguments(name, call["function"].get("arguments"))
+                        arguments = ordinary_read_arguments(
+                            name, call["function"].get("arguments"), catalog,
+                        )
                     except (ValueError, TypeError, RecursionError):
                         reason = "malformed_call"
                     else:
@@ -3724,13 +3727,13 @@ async def _run_ordinary_reads(
                                 else:
                                     ordinary_read_log(
                                         request_id, name, trace["round_count"],
-                                        trace["call_count"], "executed",
+                                        trace["call_count"], "executed", frozenset(allowed),
                                     )
                             except Exception:
                                 reason = "tool_failure"
             if reason:
                 ordinary_read_log(request_id, name, trace["round_count"],
-                                  trace["call_count"], reason)
+                                  trace["call_count"], reason, frozenset(allowed))
                 trace["reasons"].append(reason)
                 result = {"status": "unavailable", "reason_code": reason, "items": []}
             if result is not None:
@@ -3742,6 +3745,11 @@ async def _run_ordinary_reads(
                     elif "source_ref" in item:
                         sources.append({"source_ref": {"ref_type": "external_source",
                                                        "ref_id": item["source_ref"]}})
+                        if catalog is not None and name in catalog.names:
+                            sources.extend({"url": url, "source_type": "mcp",
+                                            "source_ref": {"ref_type": "external_source",
+                                                           "ref_id": url}}
+                                           for url in item.get("source_urls", []))
                     else:
                         sources.extend({"source_ref": ref} for ref in item.get("source_refs", []))
             history.append({"role": "tool", "tool_call_id": call["id"],
@@ -9938,6 +9946,7 @@ async def orchestrate_chat(
     interrupt_policy_mode: str = "off",
     dsa: DataSourceAggregatorClient | None = None,
     dsa_enabled: bool = False,
+    mcp: Any | None = None,
     read_max_rounds: int = 3,
     read_max_calls: int = 5,
     read_max_inferences: int = 4,
@@ -9952,6 +9961,7 @@ async def orchestrate_chat(
         (read_max_rounds, 3), (read_max_calls, 5), (read_max_inferences, 4),
     )):
         raise ValueError("invalid_read_budget")
+    mcp_catalog = mcp.snapshot() if mcp is not None else None
     explicit_pause = payload.get("session_transition") is not None
     if explicit_pause:
         ChatRequest.model_validate(payload)
@@ -13687,6 +13697,7 @@ async def orchestrate_chat(
             ), "provider_restricted"),
             (registry.get(selected_model, {}).get("tools") is not True, "model_unsupported"),
         ) if blocked), None)
+        mcp_exposure_reason = "unconfigured" if mcp_catalog is None else "context_denied"
         if read_unavailable_reason is None:
             read_tools = [tool for tool in ORDINARY_READ_TOOLS
                           if tool["function"]["name"] != "search_personal_sources"
@@ -13697,9 +13708,23 @@ async def orchestrate_chat(
                         effective_payload=effective_payload,
                     )):
                 read_tools.append(PUBLIC_WEB_SEARCH_TOOL)
+            if mcp_catalog is not None and not local_only:
+                mcp_tools = mcp_catalog.descriptors()
+                hard_budget = prompt.trace.get("prompt_budget", {}).get(
+                    "effective_hard_input_budget", 8000,
+                )
+                estimated_tokens = len(json.dumps([
+                    messages, [*provider_tools, *read_tools, *mcp_tools],
+                ]).encode("utf-8")) // 3
+                if estimated_tokens <= hard_budget:
+                    read_tools.extend(mcp_tools)
+                    mcp_exposure_reason = "offered" if mcp_tools else "catalog_unavailable"
+                else:
+                    mcp_exposure_reason = "prompt_budget_exhausted"
             provider_tools = [*provider_tools, *read_tools]
         read_exposure = {
             "offered_count": len(read_tools),
+            **({"mcp_reason": mcp_exposure_reason} if mcp_catalog is not None else {}),
             "offered_names": [tool["function"]["name"] for tool in read_tools],
             "surface_permission_status": permission_status,
             "reason_code": read_unavailable_reason or (
@@ -13952,7 +13977,8 @@ async def orchestrate_chat(
                     )
                 ):
                     provider_tools = [t for t in provider_tools
-                                      if t["function"]["name"] not in ORDINARY_READ_NAMES]
+                                      if t["function"]["name"] not in {
+                                          item["function"]["name"] for item in read_tools}]
                     read_tools = []
                 fallback_started = perf_counter()
                 try:
@@ -14087,9 +14113,20 @@ async def orchestrate_chat(
                 raise
 
         initial_message = _completion_message(completion)
-        ordinary_read_used = initial_message is None or _ordinary_read_completion(initial_message)
+        ordinary_read_used = initial_message is None or _ordinary_read_completion(
+            initial_message,
+            ORDINARY_READ_NAMES | (mcp_catalog.names if mcp_catalog else frozenset()),
+        )
         if ordinary_read_used:
             async def execute_read(name, arguments):
+                if mcp_catalog is not None and name in mcp_catalog.names:
+                    if (read_unavailable_reason is not None or local_only
+                            or name not in {tool["function"]["name"] for tool in read_tools}
+                            or mandatory_policy.containment_policy is not None):
+                        return {"status": "denied", "items": []}
+                    return await mcp.call_tool(
+                        mcp_catalog, name, arguments, request_id=request_id,
+                    )
                 if name == "search_public_web":
                     try:
                         query = public_search_query(arguments["query"], last_user_text)
@@ -14138,7 +14175,7 @@ async def orchestrate_chat(
                 completion=completion, messages=messages, tools=read_tools,
                 execute=execute_read, infer=infer_read, request_id=request_id,
                 model_calls=model_calls, max_rounds=read_max_rounds, max_calls=read_max_calls,
-                max_inferences=read_max_inferences,
+                max_inferences=read_max_inferences, catalog=mcp_catalog,
                 input_budget=prompt.trace.get("prompt_budget", {}).get(
                     "effective_hard_input_budget", 8000,
                 ),
@@ -14729,7 +14766,8 @@ async def orchestrate_chat(
                 "shaped_answer": answer,
             }
 
-        public_sources = [source for source in read_sources if "url" in source]
+        public_sources = [source for source in read_sources
+                          if "url" in source and source.get("source_type") != "mcp"]
         if public_sources:
             # Append before canonical persistence/deferred delivery and privacy shaping.
             context = effective_payload.get("surface_context") or {}
