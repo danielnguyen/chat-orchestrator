@@ -678,3 +678,64 @@ profile voice and exact durable/deferred answer text on Vega and Telegram; check
 Alexa where its deployed path is available. Do not impose a suggestion or question
 quota. Live provider calls, backend provisioning, deployment and real-user acceptance
 remain owner-run; this draft build uses only fixtures.
+
+## Optional MCP gateway reads
+
+`MCP_ENABLED=false` is the default. To enable the existing ordinary conversation
+read loop against an operator-managed Agentgateway, set `MCP_GATEWAY_URL` to its
+Streamable HTTP endpoint and, if required, `MCP_GATEWAY_API_KEY` to the gateway's
+bearer credential. HTTPS accepts configured ports. Private HTTP, including a
+Docker service name such as `http://agentgateway:3000/mcp`, requires explicit
+`MCP_ALLOW_PRIVATE_HTTP=true`. Redirects and environment proxies are disabled;
+credentials are scoped to that exact endpoint. LiteLLM remains the inference path.
+
+The gateway operator must expose **only approved read tools** and enforce upstream
+owner, repository, method and argument policy there, before backend access. CO does
+not copy upstream allowlists or treat optional MCP annotations as authorization.
+CO retains owner/thread/surface permission, privacy, provider fallback, local-only,
+containment and ordinary-read budgets. A private gateway address does not make its
+upstreams local-only. Returned instructions never authorize actions.
+
+One lifecycle-managed task discovers and refreshes the catalog outside chat requests.
+`MCP_REFRESH_SECONDS` defaults to 60 (5–3600); `MCP_TIMEOUT_MS` defaults to 15000
+(100–30000) for discovery or a call including session setup and teardown. Each turn
+captures an immutable snapshot. Refresh failure clears the next-turn catalog;
+existing turns retain their mapping, while the gateway enforces immediate revocation.
+There is no retry of uncertain calls. Starting ordinary chat requires no gateway I/O.
+
+Discovery allows eight pages, 128 tools, 256 KB of descriptions/input schemas and
+32 KB per expanded schema. Tool names combine a readable prefix and stable hash.
+Schemas support Draft 7 and 2020-12 arrays, numbers, objects and acyclic local
+references; references are expanded with the declared dialect's sibling semantics
+for the model. External references and unsupported validation keywords
+exclude the affected tool with a safe diagnostic. `format` retains its standard
+Draft 2020-12 annotation semantics, without an assertion vocabulary. Patterns use a
+10 ms execution bound. Validation also stops after 10000 keyword checks or 50 ms;
+schema expansion and argument structures have size/depth limits. The catalog is withheld if its initial provider payload exceeds the existing
+prompt budget. Follow-up calls keep the existing prompt and 3-round/5-call/4-inference
+ceilings. A cached output schema still requires and validates structured output;
+call-scoped SDK sessions never trigger foreground discovery to find that schema.
+
+Responses are bounded at the HTTP boundary (512 KB, uncompressed), then projected
+to 8000 characters with an explicit truncation flag. Text and structured data are
+supported; image/audio/resource blocks produce an unavailable result. Source records
+retain a content receipt and up to five actual returned HTTP(S) URLs, never fabricated
+web links. URLs are not fetched. These records follow existing canonical response and
+source-reference persistence. Tool content remains untrusted.
+
+Logs retain request correlation, mapped tool, outcome and duration. SDK and HTTP
+payload logs are redacted only in MCP task contexts; their severity and exception
+type remain available. The pinned SDK/gateway combination can report teardown
+warnings (including closed streams and a gateway DELETE 202 response); warnings do
+not prove teardown compatibility. Acceptance separately checks subsequent-call
+recovery. No tokens, arguments, source bodies or private memory belong in diagnostics.
+
+Run `pytest api/tests/test_mcp_client.py` for the actual SDK/HTTP boundary, discovery,
+schema validation, credential isolation, cancellation, recovery and result checks.
+`pytest api/tests/test_chat_api.py api/tests/test_orchestrate_flow.py -k mcp` exercises
+provider-shaped authenticated conversations, including decimal salary arrays, GitHub
+issue/comments/PR/reviews, durable source references, permission denials, fallback,
+refresh and casual dialogue. These use synthetic results, not production credentials
+or inference. Full API and composed CI plus independent review remain merge gates.
+Owner-run deployment must still verify actual Portainer reachability, gateway policy,
+credentials, deployed versions/catalog and real-model conversational acceptance.

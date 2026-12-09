@@ -13,6 +13,7 @@ from uuid import uuid4
 import httpx
 from clients.data_source_aggregator import DataSourceAggregatorClient
 from clients.litellm import LiteLLMClient
+from clients.mcp import MCPClient
 from clients.memory_store import (
     MemoryStoreClient,
     _validate_conversation_projection,
@@ -192,6 +193,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await memory_client.open()
         memory_opened = True
         await memory_client.reconcile_interrupted_work()
+        if mcp is not None:
+            await mcp.open()
         yield
     finally:
         _presence_stopping = True
@@ -208,6 +211,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
                 await asyncio.gather(*observations, return_exceptions=True)
         finally:
             try:
+                if mcp is not None:
+                    await mcp.close()
                 if memory_opened:
                     await memory_client.close()
             finally:
@@ -222,6 +227,13 @@ memory_store = MemoryStoreClient(
     base_url=settings.memory_store_base_url,
     api_key=settings.memory_store_api_key,
     timeout_ms=settings.request_timeout_ms,
+)
+mcp = (
+    MCPClient(settings.mcp_gateway_url, settings.mcp_gateway_api_key,
+              allow_private_http=settings.mcp_allow_private_http,
+              timeout_ms=settings.mcp_timeout_ms,
+              refresh_seconds=settings.mcp_refresh_seconds)
+    if settings.mcp_enabled else None
 )
 litellm = LiteLLMClient(
     base_url=settings.litellm_base_url,
@@ -576,6 +588,7 @@ async def chat(body: ChatRequest, request: Request = None) -> ChatResponse:
             response_action_mode=settings.response_action_mode,
             interrupt_policy_mode=body.interrupt_policy_mode,
             dsa=dsa,
+            mcp=mcp,
             dsa_enabled=settings.dsa_enabled,
             read_max_rounds=settings.read_max_rounds,
             read_max_calls=settings.read_max_calls,

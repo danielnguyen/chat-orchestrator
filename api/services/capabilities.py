@@ -2944,17 +2944,20 @@ _read_logger = logging.getLogger("uvicorn.error.chat_orchestrator.tools")
 
 
 def ordinary_read_log(request_id: str, name: str, round_count: int,
-                      call_count: int, reason: str) -> None:
+                      call_count: int, reason: str,
+                      read_names: frozenset[str] = ORDINARY_READ_NAMES) -> None:
     _read_logger.info(
         "ordinary_read component=chat-orchestrator request_id=%s tool=%s "
         "round_count=%d call_count=%d reason_code=%s",
         request_id,
-        name if isinstance(name, str) and name in ORDINARY_READ_NAMES else "unregistered",
+        name if isinstance(name, str) and name in read_names else "unregistered",
         round_count, call_count, reason,
     )
 
 
-def ordinary_read_arguments(name: str, raw: Any) -> dict[str, Any]:
+def ordinary_read_arguments(name: str, raw: Any, catalog: Any = None) -> dict[str, Any]:
+    if catalog is not None and name in catalog.names:
+        return catalog.validate_arguments(name, raw)
     if name not in ORDINARY_READ_NAMES or not isinstance(raw, str):
         raise ValueError("malformed_call")
     if len(raw.encode("utf-8")) > MAX_ARGUMENT_BYTES:
