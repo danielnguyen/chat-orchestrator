@@ -47786,6 +47786,9 @@ async def test_mcp_conversation_denials_prevent_execution(tmp_path, case):
     assert all(not (gateway.catalog.names & {t["function"]["name"]
                for t in call.get("tools", [])}) for call in provider.calls)
 
+    assert all("discover_mcp_tools" not in {t["function"]["name"]
+               for t in call.get("tools", [])} for call in provider.calls)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arguments", [
@@ -47798,6 +47801,10 @@ async def test_mcp_invalid_arguments_do_not_reach_gateway(tmp_path, arguments):
     rules, models = _mcp_route_files(tmp_path)
     gateway = ConversationMCPGateway()
     provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call("discover_mcp_tools", {
+            "names": [gateway.names["planner_compare_career_scenarios"]],
+        }, "load")),
+
         _ordinary_completion(_ordinary_call(gateway.names["planner_compare_career_scenarios"],
                                              arguments)),
         {"choices": [{"message": {"content": "The comparison could not be read."}}]},
@@ -47809,7 +47816,7 @@ async def test_mcp_invalid_arguments_do_not_reach_gateway(tmp_path, arguments):
         request_id="mcp-invalid",
     )
     assert gateway.calls == []
-    result = next(m for m in provider.calls[-1]["messages"] if m["role"] == "tool")
+    result = [m for m in provider.calls[-1]["messages"] if m["role"] == "tool"][-1]
     assert json.loads(result["content"])["reason_code"] == "malformed_call"
 
 
@@ -47825,13 +47832,14 @@ async def test_mcp_mixed_action_unknown_duplicate_and_failure_preserve_read_budg
         {"source_ref": "mcp:fixture:second-comparison", "text": "PRIVATE source body"},
     ]}]
     provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"names": [name]}, "load")),
+
         _ordinary_completion(
             _ordinary_call(name, args, "one"),
             _ordinary_call("send_message", {"body": "PRIVATE action argument"}, "two"),
             _ordinary_call(name, args, "three"),
         ),
         _ordinary_completion(
-            _ordinary_call("mcp_unknown", {}, "four"),
             _ordinary_call(name, {**args, "jobChangeAge": 41}, "five"),
             _ordinary_call(name, {**args, "jobChangeAge": 42}, "six"),
         ),
@@ -47843,11 +47851,11 @@ async def test_mcp_mixed_action_unknown_duplicate_and_failure_preserve_read_budg
             litellm=provider, mcp=gateway, rules_path=str(rules),
             model_registry_path=str(models), allow_manual_override=True, request_id="mcp-mixed",
         )
-    assert len(gateway.calls) == 2 and len(provider.calls) == 3
+    assert len(gateway.calls) == 2 and len(provider.calls) == 4
     assert provider.calls[-1]["tools"] == []
     assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]["ordinary_reads"]
-    assert trace["call_count"] == 5 and trace["round_count"] == 2
+    assert trace["call_count"] == 5 and trace["round_count"] == 3
     assert {"tool_failure", "tool_denied", "duplicate_blocked", "budget_exhausted"} <= set(
         trace["reasons"],
     )
@@ -47880,8 +47888,10 @@ async def test_mcp_provider_fallback_removes_dynamic_tools(tmp_path):
         rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
         request_id="mcp-fallback",
     )
-    assert gateway.catalog.names <= {t["function"]["name"]
-                                     for t in provider.calls[0]["tools"]}
+    assert "discover_mcp_tools" in {t["function"]["name"]
+                                    for t in provider.calls[0]["tools"]}
+    assert not gateway.catalog.names.intersection(t["function"]["name"]
+                                                  for t in provider.calls[0]["tools"])
     assert all(not gateway.catalog.names.intersection(t["function"]["name"]
                for t in call.get("tools", [])) for call in provider.calls[1:])
     assert gateway.calls == []
@@ -47905,6 +47915,8 @@ async def test_mcp_catalog_refresh_does_not_change_inflight_snapshot(tmp_path):
             return response
 
     provider = RefreshingProvider([
+        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"names": [name]}, "load")),
+
         _ordinary_completion(_ordinary_call(name, arguments, "first")),
         _ordinary_completion(_ordinary_call(name, {**arguments, "jobChangeAge": 41}, "second")),
         {"choices": [{"message": {"content": "Two comparisons read."}}]},
@@ -47958,10 +47970,10 @@ async def test_mcp_initial_prompt_budget(tmp_path):
     )
     assert len(provider.calls) == 1 and gateway.calls == []
     offered = {tool["function"]["name"] for tool in provider.calls[0].get("tools", [])}
-    assert offered == {"read_recent_notifications"}
+    assert offered == {"read_recent_notifications", "discover_mcp_tools"}
     assert not offered.intersection(gateway.catalog.names)
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
-    assert trace["ordinary_read_exposure"]["mcp_reason"] == "prompt_budget_exhausted"
+    assert trace["ordinary_read_exposure"]["mcp_reason"] == "deferred"
     assert trace["ordinary_read_exposure"]["reason_code"] == "configured_allowed"
     budget = trace["prompt_budget"]["effective_hard_input_budget"]
     actual = [provider.calls[0]["messages"], provider.calls[0]["tools"]]
@@ -47980,6 +47992,10 @@ async def test_mcp_source_urls_preserve_canonical_references_without_search_attr
         "source_ref": result_ref, "text": f"The issue is open. {url}", "source_urls": [url],
     }]}]
     provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call("discover_mcp_tools", {
+            "names": [gateway.names["github_issue_read"]],
+        }, "load")),
+
         _ordinary_completion(_ordinary_call(gateway.names["github_issue_read"], {
             "owner": "danielnguyen", "repo": "chat-orchestrator",
             "issue_number": 275, "method": "get",
@@ -47992,7 +48008,7 @@ async def test_mcp_source_urls_preserve_canonical_references_without_search_attr
         rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
         request_id="mcp-source-reference",
     )
-    assert len(gateway.calls) == 1 and len(provider.calls) == 2
+    assert len(gateway.calls) == 1 and len(provider.calls) == 3
     # Validate the same response model used by /v1/chat, including its source records.
     response = ChatResponse.model_validate(result).model_dump()
     assert response["answer"] == memory.added_messages[-1]["content"] == "The issue is open."

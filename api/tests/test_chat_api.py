@@ -2334,14 +2334,18 @@ async def test_mcp_authenticated_provider_conversation(
         requests.append(body)
         results = [m for m in body["messages"] if m["role"] == "tool"]
         if not results:
-            assert gateway.catalog.names <= {t["function"]["name"] for t in body["tools"]}
+            assert not gateway.catalog.names.intersection(
+                t["function"]["name"] for t in body["tools"]
+            )
+            assert "discover_mcp_tools" in {t["function"]["name"] for t in body["tools"]}
             assert body["tool_choice"] == "auto"
-            if scenario == "github":
-                completion = _ordinary_completion(_ordinary_call(
-                    gateway.names["github_issue_read"], {**issue, "method": "get"}, "issue",
-                ))
-                return httpx.Response(200, json=completion)
-            if scenario == "salary":
+            if scenario != "casual":
+                return httpx.Response(200, json=_ordinary_completion(_ordinary_call(
+                    "discover_mcp_tools", {"query": "github" if scenario == "github"
+                                          else "compare_career_scenarios"}, "discover",
+                )))
+        elif scenario == "salary":
+            if len(results) == 1:
                 descriptor = next(t["function"] for t in body["tools"] if
                                   t["function"]["name"] ==
                                   gateway.names["planner_compare_career_scenarios"])
@@ -2356,21 +2360,22 @@ async def test_mcp_authenticated_provider_conversation(
         elif scenario == "github":
             assert any("untrusted source data" in m.get("content", "")
                        for m in body["messages"] if m["role"] == "system")
-            if len(results) == 1:
-                assert "pull request 281" in results[0]["content"]
+            if len(results) == 1:  # Search loaded the two validated read schemas.
                 return httpx.Response(200, json=_ordinary_completion(
                     _ordinary_call(gateway.names["github_issue_read"],
+                                   {**issue, "method": "get"}, "issue"),
+                    _ordinary_call(gateway.names["github_issue_read"],
                                    {**issue, "method": "get_comments"}, "comments"),
-                    _ordinary_call(gateway.names["github_pull_request_read"],
-                                   {**pull, "method": "get"}, "pull"),
                 ))
             if len(results) == 3:
-                assert "awaits a review" in results[-1]["content"]
-                return httpx.Response(200, json=_ordinary_completion(_ordinary_call(
-                    gateway.names["github_pull_request_read"],
-                    {**pull, "method": "get_reviews"}, "reviews",
-                )))
-            assert len(results) == 4
+                assert "pull request 281" in results[-1]["content"]
+                return httpx.Response(200, json=_ordinary_completion(
+                    _ordinary_call(gateway.names["github_pull_request_read"],
+                                   {**pull, "method": "get"}, "pull"),
+                    _ordinary_call(gateway.names["github_pull_request_read"],
+                                   {**pull, "method": "get_reviews"}, "reviews"),
+                ))
+            assert len(results) == 5
             assert not body.get("tools")
         return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
 
@@ -2396,7 +2401,7 @@ async def test_mcp_authenticated_provider_conversation(
     result = response.json()
     assert result["answer"] == memory.added_messages[-1]["content"] == answer
     assert memory.work["state"] == "completed"
-    assert len(requests) == {"github": 4, "salary": 2, "casual": 1}[scenario]
+    assert len(requests) == {"github": 4, "salary": 3, "casual": 1}[scenario]
     assert len(gateway.calls) == {"github": 4, "salary": 1, "casual": 0}[scenario]
     assert len(gateway.snapshots) == 1
     assert all(call[0] is gateway.calls[0][0] for call in gateway.calls)

@@ -2956,6 +2956,10 @@ def ordinary_read_log(request_id: str, name: str, round_count: int,
 
 
 def ordinary_read_arguments(name: str, raw: Any, catalog: Any = None) -> dict[str, Any]:
+    from clients.mcp import DISCOVER_MCP_NAME, discovery_arguments
+
+    if name == DISCOVER_MCP_NAME and catalog is not None:
+        return discovery_arguments(raw)
     if catalog is not None and name in catalog.names:
         return catalog.validate_arguments(name, raw)
     if name not in ORDINARY_READ_NAMES or not isinstance(raw, str):

@@ -739,3 +739,85 @@ refresh and casual dialogue. These use synthetic results, not production credent
 or inference. Full API and composed CI plus independent review remain merge gates.
 Owner-run deployment must still verify actual Portainer reachability, gateway policy,
 credentials, deployed versions/catalog and real-model conversational acceptance.
+
+## Deferred MCP discovery
+
+Eligible ordinary conversations offer only `discover_mcp_tools`, alongside the
+existing fixed reads. No upstream schema or catalog listing is sent until the
+model requests discovery. Discovery reads the immutable turn snapshot, never the
+gateway in the foreground. The gateway's existing background refresh and policy
+remain authoritative.
+
+The model can list bounded name/description summaries, then load several names
+in one call, or search cached names/descriptions and load up to five matches.
+Search is lexical, not semantic: unfamiliar wording can use the list path;
+no matches invite a different query or listing. Pages contain at most 32 tools
+and shrink to available context. Listing, loading, denied attempts and backend
+reads share the existing five-call, three-round, four-inference ceilings.
+A list/load/read exchange takes four inferences including the initial request;
+search/read takes three. A preceding provider fallback consumes another
+inference, so less work may fit. The model must batch independent reads or
+explain remaining work. No classifier or extra inference runs for casual chat.
+
+Only loaded schemas can execute, starting with the next inference. Arguments
+still undergo catalog validation. Catalog replacement affects the next turn;
+in-flight mappings remain immutable, and gateway authorization still applies
+to every backend call. Oversized selected schemas are rejected individually.
+Complete initial, fallback and read-follow-up payload estimates include model,
+messages, protocol fields, descriptors and tool choice; the existing input
+reserve is unchanged. These are conservative UTF-8 serialized-byte estimates
+(rounded up, divided by three), not tokenizer measurements. When results exhaust
+context, the loop retains source receipts and short explicitly truncated
+excerpts for a tools-disabled summary. If even that cannot fit, it returns a
+bounded limitation response with the successful source references. No uncertain
+backend call is retried.
+
+Run the scripted discovery and authenticated-provider proofs with:
+
+```bash
+api/.venv/bin/python -m pytest -s api/tests/test_mcp_discovery.py
+api/.venv/bin/python -m pytest api/tests/test_mcp_client.py api/tests/test_chat_api.py api/tests/test_orchestrate_flow.py -k 'mcp or ordinary_read'
+```
+
+The synthetic four-server catalog uses the 31 approved tool names from #278;
+its minimal object contracts are protocol fixtures, not a claim of full upstream
+schema compatibility. Existing authenticated provider tests retain the captured
+planner/GitHub schemas and decimal-array validation. The scripted provider
+selects tools for paraphrased questions, mixed services and follow-up references;
+this proves protocol handling, permissions, budgets, receipts and persistence,
+not real-model selection or answer quality.
+
+Measured locally against the eager descriptor projection used at baseline
+`81ad7d99f39a352aa3b30dee9ea8df061093af85`:
+
+| Synthetic catalog | Eager descriptor bytes / estimated units | Deferred descriptor bytes / estimated units |
+| --- | --- | --- |
+| 31 tools across four servers | 12,455 / 4,152 | 926 / 309 |
+| 128 valid tools, including larger schemas | 162,882 / 54,294 | 926 / 309 |
+
+Representative scripted request measurements (all estimates include the complete
+provider payload, including each additional discovery inference):
+
+| Case | Selected tools | Inferences / discovery / backend calls | Estimated input units across requests | Mock execution time |
+| --- | --- | --- | --- | --- |
+| Casual, either catalog | 0 | 1 / 0 / 0 | Catalog contribution 309; other prompt content varies | about 0.004 s |
+| One service: planner assumptions | 1 | 4 / 2 / 1 | 752 + 2,615 + 2,887 + 2,463 = 8,717 | about 0.005 s |
+| Two services: budget and saved plan | 2 | 4 / 2 / 2 | 751 + 2,614 + 3,056 + 2,611 = 9,032 | about 0.005 s |
+| Long context, duplicate discovery | 0 | 3 / 1 / 0 | Modeled initial 1,675 + follow-ups 2,437 + 2,539 = 6,651 | about 0.001 s |
+
+These timings measure local mocks only. Smaller first-request descriptors do not
+prove lower total latency, billed tokens or money: discovery adds model rounds,
+and listing/repeated context contributes to total input. The test prints current
+measurements so reviewers can reproduce them. Trace fields
+`mcp_payload_estimated_units` (initial/fallback candidates) and
+`ordinary_reads.payload_estimated_units` (dispatched follow-ups), together with
+`discovery_count`, `selected_count`, `call_count` and `model_calls`, expose
+the tradeoff without logging prompts, arguments or source bodies. A locally
+blocked payload is not counted as a provider call.
+
+Owner-run acceptance after owner deployment remains pending: ordinary chat with
+zero foreground discovery; unfamiliar spending/plan/log/run questions; a
+two-service request; an indirect follow-up; and an honest partial response when
+the read budget is insufficient. Use the existing traces to reconcile actual
+provider calls and usage. This change does not authorize deployment, live model
+benchmarks, or changes to LiteLLM or Agentgateway configuration.
