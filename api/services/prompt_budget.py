@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -262,3 +263,12 @@ def _layer_budget_summary(
         }
     )
     return rows
+
+
+def estimate_provider_payload(model: str, messages: list[dict[str, Any]],
+                              tools: list[dict[str, Any]], **options: Any) -> int:
+    """Conservative serialized input units, not a provider tokenizer or billed usage."""
+    payload = {"model": model, "messages": messages, **options}
+    if tools:
+        payload.update(tools=tools, tool_choice="auto")
+    return (len(json.dumps(payload, ensure_ascii=True, allow_nan=False).encode()) + 2) // 3
