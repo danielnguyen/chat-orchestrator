@@ -64,7 +64,10 @@ def test_resolve_response_shape_text_surface_does_not_receive_spoken_constraints
 
     guidance = build_response_shape_guidance_block(shape, trace)
     assert shape.spoken_output is False
-    assert trace["included"] is False
+    assert trace["included"] is True
+    assert shape.avoid_markdown is True
+    assert shape.max_sentence_count is None
+    assert "Telegram displays plain text" in guidance
     assert "spoken delivery" not in guidance
 
 
@@ -463,3 +466,32 @@ def test_resumed_response_guidance_cannot_expand_current_policy():
     assert "current timing and presentation limits" in guidance
     assert shape.allows_expansion is False and shape.expansion_marker_allowed is False
     assert shape.max_sentence_count == 2 and shape.continuation_state == "abbreviated"
+
+
+@pytest.mark.parametrize("payload,telegram", [
+    ({"surface": "telegram"}, True),
+    ({"surface": "telegram", "surface_context": {"surface_category": "telegram_private",
+       "style_envelope": {"sentence_length": "short"}}}, True),
+    ({"surface": "telegram", "surface_context": {"surface_type": "web"}}, False),
+    ({"surface": "web", "surface_context": {"surface_type": "telegram"}}, True),
+    ({"surface": "unknown_surface"}, False),
+    ({"surface_context": {"surface_category": "telegram_private"}}, False),
+    ({"surface": "telegram", "surface_context": {"spoken_output": True}}, False),
+    ({"surface": "telegram", "surface_context": {"output_format": "markdown"}}, True),
+])
+def test_telegram_presentation_uses_existing_surface_precedence(payload, telegram):
+    original = deepcopy(payload)
+    shape, trace = resolve_response_shape(payload, StyleEnvelope())
+    assert trace["guidance_flags"]["telegram_text"] is telegram
+    guidance = build_response_shape_guidance_block(shape, trace)
+    assert ("Telegram displays plain text" in guidance) is telegram
+    if telegram:
+        assert shape.avoid_markdown and not shape.concise_first_answer
+        assert shape.max_sentence_count is None and shape.continuation_state == "none"
+        assert "requested detailed explanations" in guidance
+        assert "code, exact literals" in guidance
+    assert payload == original
+    # Resolving a later web turn cannot inherit Telegram's request-local preference.
+    web, web_trace = resolve_response_shape({"surface": "web"}, StyleEnvelope())
+    assert not web.avoid_markdown
+    assert build_response_shape_guidance_block(web, web_trace) == ""

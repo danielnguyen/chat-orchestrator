@@ -652,8 +652,13 @@ def _apply_prompt_budget(
         "relationship_context",
         "runtime_overlay",
         "style_guidance",
-        "response_shape",
     ]
+    shape_flags = base_by_name.get("response_shape", {}).get("metadata", {}).get(
+        "guidance_flags", {},
+    )
+    # Keep Telegram's plain-text and attribution contract on every dispatched answer.
+    if not shape_flags.get("telegram_text"):
+        reduction_layers.append("response_shape")
 
     while True:
         current, current_layers = build()

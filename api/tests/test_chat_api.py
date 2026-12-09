@@ -2050,6 +2050,9 @@ async def test_surface_privacy_is_retained_on_continuation_and_deferred_completi
     main.runtime.privacy_context_error = RuntimeError("unavailable")
     context = {"surface_type": "wearable_hud", "interaction_mode": "voice_mediated",
                "spoken_output": False} if surface == "g2" else {}
+    if surface == "telegram":
+        context = {"surface_category": "telegram_private",
+                   "style_envelope": {"sentence_length": "short"}}
     options = {"surface": surface, "surface_context": context}
     release.set()
     first = await _delivery_post(main, **options, allow_deferred=False, delivery_wait_ms=None)
@@ -2068,6 +2071,22 @@ async def test_surface_privacy_is_retained_on_continuation_and_deferred_completi
     assert all(("prior history" in str(call)) is (surface != "unknown_surface")
                for call in provider.calls)
     assert bool(main.runtime.privacy_context_calls) is (surface == "unknown_surface")
+    for call in provider.calls:
+        system = "\n".join(m["content"] for m in call["messages"] if m["role"] == "system")
+        assert ("Telegram displays plain text" in system) is (surface == "telegram")
+    async def exact(**identity):
+        assert identity == {key: memory.work[key] for key in (
+            "work_id", "owner_id", "conversation_id",
+        )}
+        return {"work": dict(memory.work), "result": {
+            "assistant_message_id": memory.work["assistant_message_id"],
+            "content": memory.added_messages[-1]["content"],
+        }}
+
+    monkeypatch.setattr(memory, "get_work_result", exact, raising=False)
+    polled = await _poll_work(main, memory.work)
+    assert polled.status_code == 200
+    assert polled.json()["result"]["answer"] == expected
 
 
 @pytest.mark.asyncio
@@ -2389,8 +2408,20 @@ async def test_mcp_authenticated_provider_conversation(
     with caplog.at_level(logging.INFO):
         response = await _delivery_post(
             main, surface=surface, requested_profile="mavis", requested_scene="companion",
-            surface_context={"surface_type": "wearable_hud", "spoken_output": False}
-            if surface == "g2" else {}, delivery_wait_ms=15000,
+            # g2-gateway 16af4de9 turn.ts; Node-RED 90652afc Build chat payload.
+            surface_context={
+                "surface_type": "wearable_hud", "interaction_mode": "text",
+                "spoken_output": False, "active_task_mode": True,
+                "latency_preference": "low", "verbosity_target": "short",
+                "allows_expansion": False, "output_format": "plain_text",
+                "style_envelope": {"directness": "high", "warmth": "medium",
+                    "playfulness_budget": "none", "sentence_length": "short",
+                    "technical_density": "low", "formality_range": "casual",
+                    "repetition_sensitivity": "high"},
+            } if surface == "g2" else {
+                "surface_category": "telegram_private",
+                "style_envelope": {"sentence_length": "short"},
+            }, delivery_wait_ms=15000,
             messages=[{"role": "user", "content": {
                 "github": "Read issue 275 and its comments, then its linked PR and reviews.",
                 "salary": "Compare 75000.25 and 90000.50 salaries from age 40.5.",
@@ -2401,6 +2432,10 @@ async def test_mcp_authenticated_provider_conversation(
     result = response.json()
     assert result["answer"] == memory.added_messages[-1]["content"] == answer
     assert memory.work["state"] == "completed"
+    for request in requests:
+        system = "\n".join(m["content"] for m in request["messages"] if m["role"] == "system")
+        assert ("Telegram displays plain text" in system) is (surface == "telegram")
+        assert ("Keep cognitive load low" in system) is (surface == "g2")
     assert len(requests) == {"github": 4, "salary": 3, "casual": 1}[scenario]
     assert len(gateway.calls) == {"github": 4, "salary": 1, "casual": 0}[scenario]
     assert len(gateway.snapshots) == 1
