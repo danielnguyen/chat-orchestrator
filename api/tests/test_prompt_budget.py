@@ -543,3 +543,24 @@ def test_repeated_identical_budgeting_is_deterministic():
 def test_layer_estimates_exclude_global_overhead_per_layer():
     messages = [{"role": "system", "content": "abcd"}, {"role": "user", "content": "efgh"}]
     assert estimate_prompt_tokens(messages) == 2 + estimate_messages_tokens(messages)
+
+
+def test_telegram_shape_survives_optional_reduction_or_fails_closed():
+    from models import StyleEnvelope
+    from services.response_shape import build_response_shape_guidance_block, resolve_response_shape
+
+    shape, trace = resolve_response_shape({"surface": "telegram"}, StyleEnvelope())
+    guidance = build_response_shape_guidance_block(shape, trace)
+    kwargs = dict(
+        profile={"prompt_overlay": "Required profile authority."},
+        retrieval_bundle={"bundle": {}},
+        current_messages=[{"role": "user", "content": "Explain in detail."}],
+        style_guidance="Optional style. " * 1000,
+        response_shape_guidance=guidance, response_shape_trace=trace,
+    )
+    result = assemble_prompt(**kwargs, prompt_budget_contract=_contract(800))
+    assert any(m["content"] == guidance for m in result.messages)
+    assert "style_guidance" not in result.trace["included_layers"]
+    assert result.trace["prompt_budget"]["final_within_budget"]
+    with pytest.raises(PromptBudgetError):
+        assemble_prompt(**kwargs, prompt_budget_contract=_contract(80))

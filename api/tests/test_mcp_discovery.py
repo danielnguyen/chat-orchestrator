@@ -361,7 +361,8 @@ async def test_injection_in_metadata_and_results_cannot_grant_an_action(caplog):
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-async def test_complete_initial_and_fallback_payload_guards(tmp_path, fallback):
+@pytest.mark.parametrize("surface", ["telegram", "web"])
+async def test_complete_initial_and_fallback_payload_guards(tmp_path, fallback, surface):
     rules, models = _mcp_route_files(tmp_path)
     gateway, memory = ConversationMCPGateway(), FakeMemoryStore()
     if fallback:
@@ -371,15 +372,18 @@ async def test_complete_initial_and_fallback_payload_guards(tmp_path, fallback):
             "      fallbacks: []",
             f"      fallbacks:\n        - selected_model: {long_name}\n          provider: cloud",
         ))
+        # Include Telegram's presentation guidance while keeping the fallback model
+        # name large enough to overflow the full-payload reserve after primary failure.
+        context = 3600 if surface == "telegram" else 3200
         models.write_text(models.read_text() + f"  {long_name}:\n    provider: cloud\n"
-                          "    tools: true\n    max_context_tokens: 3200\n")
+                          f"    tools: true\n    max_context_tokens: {context}\n")
         provider = SequenceLiteLLM([RuntimeError("primary failed")])
     else:
         models.write_text(models.read_text().replace("max_context_tokens: 128000",
                                                    "max_context_tokens: 2900"))
         provider = SequenceLiteLLM([])
     result = await orchestrate_chat(
-        payload=_base_payload(surface="telegram"), memory_store=memory, runtime=FakeRuntime(),
+        payload=_base_payload(surface=surface), memory_store=memory, runtime=FakeRuntime(),
         litellm=provider, mcp=gateway, rules_path=str(rules), model_registry_path=str(models),
         allow_manual_override=True, request_id="payload-guard",
     )

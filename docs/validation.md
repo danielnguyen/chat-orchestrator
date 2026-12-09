@@ -821,3 +821,53 @@ two-service request; an indirect follow-up; and an honest partial response when
 the read budget is insufficient. Use the existing traces to reconcile actual
 provider calls and usage. This change does not authorize deployment, live model
 benchmarks, or changes to LiteLLM or Agentgateway configuration.
+
+## Telegram plain-text presentation
+
+Issue #280 extends the existing response-shape layer for non-spoken Telegram
+requests. The source-backed private-chat fixture uses `surface=telegram`,
+`surface_category=telegram_private`, and `sentence_length=short` from Node-RED
+`90652afc724a3979339fbe4034eda9b05287ce3a`, Build chat payload
+`67ea2203f85f838b`. G2 regression fixtures use `turn.ts` at
+`16af4de93b3103b4d8489a43e12b87dcae0ec499`. Telegram transport still sends the
+canonical text without default Markdown parsing, for immediate and deferred replies.
+
+The guidance requests paragraphs or simple lists, natural conversation, requested
+detail and literal/code examples. Ordinary attribution uses readable names and
+returned HTTP(S) URLs, keeping internal MCP receipts out of visible prose unless
+explicitly requested. The existing MCP projection already retains source IDs,
+URLs, receipt hashes and truncation status; no projection or response scrubbing
+is needed. Structured sources and canonical persistence remain unchanged.
+Explicit `surface_type` retains its existing precedence over `surface`; privacy
+classification is separate and gains no permissions from presentation guidance.
+Telegram's response-shape layer survives optional prompt-budget reductions. If
+required content cannot fit, the existing bounded budget failure applies.
+
+Run the deterministic checks with:
+
+```bash
+api/.venv/bin/python -m pytest -q api/tests/test_response_shape.py api/tests/test_prompt_budget.py
+api/.venv/bin/python -m pytest -q api/tests/test_orchestrate_flow.py -k 'telegram or mcp'
+api/.venv/bin/python -m pytest -q api/tests/test_chat_api.py -k 'surface_privacy_is_retained or mcp_authenticated'
+api/.venv/bin/python -m pytest -q api/tests/test_mcp_client.py api/tests/test_mcp_discovery.py
+api/.venv/bin/python -m pytest -q api/tests
+```
+
+Against base `26513022589a0c400b87efdfa8c84b6cb52c639b`, five synthetic
+assembled prompts (financial comparison, queue diagnostics, conversation,
+detailed explanation and code/literal Markdown) lacked Telegram formatting
+instructions. The changed assembly includes them without a sentence cap.
+Provider-boundary tests check the real request shape, initial/fallback/read
+messages, multiple services, receipt-only and URL results, truncation and failed
+reads, malicious source text, log exclusion, and unchanged call ceilings.
+Authenticated API tests cover G2 compatibility, deferred canonical readback,
+unknown-surface denial, and unchanged persistence. The synthetic fallback budget
+fixture accounts for the added Telegram guidance while still rejecting an
+oversized complete fallback payload before dispatch.
+
+These tests inspect deterministic instructions and transport, not model-written
+answer quality. Full API tests, complete composed functional CI and independent
+exact-head review remain required. After authorized merge and deployment, the
+owner must repeat a Telegram comparison, indirect follow-up and unfamiliar
+question to assess readability, attribution and retained caveats with the real
+model. Existing nonblocking latency failure remains separate.
