@@ -50,6 +50,15 @@ git -C "$CR" merge-base --is-ancestor "$CR_COMMIT" main || {
   echo "cognitive-runtime/main does not contain required merge $CR_COMMIT" >&2
   exit 2
 }
+# Check the actual source used to build CR, not merely its local main ref.
+# Later main revisions remain eligible when they contain the reviewed contract.
+MCP_PROPOSAL_PREREQUISITE="a9a9888e20af30a8af0d1be618486b4e18f16413"
+git -C "$CR" merge-base --is-ancestor "$MCP_PROPOSAL_PREREQUISITE" HEAD || {
+  echo "cognitive-runtime/HEAD lacks MCP proposal prerequisite $MCP_PROPOSAL_PREREQUISITE" >&2
+  exit 2
+}
+echo "MCP proposal contract: cr=$(git -C "$CR" rev-parse HEAD) prerequisite=$MCP_PROPOSAL_PREREQUISITE"
+
 git -C "$DSA" merge-base --is-ancestor "$DSA_COMMIT" main || {
   echo "data-source-aggregator/main does not contain required merge $DSA_COMMIT" >&2
   exit 2

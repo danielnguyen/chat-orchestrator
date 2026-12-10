@@ -876,8 +876,13 @@ model. Existing nonblocking latency failure remains separate.
 
 ## General MCP write proposals
 
-The compatible CR dependency is pinned in composed CI to
-`a9a9888e20af30a8af0d1be618486b4e18f16413`. Its proposal HTTP contract includes
+Composed CI retains its existing CR `main` checkout. The composed script checks
+that the actual CR HEAD contains the merged prerequisite
+`a9a9888e20af30a8af0d1be618486b4e18f16413` before starting services and prints
+both revisions. The existing tested-composition record retains the actual CO,
+CR, BMS and DSA revisions and the separate latency result. Inspect that record
+and the prerequisite check for the current PR head; a fixed checkout SHA is not
+required. The proposal HTTP contract includes
 owner/conversation/session-scoped ID-free lookup. Shared instructions were read
 at `ai-engineering` revision `9dcd0db96b69cf8f9db7a32314d50e0c8bcd05e3`; the CO
 implementation baseline is `7ba6fc97f5296f24f1b0d29f40fefa11c33524d3`.
@@ -894,7 +899,7 @@ transcriptions are scripted; these tests do not establish real-model routing or
 speech recognition quality.
 
 The complete existing composed smoke topology additionally runs
-`test_actual_cr_http_contract` against the real pinned CR service, including
+`test_actual_cr_http_contract` against the real CR service from that checkout, including
 clarification, exact revision recovery and competing dispatch attempts. These
 three cases skip during isolated API tests and are explicitly enabled by the
 composed script. They never invoke a live MCP backend. Full API, prompt-budget,
