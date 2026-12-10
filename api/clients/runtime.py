@@ -2724,6 +2724,10 @@ class RuntimeClient:
                 pass
             raise
 
+    async def mcp_proposal(self, **request: Any) -> dict[str, Any]:
+        # Private owner-scoped state: callers must never copy this response to traces.
+        return await self._post("/v1/capabilities/mcp-proposals", json=request)
+
     async def reconcile_interrupted_turns(self, request_id: str) -> dict[str, int]:
         response = await self._post(
             "/v1/runtime/turns/reconcile-interrupted", json={"request_id": request_id},

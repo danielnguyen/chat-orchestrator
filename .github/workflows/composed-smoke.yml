@@ -162,7 +162,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: danielnguyen/cognitive-runtime
-          ref: main
+          ref: a9a9888e20af30a8af0d1be618486b4e18f16413
           path: cognitive-runtime
           fetch-depth: 0
 

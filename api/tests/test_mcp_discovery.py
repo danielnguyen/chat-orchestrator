@@ -60,6 +60,8 @@ def catalog(size=31):
              "inputSchema": {"type": "object", "properties": {
                  "filter": {"type": "string", "description": "Synthetic schema detail. " * 50},
              }}} for i in range(size - 31)]
+    for tool in raw:
+        tool["annotations"] = {"readOnlyHint": True}
     return CatalogSnapshot.from_tools(raw)
 
 

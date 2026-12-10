@@ -1267,3 +1267,42 @@ The artifact composed smoke checks both unknown-surface suppression and authoriz
 notification context using the same private artifact. The existing nonblocking
 composed p95 latency failure is separate from this presentation policy change;
 functional success does not establish performance or live device acceptance.
+
+## Conversational MCP proposals
+
+Deferred discovery now distinguishes reads, writes and unknown effects using the
+configured gateway's catalog annotations. Reads retain their existing executor.
+Writes enter CR's durable proposal lifecycle and unknown effects are withheld.
+No per-service source registration or new endpoint configuration is required.
+The current runtime owner, conversation, session, turn, surface and persona bind
+every proposal operation. Non-executing conversations, strict information-only
+paths, containment, privacy suppression and local-only restrictions still deny
+writes. CR applies its own action policy on every operation.
+
+Each eligible ordinary turn can recover one pending proposal through scoped
+ID-free lookup. Zero matches grant no action and do not establish that an earlier
+effect never happened. Multiple matches are not guessed. A recovered accepted
+proposal still needs a fresh explicit confirmation in the current turn.
+
+Telegram text and voice-private transcriptions use the same ordinary chat path.
+The deterministic preview names the tool and all argument values, with a proposal
+reference and revision. It asks for missing fields, corrections, cancellation or
+confirmation. “Yes, but change…” is a correction, never approval. The provider can
+propose replacement arguments but cannot confirm them. Only server-retrieved
+canonical history binds a plain affirmative reply to the displayed revision.
+If history or output shaping prevents that binding, CO shows the preview again
+and does not execute. Existing privacy and output restrictions remain in force.
+
+Previews and exact arguments are separate: argument restoration never parses a
+preview. CR stores the private payload with its existing five-minute expiry and
+bounded retention. The model receives full pending arguments only as untrusted
+private context when preparing a correction. Descriptors are not copied into
+traces. The `mcp_write` trace contains only bounded lifecycle status, external call
+count, unsupported verification status and an available bounded failure reason.
+
+Discovery and preparation remain within the three-round, five-call,
+four-inference limits. Every inference, including correction and fallback,
+retains full provider-payload budgeting. Confirmation needs no inference and makes
+at most one external MCP call. Runtime state operations are bounded separately:
+one lookup, one preparation/revision, or confirmation/reservation/outcome calls.
+No new service, database, credential or transport confirmation widget is added.

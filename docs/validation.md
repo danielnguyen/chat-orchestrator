@@ -679,7 +679,7 @@ Alexa where its deployed path is available. Do not impose a suggestion or questi
 quota. Live provider calls, backend provisioning, deployment and real-user acceptance
 remain owner-run; this draft build uses only fixtures.
 
-## Optional MCP gateway reads
+## Optional MCP gateway tools
 
 `MCP_ENABLED=false` is the default. To enable the existing ordinary conversation
 read loop against an operator-managed Agentgateway, set `MCP_GATEWAY_URL` to its
@@ -689,9 +689,11 @@ Docker service name such as `http://agentgateway:3000/mcp`, requires explicit
 `MCP_ALLOW_PRIVATE_HTTP=true`. Redirects and environment proxies are disabled;
 credentials are scoped to that exact endpoint. LiteLLM remains the inference path.
 
-The gateway operator must expose **only approved read tools** and enforce upstream
-owner, repository, method and argument policy there, before backend access. CO does
-not copy upstream allowlists or treat optional MCP annotations as authorization.
+The gateway operator exposes approved tools and enforces upstream owner,
+repository, method and argument policy before backend access. CO uses explicit
+catalog effect annotations to separate reads from proposed writes; annotations
+do not grant write authorization. CR must confirm and reserve each write. CO
+does not copy upstream allowlists.
 CO retains owner/thread/surface permission, privacy, provider fallback, local-only,
 containment and ordinary-read budgets. A private gateway address does not make its
 upstreams local-only. Returned instructions never authorize actions.
@@ -871,3 +873,38 @@ exact-head review remain required. After authorized merge and deployment, the
 owner must repeat a Telegram comparison, indirect follow-up and unfamiliar
 question to assess readability, attribution and retained caveats with the real
 model. Existing nonblocking latency failure remains separate.
+
+## General MCP write proposals
+
+The compatible CR dependency is pinned in composed CI to
+`a9a9888e20af30a8af0d1be618486b4e18f16413`. Its proposal HTTP contract includes
+owner/conversation/session-scoped ID-free lookup. Shared instructions were read
+at `ai-engineering` revision `9dcd0db96b69cf8f9db7a32314d50e0c8bcd05e3`; the CO
+implementation baseline is `7ba6fc97f5296f24f1b0d29f40fefa11c33524d3`.
+
+Run `pytest api/tests/test_mcp_actions.py api/tests/test_mcp_client.py` for
+schema/effect boundaries, full nested Unicode argument retention, correction,
+stale confirmation, cancellation, repeated confirmation, lost responses,
+catalog removal and unknown outcomes. The authenticated `POST /v1/chat` cases in
+`test_chat_api.py` run the same preview/correction/yes lifecycle for synthetic
+spreadsheet rows, issue comments and an unfamiliar nested operation, through
+Telegram and voice-private payloads. They check canonical response persistence
+and exclusion of private arguments from logs and traces. Provider selections and
+transcriptions are scripted; these tests do not establish real-model routing or
+speech recognition quality.
+
+The complete existing composed smoke topology additionally runs
+`test_actual_cr_http_contract` against the real pinned CR service, including
+clarification, exact revision recovery and competing dispatch attempts. These
+three cases skip during isolated API tests and are explicitly enabled by the
+composed script. They never invoke a live MCP backend. Full API, prompt-budget,
+replay, naming, lint and all existing composed gates remain required. Independent
+exact-head OpenHands review and owner acceptance remain separate gates.
+
+After owner-controlled deployment, the owner should use synthetic destinations
+to check: a normal read; a proposed write corrected before “yes”; a voice request
+with a deliberately corrected value; cancellation; and a second “yes” that must
+not repeat the write. Check both Telegram text and spoken delivery for complete,
+intelligible consequential values. A reported completion must remain distinct
+from independent verification. No deployment, live sends or paid model tests are
+authorized by these fixture checks.

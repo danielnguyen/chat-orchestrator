@@ -2961,7 +2961,7 @@ def ordinary_read_arguments(name: str, raw: Any, catalog: Any = None) -> dict[st
     if name == DISCOVER_MCP_NAME and catalog is not None:
         return discovery_arguments(raw)
     if catalog is not None and name in catalog.names:
-        return catalog.validate_arguments(name, raw)
+        return catalog.validate_arguments(name, raw, proposal=True)
     if name not in ORDINARY_READ_NAMES or not isinstance(raw, str):
         raise ValueError("malformed_call")
     if len(raw.encode("utf-8")) > MAX_ARGUMENT_BYTES:
