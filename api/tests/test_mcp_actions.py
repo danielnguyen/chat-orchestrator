@@ -66,6 +66,10 @@ class ProposalHTTP:
         if operation == self.fail:
             raise httpx.ReadTimeout("private transport detail")
         if operation == "read":
+            if body.get("proposal_id"):
+                if self.value is None or body["proposal_id"] != self.value["proposal_id"]:
+                    return httpx.Response(409, json={"detail": "mcp_proposal_rejected"})
+                return httpx.Response(200, json=self.value)
             if self.value is None or self.value["status"] not in {
                 "issued", "accepted", "clarification_required",
             }:
@@ -110,6 +114,7 @@ def scope():
 
 
 @pytest.mark.parametrize("name,args", CASES)
+@pytest.mark.asyncio
 async def test_restart_revision_exact_arguments_and_duplicate(name, args):
     backend, gateway = ProposalHTTP(), Gateway(name, args)
     runtime = backend.client()
@@ -138,7 +143,7 @@ async def test_restart_revision_exact_arguments_and_duplicate(name, args):
     assert gateway.calls == [revised] and "unsupported" in fourth.answer
     fifth = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
     await fifth.recover(text="yes", recent=[{"role": "assistant", "content": third.answer}])
-    assert gateway.calls == [revised] and "no current change" in fifth.answer
+    assert gateway.calls == [revised] and "reported completion" in fifth.answer
     assert [c["operation"] for c in backend.calls].count("dispatch") == 1
     await runtime.close()
 
@@ -150,6 +155,7 @@ def test_only_standalone_affirmation_can_confirm(text):
 
 
 @pytest.mark.parametrize("failure", ["dispatch", "outcome", "transport", "malformed", "schema"])
+@pytest.mark.asyncio
 async def test_unknown_outcomes_and_catalog_change_never_retry(failure):
     name, args = CASES[0]
     backend, gateway = ProposalHTTP(), Gateway(name, args)
@@ -172,6 +178,7 @@ async def test_unknown_outcomes_and_catalog_change_never_retry(failure):
     await runtime.close()
 
 
+@pytest.mark.asyncio
 async def test_missing_values_cannot_confirm_and_cancel_does_not_execute():
     name, args = CASES[1]
     backend, gateway = ProposalHTTP(), Gateway(name, args)
@@ -194,6 +201,7 @@ async def test_missing_values_cannot_confirm_and_cancel_does_not_execute():
     ({"readOnlyHint": True, "destructiveHint": True}, "unknown"),
     ({"readOnlyHint": "true"}, "unknown"),
 ])
+@pytest.mark.asyncio
 async def test_effect_metadata_never_defaults_to_read(annotations, effect):
     raw = {"name": "opaque", "inputSchema": {"type": "object"}, "annotations": annotations}
     catalog = CatalogSnapshot.from_tools([raw])
@@ -206,6 +214,7 @@ async def test_effect_metadata_never_defaults_to_read(annotations, effect):
 
 @pytest.mark.skipif(not os.getenv("MCP_COMPOSED_CONTRACT"), reason="actual CR runs in composed CI")
 @pytest.mark.parametrize("name,args", CASES)
+@pytest.mark.asyncio
 async def test_actual_cr_http_contract(name, args):
     # Existing disposable topology only; this never contacts an MCP backend.
     runtime = RuntimeClient("http://runtime:8000", None)
@@ -256,6 +265,28 @@ async def test_actual_cr_http_contract(name, args):
     with pytest.raises(httpx.HTTPStatusError):
         await runtime.mcp_proposal(**fresh_scope, operation="dispatch", **action.handle(),
                                    descriptor=persisted["descriptor"])
+    # Lose CO's final reply after reservation: ID-free lookup excludes this
+    # consumed proposal, but canonical preview history still retains its handle.
+    lost = MCPActions(runtime=runtime, mcp=gateway, scope=await next_turn())
+    await lost.propose(gateway.catalog.tools[0], args)
+    retained_history = [{"role": "assistant", "content": lost.answer}]
+    dispatch_scope = await next_turn()
+    await runtime.mcp_proposal(**dispatch_scope, operation="confirm", **lost.handle())
+    reserved = await runtime.mcp_proposal(
+        **dispatch_scope, operation="dispatch", **lost.handle(),
+        descriptor=lost.pending["descriptor"],
+    )
+    assert reserved["dispatch_allowed"]
+    recovery_scope = await next_turn()
+    absent = await runtime.mcp_proposal(**recovery_scope, operation="read")
+    assert absent == {"status": "not_found", "dispatch_allowed": False}
+    recovered = MCPActions(runtime=runtime, mcp=gateway, scope=recovery_scope)
+    await recovered.recover(text="try the same change again", recent=retained_history)
+    assert recovered.blocked and "unknown" in recovered.answer
+    await recovered.propose(gateway.catalog.tools[0], args)
+    assert gateway.calls == [args]
+    still_absent = await runtime.mcp_proposal(**recovery_scope, operation="read")
+    assert still_absent == absent
     # Ambiguity never chooses the latest pending action.
     later = await next_turn()
     for _ in range(2):
@@ -267,6 +298,7 @@ async def test_actual_cr_http_contract(name, args):
 
 
 @pytest.mark.parametrize("state", ["ambiguous", "accepted", "expired", "dispatch_unknown"])
+@pytest.mark.asyncio
 async def test_recovery_never_inherits_approval(state):
     name, args = CASES[0]
     backend, gateway = ProposalHTTP(), Gateway(name, args)
@@ -294,6 +326,7 @@ async def test_recovery_never_inherits_approval(state):
     await runtime.close()
 
 
+@pytest.mark.asyncio
 async def test_uncertain_history_prevents_automatic_replacement():
     from services.mcp_actions import _UNKNOWN
 
@@ -305,4 +338,99 @@ async def test_uncertain_history_prevents_automatic_replacement():
     await action.recover(text="try that again", recent=[{"role": "assistant", "content": _UNKNOWN}])
     await action.propose(gateway.catalog.tools[0], args)
     assert action.answer == _UNKNOWN and not backend.calls and not gateway.calls
+    await runtime.close()
+
+
+@pytest.mark.parametrize("name,args", CASES)
+@pytest.mark.parametrize("loss", ["before_effect", "after_effect", "outcome", "final_reply"])
+@pytest.mark.asyncio
+async def test_lost_final_reply_cannot_prepare_replacement(name, args, loss):
+    from services.mcp_actions import _COMPLETED, _UNKNOWN
+
+    backend, gateway = ProposalHTTP(), Gateway(name, args)
+    runtime = backend.client()
+    await runtime.open()
+    action = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await action.propose(gateway.catalog.tools[0], args)
+    # This is all BMS retains if the confirming process disappears. An unrelated
+    # later reply must not conceal the unresolved proposal either.
+    history = [
+        {"role": "assistant", "content": action.answer, "created_at": "1"},
+        {"role": "assistant", "content": "An unrelated answer", "created_at": "2"},
+    ]
+    if loss in {"before_effect", "after_effect"}:
+        await runtime.mcp_proposal(**scope(), operation="confirm", **action.handle())
+        reserved = await runtime.mcp_proposal(
+            **scope(), operation="dispatch", **action.handle(),
+            descriptor=action.pending["descriptor"],
+        )
+        assert reserved["dispatch_allowed"]
+        if loss == "after_effect":
+            await gateway.call_tool(gateway.catalog, gateway.catalog.tools[0].name,
+                                    args, request_id="lost-process", write_reserved=True)
+    else:
+        backend.fail = "outcome" if loss == "outcome" else None
+        await action.execute()
+    await runtime.close()
+    backend.fail = None
+    runtime = backend.client()
+    await runtime.open()
+    recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await recovered.recover(text="That timed out; try the same change again", recent=history)
+    assert recovered.blocked
+    assert recovered.answer == (_COMPLETED if loss == "final_reply" else _UNKNOWN)
+    await recovered.propose(gateway.catalog.tools[0], args)
+    another = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await another.recover(text="yes", recent=history)
+    assert len(gateway.calls) == (loss != "before_effect")
+    assert sum(call["operation"] == "prepare" for call in backend.calls) == 1
+    assert sum(call["operation"] == "dispatch" for call in backend.calls) == 1
+    assert any(call.get("proposal_id") == "mcp_fixture" and call["operation"] == "read"
+               for call in backend.calls)
+    await runtime.close()
+
+
+@pytest.mark.parametrize("reference", ["mcp_expired_or_different_scope", "0123456789ab"])
+@pytest.mark.asyncio
+async def test_unresolvable_canonical_preview_blocks_replacement(reference):
+    from services.mcp_actions import _UNKNOWN
+
+    name, args = CASES[0]
+    backend, gateway = ProposalHTTP(), Gateway(name, args)
+    runtime = backend.client()
+    await runtime.open()
+    action = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await action.recover(text="try again", recent=[{
+        "role": "assistant", "content": f"Proposed change {reference}, revision 1.\nDestination",
+    }])
+    await action.propose(gateway.catalog.tools[0], args)
+    assert action.answer == _UNKNOWN and action.blocked and not gateway.calls
+    assert all(call["operation"] == "read" for call in backend.calls)
+    await runtime.close()
+
+
+@pytest.mark.parametrize("state", ["dispatch_unknown", "completed", "cancelled"])
+@pytest.mark.asyncio
+async def test_completion_prose_cannot_clear_unconfirmed_runtime_outcome(state):
+    from services.mcp_actions import _CANCELLED, _COMPLETED, _UNKNOWN
+
+    name, args = CASES[0]
+    backend, gateway = ProposalHTTP(), Gateway(name, args)
+    runtime = backend.client()
+    await runtime.open()
+    action = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await action.propose(gateway.catalog.tools[0], args)
+    backend.value["status"] = state
+    recent = [
+        {"role": "assistant", "content": action.answer, "created_at": "1"},
+        {"role": "assistant", "content": _CANCELLED if state == "cancelled" else _COMPLETED,
+         "created_at": "2"},
+    ]
+    recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await recovered.recover(text="make a new change", recent=recent)
+    if state == "dispatch_unknown":
+        assert recovered.blocked and recovered.answer == _UNKNOWN
+    else:
+        assert not recovered.blocked and recovered.answer is None
+    assert not gateway.calls
     await runtime.close()

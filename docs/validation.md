@@ -902,7 +902,12 @@ The complete existing composed smoke topology additionally runs
 `test_actual_cr_http_contract` against the real CR service from that checkout, including
 clarification, exact revision recovery and competing dispatch attempts. These
 three cases skip during isolated API tests and are explicitly enabled by the
-composed script. They never invoke a live MCP backend. Full API, prompt-budget,
+composed script. They carry asyncio markers for strict-mode execution; the
+composed invocation also enables auto mode and validates its JUnit report for
+exactly three executed passes with no skipped cases. The real-CR cases include
+lost-final-response recovery from the canonical proposal reference after dispatch
+reservation; the local tests also cover process loss before/after the effect and
+a lost outcome response. They never invoke a live MCP backend. Full API, prompt-budget,
 replay, naming, lint and all existing composed gates remain required. Independent
 exact-head OpenHands review and owner acceptance remain separate gates.
 

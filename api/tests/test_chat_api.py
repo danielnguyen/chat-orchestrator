@@ -2458,8 +2458,9 @@ async def test_mcp_authenticated_provider_conversation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["telegram", "voice_private"])
 @pytest.mark.parametrize("case_index", [0, 1, 2])
+@pytest.mark.parametrize("lost_final_reply", [False, True])
 async def test_mcp_write_conversation_preview_revision_confirmation(
-    delivery_flow, monkeypatch, tmp_path, surface, case_index, caplog,
+    delivery_flow, monkeypatch, tmp_path, surface, case_index, caplog, lost_final_reply,
 ):
     import copy
     import json
@@ -2531,8 +2532,19 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
             assert "revision 2" in revision and "corrected ✓" in revision
             assert not gateway.calls
             monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
+            backend.fail = "outcome" if lost_final_reply else None
             answer = await chat("yes")
-            assert "reported completion" in answer and "unsupported" in answer
+            if lost_final_reply:
+                assert "unknown" in answer
+                # Model process loss before the final response reaches durable
+                # history. Every HTTP turn constructs a fresh proposal adapter.
+                memory.added_messages.pop()
+                backend.fail = None
+                answer = await chat("That timed out; try the same change again")
+                assert "unknown" in answer
+                assert sum(c["operation"] == "prepare" for c in backend.calls) == 1
+            else:
+                assert "reported completion" in answer and "unsupported" in answer
             assert gateway.calls == [corrected]
             await chat("yes")
             assert gateway.calls == [corrected]

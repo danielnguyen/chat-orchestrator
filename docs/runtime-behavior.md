@@ -1304,5 +1304,16 @@ Discovery and preparation remain within the three-round, five-call,
 four-inference limits. Every inference, including correction and fallback,
 retains full provider-payload budgeting. Confirmation needs no inference and makes
 at most one external MCP call. Runtime state operations are bounded separately:
-one lookup, one preparation/revision, or confirmation/reservation/outcome calls.
+one lookup (plus one read by retained ID when lookup has no eligible proposal),
+one preparation/revision, or confirmation/reservation/outcome calls.
 No new service, database, credential or transport confirmation widget is added.
+
+The canonical preview retains CR's opaque proposal ID before confirmation can
+permit dispatch. If ID-free recovery finds no eligible proposal but history
+contains an unresolved preview, CO reads that ID within the current authorized
+scope. Consumed, unknown, missing, expired or inaccessible state blocks a
+replacement; a recorded completion is reported without a second effect. This
+also covers process loss before the final assistant response was persisted.
+Arguments are always read from CR, never reconstructed from the preview. An
+older preview containing only a hashed reference fails closed if it cannot be
+resolved. Unknown outcomes still require checking the destination.

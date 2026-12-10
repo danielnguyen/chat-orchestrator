@@ -18,6 +18,26 @@ _UNKNOWN = (
     "Check the destination before requesting another change."
 )
 
+_COMPLETED = "The tool reported completion. Independent verification is unsupported."
+_CANCELLED = "The proposed change was cancelled. Nothing was sent."
+_PREVIEW_REFERENCE = re.compile(
+    r"^Proposed change ([A-Za-z0-9_-]{1,160}), revision [1-9][0-9]*\.\n"
+)
+
+
+def recovery_reference(assistants):
+    # Only canonical owner/conversation history reaches this adapter. A preview
+    # must have been persisted before its exact text can authorize dispatch.
+    # Keep its opaque handle, never reconstruct arguments from presentation text.
+    for item in sorted(assistants, key=lambda item: item.get("created_at", ""), reverse=True):
+        content = item.get("content", "")
+        if content == _UNKNOWN:
+            return "unknown"
+        match = _PREVIEW_REFERENCE.match(content)
+        if match:
+            return match[1]
+    return None
+
 
 def reply_kind(text):
     value = re.sub(r"[.!?]+$", "", text.strip().casefold()).strip()
@@ -43,7 +63,7 @@ def descriptor(mcp, tool, arguments):
 
 def preview(proposal):
     value = proposal["descriptor"]
-    reference = hashlib.sha256(proposal["proposal_id"].encode()).hexdigest()[:12]
+    reference = proposal["proposal_id"]
     lines = [f"Proposed change {reference}, revision {proposal['revision']}.",
              f"Destination/tool: {value['target']}."]
 
@@ -131,7 +151,8 @@ class MCPActions:
         kind = reply_kind(text)
         assistants = [item for item in recent if item.get("role") == "assistant"]
         latest = max(assistants, key=lambda item: item.get("created_at", ""), default={})
-        if latest.get("content") == _UNKNOWN:
+        retained_reference = recovery_reference(assistants)
+        if retained_reference == "unknown":
             self.blocked = True
             self.answer = _UNKNOWN
             self.trace["status"] = "prior_outcome_unknown"
@@ -140,6 +161,30 @@ class MCPActions:
             result = await self.request("read")
             if result["dispatch_allowed"]:
                 raise ValueError("read_granted_dispatch")
+            if result["status"] == "not_found" and retained_reference is not None:
+                # ID-free lookup excludes consumed proposals. A missing final
+                # reply must not turn a consumed write into a fresh proposal.
+                self.blocked = True
+                self.answer = _UNKNOWN
+                self.trace["status"] = "prior_outcome_unknown"
+                recovered = await self.request("read", proposal_id=retained_reference)
+                if (recovered.get("proposal_id") != retained_reference
+                        or recovered["dispatch_allowed"]):
+                    return
+                terminal = {"completed": _COMPLETED, "cancelled": _CANCELLED}.get(
+                    recovered["status"],
+                )
+                if terminal is None:
+                    return
+                self.trace["status"] = recovered["status"]
+                if latest.get("content") != terminal:
+                    self.answer = terminal
+                    return
+                # Only CR's terminal state, together with its persisted report,
+                # permits a later new request. Model-written outcome prose alone
+                # cannot clear an uncertain dispatch.
+                self.blocked = False
+                self.answer = None
             if result["status"] == "not_found":
                 if kind in {"confirm", "cancel"}:
                     self.answer = (
@@ -160,7 +205,7 @@ class MCPActions:
                 cancelled = await self.request("cancel", **self.handle())
                 if cancelled["status"] != "cancelled" or cancelled["dispatch_allowed"]:
                     raise ValueError("invalid_cancellation")
-                self.answer = "The proposed change was cancelled. Nothing was sent."
+                self.answer = _CANCELLED
                 self.blocked = True
             elif kind == "confirm":
                 if result["status"] == "clarification_required":
@@ -174,6 +219,10 @@ class MCPActions:
                 await self.execute()
         except Exception:
             self.blocked = True
+            if retained_reference is not None:
+                self.answer = _UNKNOWN
+                self.trace["status"] = "prior_outcome_unknown"
+                return
             self.answer = None if kind == "other" else (
                 "I could not safely recover or update the proposed change. "
                 "I have not retried any external effect."
@@ -267,8 +316,7 @@ class MCPActions:
                 return
             self.trace["status"] = execution
             if execution == "completed":
-                self.answer = ("The tool reported completion. "
-                               "Independent verification is unsupported.")
+                self.answer = _COMPLETED
         except Exception:
             # Includes a lost reservation or outcome response, and malformed MCP results.
             self.answer = _UNKNOWN

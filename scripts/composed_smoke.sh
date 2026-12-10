@@ -9469,7 +9469,17 @@ run_world_state_read_scenario
 run_simulated_confirmation_scenario
 
 docker compose -f "$COMPOSE" exec -T -e MCP_COMPOSED_CONTRACT=1 orchestrator \
-  python -m pytest -q tests/test_mcp_actions.py -k actual_cr_http_contract
+  python -m pytest -q -o asyncio_mode=auto tests/test_mcp_actions.py \
+  -k actual_cr_http_contract --junitxml=/tmp/mcp-contract.xml
+docker compose -f "$COMPOSE" exec -T orchestrator python - <<'PY_MCP_CONTRACT'
+import xml.etree.ElementTree as ET
+
+cases = ET.parse("/tmp/mcp-contract.xml").findall(".//testcase")
+assert len(cases) == 3, "All three real-CR contract cases must execute"
+assert all("test_actual_cr_http_contract[" in case.attrib["name"] for case in cases)
+assert all(not list(case) for case in cases), "Skipped or failed CR contract cases are not acceptance"
+print("MCP real-CR contract: 3 executed passes, 0 skipped")
+PY_MCP_CONTRACT
 
 echo "Composed smoke passed: scenarios=A-active-canonical, B-stale-only, C-unsafe-derivative, D-provider-fallback, E-corrected-replacement, F-bms-diagnostics-compat, G-claim-capture-and-explanation, evidence-acquisition, server-owned-history-followups"
 echo "Topology: CO HTTP -> CR HTTP + DSA HTTP -> deterministic external-source fixture HTTP; CO HTTP -> deterministic provider HTTP + BMS HTTP -> PostgreSQL 16 + Qdrant."
