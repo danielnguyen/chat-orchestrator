@@ -78,7 +78,9 @@ class ProposalHTTP:
             desc = body["descriptor"]
             errors = list(Draft202012Validator(desc["input_schema"]).iter_errors(desc["arguments"]))
             self.value = {
-                "proposal_id": "mcp_fixture", "revision": 1 if operation == "prepare"
+                "proposal_id": (self.value["proposal_id"] if operation == "revise" else
+                                "mcp_fixture" if self.value is None else "mcp_" + uuid4().hex),
+                "revision": 1 if operation == "prepare"
                 else self.value["revision"] + 1,
                 "status": "clarification_required" if errors else "issued",
                 "descriptor": desc, "verification_status": "unsupported",
@@ -426,11 +428,50 @@ async def test_completion_prose_cannot_clear_unconfirmed_runtime_outcome(state):
         {"role": "assistant", "content": _CANCELLED if state == "cancelled" else _COMPLETED,
          "created_at": "2"},
     ]
+    recent.extend([
+        {"role": "assistant", "content": "Four.", "created_at": "3"},
+        {"role": "assistant", "content": "Six.", "created_at": "4"},
+    ])
     recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
     await recovered.recover(text="make a new change", recent=recent)
     if state == "dispatch_unknown":
         assert recovered.blocked and recovered.answer == _UNKNOWN
     else:
         assert not recovered.blocked and recovered.answer is None
+    assert not gateway.calls
+    await runtime.close()
+
+
+@pytest.mark.parametrize("state", ["completed", "cancelled"])
+@pytest.mark.asyncio
+async def test_older_report_cannot_acknowledge_new_proposal(state):
+    from services.mcp_actions import _CANCELLED, _COMPLETED
+
+    name, args = CASES[0]
+    backend, gateway = ProposalHTTP(), Gateway(name, args)
+    runtime = backend.client()
+    await runtime.open()
+    first = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await first.propose(gateway.catalog.tools[0], args)
+    terminal = _COMPLETED if state == "completed" else _CANCELLED
+    backend.value["status"] = state
+    history = [
+        {"role": "assistant", "content": first.answer, "created_at": "1"},
+        {"role": "assistant", "content": terminal, "created_at": "2"},
+    ]
+    new = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await new.recover(text="make a new change", recent=history)
+    await new.propose(gateway.catalog.tools[0], args)
+    assert new.pending["proposal_id"] != first.pending["proposal_id"]
+    history.extend([
+        {"role": "assistant", "content": new.answer, "created_at": "3"},
+        {"role": "assistant", "content": "Unrelated answer", "created_at": "4"},
+    ])
+    backend.value["status"] = state  # New outcome persisted in CR, reply lost.
+    recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await recovered.recover(text="try again", recent=history)
+    assert recovered.blocked and recovered.answer == terminal
+    await recovered.propose(gateway.catalog.tools[0], args)
+    assert sum(call["operation"] == "prepare" for call in backend.calls) == 2
     assert not gateway.calls
     await runtime.close()

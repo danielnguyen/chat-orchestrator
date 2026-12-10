@@ -39,6 +39,19 @@ def recovery_reference(assistants):
     return None
 
 
+def terminal_reported(assistants, reference, terminal):
+    # The report need not be the latest reply, but it must follow this proposal's
+    # preview. An older proposal's report cannot acknowledge a newer lost reply.
+    reported = False
+    for item in sorted(assistants, key=lambda item: item.get("created_at", ""), reverse=True):
+        content = item.get("content", "")
+        match = _PREVIEW_REFERENCE.match(content)
+        if match:
+            return match[1] == reference and reported
+        reported = reported or content == terminal
+    return False
+
+
 def reply_kind(text):
     value = re.sub(r"[.!?]+$", "", text.strip().casefold()).strip()
     return "confirm" if value in _AFFIRM else "cancel" if value in _CANCEL else "other"
@@ -177,7 +190,7 @@ class MCPActions:
                 if terminal is None:
                     return
                 self.trace["status"] = recovered["status"]
-                if latest.get("content") != terminal:
+                if not terminal_reported(assistants, retained_reference, terminal):
                     self.answer = terminal
                     return
                 # Only CR's terminal state, together with its persisted report,

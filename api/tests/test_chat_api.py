@@ -2458,9 +2458,11 @@ async def test_mcp_authenticated_provider_conversation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface", ["telegram", "voice_private"])
 @pytest.mark.parametrize("case_index", [0, 1, 2])
-@pytest.mark.parametrize("lost_final_reply", [False, True])
+@pytest.mark.parametrize("finish,lost_final_reply", [
+    ("confirm", False), ("confirm", True), ("cancel", False),
+])
 async def test_mcp_write_conversation_preview_revision_confirmation(
-    delivery_flow, monkeypatch, tmp_path, surface, case_index, caplog, lost_final_reply,
+    delivery_flow, monkeypatch, tmp_path, surface, case_index, caplog, finish, lost_final_reply,
 ):
     import copy
     import json
@@ -2533,7 +2535,8 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
             assert not gateway.calls
             monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
             backend.fail = "outcome" if lost_final_reply else None
-            answer = await chat("yes")
+            answer = await chat("cancel" if finish == "cancel" else "yes")
+            expected_calls = [] if finish == "cancel" else [corrected]
             if lost_final_reply:
                 assert "unknown" in answer
                 # Model process loss before the final response reaches durable
@@ -2543,11 +2546,36 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                 answer = await chat("That timed out; try the same change again")
                 assert "unknown" in answer
                 assert sum(c["operation"] == "prepare" for c in backend.calls) == 1
+            elif finish == "cancel":
+                assert "cancelled" in answer
             else:
                 assert "reported completion" in answer and "unsupported" in answer
-            assert gateway.calls == [corrected]
+            assert gateway.calls == expected_calls
+            if not lost_final_reply:
+                for question, expected in [("What is two plus two?", "Four."),
+                                           ("What is three plus three?", "Six.")]:
+                    monkeypatch.setattr(main, "litellm", SequenceLiteLLM([
+                        {"choices": [{"message": {"content": expected}}]},
+                    ]))
+                    assert await chat(question) == expected
+                    assert gateway.calls == expected_calls
+                # A distinct later proposal still needs its own confirmation.
+                previous_id = backend.value["proposal_id"]
+                monkeypatch.setattr(main, "litellm", SequenceLiteLLM([
+                    _ordinary_completion(_ordinary_call(
+                        "discover_mcp_tools", {"names": [tool]}, "new-load")),
+                    _ordinary_completion(_ordinary_call(tool, args, "new-prepare")), final,
+                ]))
+                new_preview = await chat("Please prepare another requested change.")
+                assert "revision 1" in new_preview
+                assert backend.value["proposal_id"] != previous_id
+                assert sum(c["operation"] == "prepare" for c in backend.calls) == 2
+                assert gateway.calls == expected_calls
+                monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
+                assert "reported completion" in await chat("yes")
+                expected_calls = [*expected_calls, args]
             await chat("yes")
-            assert gateway.calls == [corrected]
+            assert gateway.calls == expected_calls
         assert "corrected ✓" not in caplog.text and "私密" not in caplog.text
         assert "corrected ✓" not in json.dumps(memory.trace_calls, ensure_ascii=False)
         assert "私密" not in json.dumps(memory.trace_calls, ensure_ascii=False)

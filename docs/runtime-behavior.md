@@ -1314,6 +1314,10 @@ contains an unresolved preview, CO reads that ID within the current authorized
 scope. Consumed, unknown, missing, expired or inaccessible state blocks a
 replacement; a recorded completion is reported without a second effect. This
 also covers process loss before the final assistant response was persisted.
+Once a matching terminal report follows that proposal's preview in canonical
+history, intervening conversation replies do not cause it to be repeated. CR must
+still confirm the terminal state; an older proposal's report cannot acknowledge
+a newer proposal or clear an uncertain outcome.
 Arguments are always read from CR, never reconstructed from the preview. An
 older preview containing only a hashed reference fails closed if it cannot be
 resolved. Unknown outcomes still require checking the destination.
