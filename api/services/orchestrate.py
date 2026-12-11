@@ -3640,6 +3640,36 @@ def _ordinary_read_completion(message: Any, read_names=ORDINARY_READ_NAMES) -> b
     )
 
 
+def _mcp_clarification_question(content, tools, catalog):
+    """Project a requested field, never the provider's unverified surrounding prose."""
+    if (catalog is None or not isinstance(content, str) or len(content) > 400
+            or not re.fullmatch(r"[^?\r\n]{1,399}\?", content.strip())):
+        return None
+
+    def fields(schema):
+        if not isinstance(schema, dict):
+            return
+        properties = schema.get("properties", {})
+        for name in schema.get("required", []):
+            child = properties.get(name, {})
+            if isinstance(child, dict) and child.get("properties"):
+                yield from fields(child)
+            elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name):
+                yield re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).replace("_", " ").lower()
+
+    mentioned = set()
+    question = content.lower().replace("_", " ")
+    for descriptor in tools:
+        tool = catalog.get(descriptor["function"]["name"])
+        if tool is not None and tool.effect == "write":
+            for label in fields(json.loads(tool.input_json)):
+                if re.search(r"\b" + re.escape(label) + r"\b", question):
+                    mentioned.add(label)
+    if len(mentioned) == 1:
+        return f"Which {mentioned.pop()} should I use?"
+    return None
+
+
 async def _run_ordinary_reads(
     *, completion: dict[str, Any], messages: list[dict[str, Any]],
     tools: list[dict[str, Any]], execute: Any, infer: Any, request_id: str,
@@ -3682,10 +3712,16 @@ async def _run_ordinary_reads(
         # previews are also rendered independently by MCPActions.
         if mcp_failures and not sources and not proposal_prepared:
             details = " ".join(dict.fromkeys(MCP_FAILURE_MESSAGES[r] for r in mcp_failures))
-            value = {"choices": [{"message": {"content": details + (
-                " I could not establish the requested information. "
-                "This does not establish missing data or the outcome of a change. "
-                "A requested change still needs a preview and your confirmation."
+            message = _completion_message(value)
+            clarification = _mcp_clarification_question(
+                message.get("content") if isinstance(message, dict) else None, tools, catalog,
+            )
+            value = {"choices": [{"message": {"content": details + " " + (
+                clarification or (
+                    "I could not establish the requested information. "
+                    "This does not establish missing data or the outcome of a change. "
+                    "A requested change still needs a preview and your confirmation."
+                )
             )}}]}
         return value, trace, sources
 

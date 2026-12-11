@@ -1353,8 +1353,14 @@ from dispatch, which still requires explicit latest-revision confirmation.
 
 When MCP reads fail and there is neither usable source evidence nor a prepared
 proposal, a bounded local failure response replaces ungrounded provider prose.
-This also applies on budget exhaustion and prevents a generic failure from
-becoming a claimed access denial or completed write. Partial successful reads
+A bounded provider question can instead nominate one required field from a
+loaded write schema. CO renders a neutral question for that field alongside the
+failure category, discarding the provider's surrounding prose and any proposed
+values. This keeps missing-detail clarification available without preparing a
+proposal, including on budget exhaustion. Ambiguous, optional or unloaded fields
+retain the generic failure response. A question grants no write authority.
+This prevents a generic failure from becoming a claimed access denial or
+completed write. Partial successful reads
 retain normal model synthesis and source references; their truthful wording
 still depends on the provider following the supplied failure guidance. Canonical
 previews and uncertain-effect responses remain authoritative. No classifier,

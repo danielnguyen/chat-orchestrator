@@ -952,3 +952,14 @@ test' to danielnguyen/chat-orchestrator issue #282” and inspect the destinatio
 issue and exact comment in the preview. Also try one unfamiliar exposed change
 and a request missing its destination. Confirm only an intended effect; otherwise
 correct or cancel. Repeat on the voice surface. This task performs no live writes.
+
+The #285 clarification correction reproduced six failures at reviewed head
+`f9189a3084a70679a4eee031404d6fc75586e25c`: a failed identity lookup followed
+by a missing-owner, spreadsheet-ID or destination question lost the requested
+field, both with available and exhausted tool budgets. The correction renders
+one required field from a loaded write schema as a neutral question without
+preparing a proposal. Authenticated Telegram/voice cases verify canonical
+persistence, zero prepare/dispatch calls and unchanged provider budgets. Negative
+cases cover unsupported or ambiguous fields, unloaded schemas, oversized prose,
+and access/effect assertions surrounding a question; none of that prose is
+forwarded. Nested required fields and boolean property schemas are also exercised.
