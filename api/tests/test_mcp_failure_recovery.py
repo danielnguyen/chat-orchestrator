@@ -14,6 +14,8 @@ from test_mcp_client import client, methods, tool
 from test_mcp_client import protocol as protocol_fixture
 from test_orchestrate_flow import _ordinary_call, _ordinary_completion
 
+pytestmark = pytest.mark.asyncio
+
 protocol = protocol_fixture
 delivery_flow = delivery_fixture
 
