@@ -13923,10 +13923,29 @@ async def orchestrate_chat(
                 and item.get("owner_id") == payload["owner_id"]
                 and item.get("conversation_id") == conversation_id
                 and item.get("evidence_role") == "canonical"
-                and item.get("freshness_state") == "active"
-                and item.get("durable_status") == "active"
                 and item.get("source_availability") in {"available", "not_applicable"}
-                and item.get("_truth_framing", "current") in {"current", "corrected_replacement"}
+                and (
+                    (item.get("freshness_state") == "active"
+                     and item.get("durable_status") == "active"
+                     and item.get("_truth_framing", "current") in {
+                         "current", "corrected_replacement",
+                     })
+                    # A saved message need not be a promoted memory. Hygiene's
+                    # uncertainty concerns factual currentness, not whether this
+                    # exact preview was displayed. Keep omitted/stale records out.
+                    or (item.get("memory_id") is None
+                        and item.get("freshness_state") == "unknown_freshness"
+                        and item.get("durable_status") is None
+                        and item.get("source_kind") == "message"
+                        and item.get("source_ref") == {
+                            "ref_type": "message", "ref_id": item["message_id"],
+                        }
+                        and item.get("supersedes") is None
+                        and item.get("superseded_by") is None
+                        and item.get("_truth_framing", "current") in {
+                            "current", "unknown_or_unverified",
+                        })
+                )
             ]
             await mcp_actions.recover(text=last_user_text, recent=canonical_recent)
             current_write = mcp_actions.current_tool()
