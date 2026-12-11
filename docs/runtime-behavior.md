@@ -1304,6 +1304,18 @@ private context when preparing a correction. Descriptors are not copied into
 traces. The `mcp_write` trace contains only bounded lifecycle status, external call
 count, unsupported verification status and an available bounded failure reason.
 
+Successful writes reply “The tool reported completion.” and, when available,
+one safe direct result URL on the next line. The shared MCP projection selects
+an explicit destination field (`html_url`, `web_url`, `result_url`,
+`destination_url`, `permalink`, or `url`) from a bounded JSON result, its
+`result`/`data` envelope, or a standalone URL. It does not promote links from
+body prose, author metadata or instructions. URLs are never fetched, invented,
+or rendered under a tool-supplied label; credential-bearing URLs are omitted.
+No URL means just the completion sentence. Verification metadata stays internal.
+Legacy completion replies and new linked or unlinked replies remain recognizable
+in canonical history. Recovery from a lost reply reports completion without a
+link because CR does not retain the tool result.
+
 Discovery and preparation remain within the three-round, five-call,
 four-inference limits. Every inference, including correction and fallback,
 retains full provider-payload budgeting. Confirmation needs no inference and makes

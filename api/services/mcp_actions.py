@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 
-from clients.mcp import _bounded_tree
+from clients.mcp import _bounded_tree, _safe_result_url
 
 _AFFIRM = frozenset({"yes", "yes please", "confirm", "confirmed", "go ahead", "do it"})
 _CANCEL = frozenset({"cancel", "cancel it", "never mind", "nevermind", "no", "don't do it"})
@@ -22,7 +22,8 @@ _RECOVERY_UNAVAILABLE = (
     "I could not safely recover or update the proposed change. "
     "No external write was attempted this turn. Its state must be checked again."
 )
-_COMPLETED = "The tool reported completion. Independent verification is unsupported."
+_COMPLETED = "The tool reported completion."
+_LEGACY_COMPLETED = _COMPLETED + " Independent verification is unsupported."
 _CANCELLED = "The proposed change was cancelled. Nothing was sent."
 _PREVIEW_REFERENCE = re.compile(
     r"^Proposed change ([A-Za-z0-9_-]{1,160}), revision [1-9][0-9]*\.\n"
@@ -52,7 +53,13 @@ def terminal_reported(assistants, reference, terminal):
         match = _PREVIEW_REFERENCE.match(content)
         if match:
             return match[1] == reference and reported
-        reported = reported or content == terminal
+        completed, separator, url = content.partition("\n")
+        reported = reported or content == terminal or (
+            terminal == _COMPLETED and (
+                content == _LEGACY_COMPLETED
+                or (completed == _COMPLETED and separator and _safe_result_url(url))
+            )
+        )
     return False
 
 
@@ -347,6 +354,11 @@ class MCPActions:
             self.trace["status"] = execution
             if execution == "completed":
                 self.answer = _COMPLETED
+                for item in result.get("items", [])[:5]:
+                    url = _safe_result_url(item.get("result_url"))
+                    if url:
+                        self.answer += "\n" + url
+                        break
         except Exception:
             # Includes a lost reservation or outcome response, and malformed MCP results.
             self.answer = _UNKNOWN

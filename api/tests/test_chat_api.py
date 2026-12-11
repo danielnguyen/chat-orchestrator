@@ -2617,7 +2617,10 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
             elif finish == "cancel":
                 assert "cancelled" in answer
             elif finish == "confirm":
-                assert "reported completion" in answer and "unsupported" in answer
+                assert answer == (
+                    "The tool reported completion.\n" + gateway.result["items"][0]["result_url"]
+                )
+                assert "unsupported" not in answer
             assert gateway.calls == expected_calls
             if not lost_final_reply:
                 for question, expected in [("What is two plus two?", "Four."),
@@ -2653,6 +2656,9 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
         assert "corrected ✓" not in caplog.text and "私密" not in caplog.text
         assert "corrected ✓" not in json.dumps(memory.trace_calls, ensure_ascii=False)
         assert "私密" not in json.dumps(memory.trace_calls, ensure_ascii=False)
+        result_url = gateway.result["items"][0]["result_url"]
+        assert result_url not in caplog.text
+        assert result_url not in json.dumps(memory.trace_calls)
     finally:
         await runtime_client.close()
 
