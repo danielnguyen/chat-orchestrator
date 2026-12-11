@@ -2472,6 +2472,7 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
     import json
     import logging
 
+    from clients import mcp as mcp_client
     from test_mcp_actions import CASES, Gateway, ProposalHTTP
     from test_orchestrate_flow import (
         SequenceLiteLLM,
@@ -2480,6 +2481,17 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
         _ordinary_completion,
     )
 
+    validation_failures = []
+    validate = mcp_client._validate
+
+    def validate_arguments(schema, arguments):
+        try:
+            return validate(schema, arguments)
+        except ValueError as exc:
+            validation_failures.append(str(exc))
+            raise
+
+    monkeypatch.setattr(mcp_client, "_validate", validate_arguments)
     main, memory, _, _, _, _, _ = delivery_flow
     name, args = CASES[case_index]
     gateway, backend = Gateway(name, args), ProposalHTTP()
@@ -2633,7 +2645,7 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                 assert sum(c["operation"] == "prepare" for c in backend.calls) == 2
                 assert gateway.calls == expected_calls
                 monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
-                assert "reported completion" in await chat("yes")
+                assert "reported completion" in await chat("yes"), validation_failures
                 expected_calls = [*expected_calls, args]
             await chat("yes")
             assert gateway.calls == expected_calls
