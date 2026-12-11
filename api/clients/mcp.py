@@ -153,7 +153,8 @@ def _safe_result_url(value):
                 for label in parsed.hostname.split("."))
             or re.search(r"%(?![A-Fa-f0-9]{2})|%0[0-9a-f]|%7f", value, re.I)):
         return None
-    if any(re.search(r"token|secret|password|signature|credential|key", key, re.I)
+    if any(key.casefold() == "sig"
+           or re.search(r"token|secret|password|signature|credential|key", key, re.I)
            for key, _ in parse_qsl(parsed.query) + parse_qsl(parsed.fragment)):
         return None
     return value

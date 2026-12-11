@@ -705,21 +705,35 @@ def test_arbitrary_prose_and_links_are_not_terminal_receipts(receipt):
     ], "mcp_fixture", _COMPLETED)
 
 
+@pytest.mark.parametrize("url,visible", [
+    (None, False),
+    ("https://storage.example/container/result.txt?sv=2026-01-01&sp=r&se=2027-01-01"
+     "&sig=synthetic-signing-secret", False),
+    ("https://storage.example/result?%73%69%67=synthetic-signing-secret", False),
+    ("https://storage.example/result#SIG=synthetic-signing-secret", False),
+    ("https://example.com/result?version=2&design=compact&signal=ready#range=A1", True),
+])
 @pytest.mark.asyncio
-async def test_success_without_result_link_is_concise_and_recovers():
+async def test_result_link_is_filtered_before_completion_and_recovers(url, visible):
     from services.mcp_actions import _COMPLETED
 
     name, args = CASES[0]
     backend, gateway = ProposalHTTP(), Gateway(name, args)
-    gateway.result = {"status": "ok", "items": []}
+    gateway.result = MCPClient._project(types.CallToolResult(content=[types.TextContent(
+        type="text", text=json.dumps({"url": url}) if url else "Completed",
+    )]), gateway.catalog.tools[0].name)
+    assert gateway.result["items"][0]["result_url"] == (url if visible else None)
     runtime = backend.client()
     await runtime.open()
     try:
         action = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
         await action.propose(gateway.catalog.tools[0], args)
         history = [{"role": "assistant", "content": action.answer, "created_at": "1"}]
-        await action.execute()
-        assert action.answer == _COMPLETED
+        action = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+        await action.recover(text="yes", recent=history)
+        assert action.answer == _COMPLETED + ("\n" + url if visible else "")
+        assert "synthetic-signing-secret" not in action.answer
+        assert backend.value["status"] == "completed"
         history.append({"role": "assistant", "content": action.answer, "created_at": "2"})
         recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
         await recovered.recover(text="yes", recent=history)
