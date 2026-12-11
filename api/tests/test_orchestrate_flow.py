@@ -47856,7 +47856,7 @@ async def test_mcp_mixed_action_unknown_duplicate_and_failure_preserve_read_budg
     assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]["ordinary_reads"]
     assert trace["call_count"] == 5 and trace["round_count"] == 3
-    assert {"tool_failure", "tool_denied", "duplicate_blocked", "budget_exhausted"} <= set(
+    assert {"mcp_unavailable", "tool_denied", "duplicate_blocked", "budget_exhausted"} <= set(
         trace["reasons"],
     )
     assert any(s["source_ref"]["ref_id"] == "mcp:fixture:second-comparison"
@@ -48117,7 +48117,11 @@ async def test_telegram_mcp_attribution_guidance_preserves_results(tmp_path, cap
     tool_results = [json.loads(m["content"]) for m in final if m["role"] == "tool"]
     expected = copy.deepcopy(original)
     if outcome == "failure":
-        expected[1]["reason_code"] = "tool_denied"  # Existing bounded failure projection.
+        # Preserve failure meaning while adding only locally authored context.
+        assert tool_results[-1].pop("detail") == (
+            "The connected tool was unavailable; its cause is unknown.")
+        assert tool_results[-1].pop("effect") == "unknown"
+        assert "distinct relevant read" in tool_results[-1].pop("guidance")
     assert tool_results[-2:] == expected
     for call in provider.calls:
         system = "\n".join(m["content"] for m in call["messages"] if m["role"] == "system")

@@ -1334,3 +1334,34 @@ a later turn can read CR again, establish expiry or cancellation, or re-preview
 an issued/accepted proposal before fresh confirmation. A generic failure never
 establishes that the old proposal expired. Reservation and external-effect
 failures remain unknown and are not retried.
+
+MCP read failures retain locally validated categories through the ordinary loop:
+tool error, timeout, invalid response, transport failure, authorization rejection,
+or unavailable with unknown cause. Only HTTP 401/403 establishes gateway
+authorization rejection for that call; it does not establish repository-wide
+access. Upstream error text and structured error bodies are withheld because
+they have no trustworthy general error contract and can contain secrets or
+instructions. Error results never count as successful schema-validated output.
+
+Discovery and follow-up guidance asks for a preview directly when essential
+arguments are known. Missing values can come from relevant identity/context or
+a focused clarification; they are never fabricated. A distinct relevant read
+can recover a prerequisite within the existing budget. Unrelated personal or
+public sources are not prescribed as a repair for a connected-service failure.
+Preparation receipts distinguish issued and clarification-required proposals
+from dispatch, which still requires explicit latest-revision confirmation.
+
+When MCP reads fail and there is neither usable source evidence nor a prepared
+proposal, a bounded local failure response replaces ungrounded provider prose.
+A bounded provider question can instead nominate one required field from a
+loaded write schema. CO renders a neutral question for that field alongside the
+failure category, discarding the provider's surrounding prose and any proposed
+values. This keeps missing-detail clarification available without preparing a
+proposal, including on budget exhaustion. Ambiguous, optional or unloaded fields
+retain the generic failure response. A question grants no write authority.
+This prevents a generic failure from becoming a claimed access denial or
+completed write. Partial successful reads
+retain normal model synthesis and source references; their truthful wording
+still depends on the provider following the supplied failure guidance. Canonical
+previews and uncertain-effect responses remain authoritative. No classifier,
+extra inference, retry, or increased context budget is introduced.

@@ -49,8 +49,8 @@ def protocol(monkeypatch):
                 state["entered"].set()
                 await state["wait"].wait()
             if state.get("fail"):
-                return httpx.Response(400)
-            result = state["result"]
+                return httpx.Response(400 if state["fail"] is True else state["fail"])
+            result = state.get("results", {}).get(data["params"]["name"], state["result"])
         else:
             raise AssertionError(method)
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": data["id"], "result": result},

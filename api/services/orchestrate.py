@@ -21,7 +21,7 @@ from clients.data_source_aggregator import (
     DataSourceAggregatorFailure,
 )
 from clients.litellm import LiteLLMClient
-from clients.mcp import DISCOVER_MCP_NAME, DISCOVER_MCP_TOOL
+from clients.mcp import DISCOVER_MCP_NAME, DISCOVER_MCP_TOOL, MCP_FAILURE_MESSAGES
 from clients.memory_store import (
     MemoryStoreClient,
     validate_presence_surface_permission,
@@ -3640,6 +3640,36 @@ def _ordinary_read_completion(message: Any, read_names=ORDINARY_READ_NAMES) -> b
     )
 
 
+def _mcp_clarification_question(content, tools, catalog):
+    """Project a requested field, never the provider's unverified surrounding prose."""
+    if (catalog is None or not isinstance(content, str) or len(content) > 400
+            or not re.fullmatch(r"[^?\r\n]{1,399}\?", content.strip())):
+        return None
+
+    def fields(schema):
+        if not isinstance(schema, dict):
+            return
+        properties = schema.get("properties", {})
+        for name in schema.get("required", []):
+            child = properties.get(name, {})
+            if isinstance(child, dict) and child.get("properties"):
+                yield from fields(child)
+            elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name):
+                yield re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).replace("_", " ").lower()
+
+    mentioned = set()
+    question = content.lower().replace("_", " ")
+    for descriptor in tools:
+        tool = catalog.get(descriptor["function"]["name"])
+        if tool is not None and tool.effect == "write":
+            for label in fields(json.loads(tool.input_json)):
+                if re.search(r"\b" + re.escape(label) + r"\b", question):
+                    mentioned.add(label)
+    if len(mentioned) == 1:
+        return f"Which {mentioned.pop()} should I use?"
+    return None
+
+
 async def _run_ordinary_reads(
     *, completion: dict[str, Any], messages: list[dict[str, Any]],
     tools: list[dict[str, Any]], execute: Any, infer: Any, request_id: str,
@@ -3653,6 +3683,8 @@ async def _run_ordinary_reads(
     seen: set[str] = set()
     seen_ids: set[str] = set()
     public_search_attempted = False
+    mcp_failures: list[str] = []
+    proposal_prepared = False
     allowed = {tool["function"]["name"] for tool in tools}
     history = list(messages)
     selected: set[str] = set()
@@ -3662,8 +3694,36 @@ async def _run_ordinary_reads(
         "An empty or failed lookup is not evidence of absence. Never claim an action was taken. "
         "For public search, cite only returned titles and URLs; these are search extracts, "
         "not pages you have read. If search fails or has no results, say so naturally. "
-        "For multiple recent notifications, distinguish them rather than guessing which one."
+        "For multiple recent notifications, distinguish them rather than guessing which one. "
+        "MCP failures describe only the failed call, not repository access, missing data, "
+        "or external effects. Do not infer authorization denial from generic errors. "
+        "For a requested change, prepare the preview directly when essential arguments "
+        "are known. Otherwise use available relevant identity/context or ask only for "
+        "the missing detail; never invent destination values. A distinct relevant read "
+        "may recover a failed prerequisite within the remaining budget. Do not repeat "
+        "an uncertain call or use unrelated personal/public sources as a generic repair. "
+        "Cross-source reads are useful only when relevant to the user's request."
     )})
+
+    def finish(value):
+        # With no usable evidence or proposal, unrestricted provider prose cannot
+        # turn a failed lookup into a factual access denial or a completed write.
+        # Successful reads retain their normal answer path; canonical proposal
+        # previews are also rendered independently by MCPActions.
+        if mcp_failures and not sources and not proposal_prepared:
+            details = " ".join(dict.fromkeys(MCP_FAILURE_MESSAGES[r] for r in mcp_failures))
+            message = _completion_message(value)
+            clarification = _mcp_clarification_question(
+                message.get("content") if isinstance(message, dict) else None, tools, catalog,
+            )
+            value = {"choices": [{"message": {"content": details + " " + (
+                clarification or (
+                    "I could not establish the requested information. "
+                    "This does not establish missing data or the outcome of a change. "
+                    "A requested change still needs a preview and your confirmation."
+                )
+            )}}]}
+        return value, trace, sources
 
     def stop(reason):
         ordinary_read_log(request_id, "unregistered", trace["round_count"],
@@ -3677,8 +3737,8 @@ async def _run_ordinary_reads(
             else "I couldn't complete that lookup safely."
         )
         prefix = "Some reads succeeded; their source references are retained. " if sources else ""
-        return {"choices": [{"message": {"content":
-                prefix + detail + " Please try a narrower request."}}]}, trace, sources
+        return finish({"choices": [{"message": {"content":
+                prefix + detail + " Please try a narrower request."}}]})
 
 
     while True:
@@ -3689,7 +3749,7 @@ async def _run_ordinary_reads(
         if not calls:
             if message.get("function_call") or message.get("capability_request"):
                 return stop("malformed_call")
-            return completion, trace, sources
+            return finish(completion)
         if (not isinstance(calls, list) or len(calls) > 16
                 or trace["round_count"] >= max_rounds
                 or len(model_calls) >= max_inferences):
@@ -3795,10 +3855,22 @@ async def _run_ordinary_reads(
                                 else:
                                     result = await execute(name, arguments)
                                 if result.get("status") != "ok":
-                                    reason = (result.get("reason_code", "tool_denied")
-                                              if name in {"search_public_web", DISCOVER_MCP_NAME}
-                                              else "tool_denied")
+                                    if (catalog is not None and name in catalog.names
+                                            and catalog.get(name).effect != "read"):
+                                        reason = "proposal_unavailable"
+                                    elif catalog is not None and name in catalog.names:
+                                        candidate = result.get("reason_code")
+                                        reason = (candidate if isinstance(candidate, str)
+                                                  and candidate in MCP_FAILURE_MESSAGES
+                                                  else "mcp_unavailable")
+                                        mcp_failures.append(reason)
+                                    else:
+                                        reason = (result.get("reason_code", "tool_denied")
+                                                  if name in {"search_public_web",
+                                                              DISCOVER_MCP_NAME}
+                                                  else "tool_denied")
                                 else:
+                                    proposal_prepared |= result.get("proposal_prepared") is True
                                     ordinary_read_log(
                                         request_id, name, trace["round_count"],
                                         trace["call_count"],
@@ -3807,11 +3879,27 @@ async def _run_ordinary_reads(
                                     )
                             except Exception:
                                 reason = "tool_failure"
+                                if catalog is not None and name in catalog.names:
+                                    if catalog.get(name).effect == "read":
+                                        reason = "mcp_unavailable"
+                                        mcp_failures.append(reason)
+                                    else:
+                                        reason = "proposal_unavailable"
             if reason:
                 ordinary_read_log(request_id, name, trace["round_count"],
                                   trace["call_count"], reason, frozenset(allowed))
                 trace["reasons"].append(reason)
                 result = {"status": "unavailable", "reason_code": reason, "items": []}
+                if reason == "proposal_unavailable":
+                    result.update(operation="preparation", dispatch_attempted=False)
+                if reason in MCP_FAILURE_MESSAGES:
+                    result["detail"] = MCP_FAILURE_MESSAGES[reason]
+                    result["effect"] = "unknown"
+                    result["guidance"] = (
+                        "Use known arguments to prepare a preview, or resolve only essential "
+                        "missing details with a distinct relevant read or a focused question. "
+                        "This failure is not evidence of missing data or no external effect."
+                    )
             if result is not None:
                 for item in result.get("items", []):
                     if name == "search_public_web":
@@ -3874,7 +3962,7 @@ async def _run_ordinary_reads(
                 return stop("malformed_call")
             if any(message.get(k) for k in ("tool_calls", "function_call", "capability_request")):
                 return stop("budget_exhausted")
-            return completion, trace, sources
+            return finish(completion)
 
 
 async def _attempt_capability_follow_up(
