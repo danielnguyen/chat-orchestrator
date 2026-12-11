@@ -374,7 +374,7 @@ async def test_preparation_failure_is_not_dispatch_or_access_denial():
     async def infer(messages, tools):
         assert json.loads(messages[-1]["content"]) == {
             "status": "unavailable", "reason_code": "proposal_unavailable", "items": [],
-            "phase": "preparation", "dispatch_attempted": False,
+            "operation": "preparation", "dispatch_attempted": False,
         }
         return {"choices": [{"message": {"content": "The preview could not be prepared."}}]}
 

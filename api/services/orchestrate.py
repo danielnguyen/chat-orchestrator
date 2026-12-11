@@ -3855,7 +3855,7 @@ async def _run_ordinary_reads(
                 trace["reasons"].append(reason)
                 result = {"status": "unavailable", "reason_code": reason, "items": []}
                 if reason == "proposal_unavailable":
-                    result.update(phase="preparation", dispatch_attempted=False)
+                    result.update(operation="preparation", dispatch_attempted=False)
                 if reason in MCP_FAILURE_MESSAGES:
                     result["detail"] = MCP_FAILURE_MESSAGES[reason]
                     result["effect"] = "unknown"
