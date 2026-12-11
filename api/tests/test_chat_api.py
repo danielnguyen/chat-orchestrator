@@ -2460,6 +2460,7 @@ async def test_mcp_authenticated_provider_conversation(
 @pytest.mark.parametrize("case_index", [0, 1, 2])
 @pytest.mark.parametrize("finish,lost_final_reply", [
     ("confirm", False), ("confirm", True), ("cancel", False), ("expire", False),
+    ("read_timeout", False), ("expire_confirm", False),
 ])
 async def test_mcp_write_conversation_preview_revision_confirmation(
     delivery_flow, monkeypatch, tmp_path, surface, case_index, caplog, finish, lost_final_reply,
@@ -2535,7 +2536,18 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
             assert not gateway.calls
             monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
             backend.fail = "outcome" if lost_final_reply else None
-            if finish == "expire":
+            if finish in {"read_timeout", "expire_confirm"}:
+                backend.fail = "read" if finish == "read_timeout" else "expire_confirm"
+                await chat("yes")
+                assert not gateway.calls
+                backend.fail = None
+                if finish == "read_timeout":
+                    # The still-issued proposal can be recovered and cancelled.
+                    assert "cancelled" in await chat("cancel")
+                else:
+                    assert "expired" in await chat("yes")
+                answer = ""
+            elif finish == "expire":
                 backend.value["status"] = "expired"
                 answer = ""  # Abandon the preview; the next turn is ordinary chat.
             else:

@@ -63,6 +63,12 @@ class ProposalHTTP:
         body = json.loads(request.content)
         self.calls.append(body)
         operation = body["operation"]
+        if operation == "confirm" and self.fail == "accepted_response_lost":
+            self.value["status"] = "accepted"
+            raise httpx.ReadTimeout("private transport detail")
+        if operation == "confirm" and self.fail == "expire_confirm":
+            self.value["status"] = "expired"
+            return httpx.Response(409, json={"detail": "mcp_proposal_rejected"})
         if operation == self.fail:
             raise httpx.ReadTimeout("private transport detail")
         if operation == "read":
@@ -395,7 +401,7 @@ async def test_lost_final_reply_cannot_prepare_replacement(name, args, loss):
 @pytest.mark.parametrize("reference", ["mcp_expired_or_different_scope", "0123456789ab"])
 @pytest.mark.asyncio
 async def test_unresolvable_canonical_preview_blocks_replacement(reference):
-    from services.mcp_actions import _UNKNOWN
+    from services.mcp_actions import _RECOVERY_UNAVAILABLE
 
     name, args = CASES[0]
     backend, gateway = ProposalHTTP(), Gateway(name, args)
@@ -406,7 +412,7 @@ async def test_unresolvable_canonical_preview_blocks_replacement(reference):
         "role": "assistant", "content": f"Proposed change {reference}, revision 1.\nDestination",
     }])
     await action.propose(gateway.catalog.tools[0], args)
-    assert action.answer == _UNKNOWN and action.blocked and not gateway.calls
+    assert action.answer == _RECOVERY_UNAVAILABLE and action.blocked and not gateway.calls
     assert all(call["operation"] == "read" for call in backend.calls)
     await runtime.close()
 
@@ -530,4 +536,66 @@ async def test_claimed_expiry_cannot_clear_uncertain_dispatch(state):
     await recovered.propose(gateway.catalog.tools[0], args)
     assert recovered.blocked and recovered.answer == _UNKNOWN and not gateway.calls
     assert sum(call["operation"] == "prepare" for call in backend.calls) == 1
+    await runtime.close()
+
+
+@pytest.mark.parametrize("failure", ["read", "confirm", "expire_confirm", "accepted_response_lost"])
+@pytest.mark.asyncio
+async def test_predispatch_failure_can_recover_authoritative_state(failure):
+    from services.mcp_actions import _RECOVERY_UNAVAILABLE
+
+    name, args = CASES[0]
+    backend, gateway = ProposalHTTP(), Gateway(name, args)
+    runtime = backend.client()
+    await runtime.open()
+    first = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await first.propose(gateway.catalog.tools[0], args)
+    history = [{"role": "assistant", "content": first.answer, "created_at": "1"}]
+    backend.fail = failure
+    failed = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await failed.recover(text="yes", recent=history)
+    assert failed.blocked and failed.answer == _RECOVERY_UNAVAILABLE
+    assert failed.trace["status"] == "recovery_unavailable"
+    await failed.propose(gateway.catalog.tools[0], args)
+    assert not gateway.calls
+    history.append({"role": "assistant", "content": failed.answer, "created_at": "2"})
+    backend.fail = None
+    calls_before = len(backend.calls)
+    recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await recovered.recover(text="an ordinary question", recent=history)
+    assert len(backend.calls) > calls_before
+    assert not recovered.blocked and recovered.answer is None
+    if failure != "expire_confirm":
+        # Recovery is not confirmation: yes first re-shows the exact preview.
+        await recovered.recover(text="yes", recent=history)
+        assert recovered.answer == preview(backend.value) and not gateway.calls
+    assert not any(call["operation"] == "dispatch" for call in backend.calls)
+    await runtime.close()
+
+
+@pytest.mark.parametrize("state", ["dispatch_unknown", "unknown"])
+@pytest.mark.asyncio
+async def test_restored_read_cannot_clear_uncertain_effect(state):
+    from services.mcp_actions import _RECOVERY_UNAVAILABLE, _UNKNOWN
+
+    name, args = CASES[0]
+    backend, gateway = ProposalHTTP(), Gateway(name, args)
+    runtime = backend.client()
+    await runtime.open()
+    first = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await first.propose(gateway.catalog.tools[0], args)
+    history = [{"role": "assistant", "content": first.answer, "created_at": "1"}]
+    backend.value["status"] = state
+    backend.fail = "read"
+    failed = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await failed.recover(text="try again", recent=history)
+    assert failed.answer == _RECOVERY_UNAVAILABLE and failed.blocked
+    history.append({"role": "assistant", "content": failed.answer, "created_at": "2"})
+    backend.fail = None
+    recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await recovered.recover(text="try again", recent=history)
+    await recovered.propose(gateway.catalog.tools[0], args)
+    assert recovered.answer == _UNKNOWN and recovered.blocked and not gateway.calls
+    assert sum(call["operation"] == "prepare" for call in backend.calls) == 1
+    assert not any(call["operation"] == "dispatch" for call in backend.calls)
     await runtime.close()

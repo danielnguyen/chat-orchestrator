@@ -1327,3 +1327,10 @@ consumed. CO allows ordinary conversation to continue and reports expiry on
 confirmation or cancellation replies. A later write needs a new preview and
 confirmation. Local elapsed time, an absent proposal, and model claims of expiry
 cannot clear an unknown outcome.
+
+A failed proposal read or confirmation blocks writes for that turn without
+recording an uncertain external effect. The retained preview remains recoverable:
+a later turn can read CR again, establish expiry or cancellation, or re-preview
+an issued/accepted proposal before fresh confirmation. A generic failure never
+establishes that the old proposal expired. Reservation and external-effect
+failures remain unknown and are not retried.

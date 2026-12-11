@@ -18,6 +18,10 @@ _UNKNOWN = (
     "Check the destination before requesting another change."
 )
 
+_RECOVERY_UNAVAILABLE = (
+    "I could not safely recover or update the proposed change. "
+    "No external write was attempted this turn. Its state must be checked again."
+)
 _COMPLETED = "The tool reported completion. Independent verification is unsupported."
 _CANCELLED = "The proposed change was cancelled. Nothing was sent."
 _PREVIEW_REFERENCE = re.compile(
@@ -243,13 +247,13 @@ class MCPActions:
                 await self.execute()
         except Exception:
             self.blocked = True
-            if retained_reference is not None:
-                self.answer = _UNKNOWN
-                self.trace["status"] = "prior_outcome_unknown"
-                return
-            self.answer = None if kind == "other" else (
-                "I could not safely recover or update the proposed change. "
-                "I have not retried any external effect."
+            # Reads and confirmation cannot execute the tool. Fail closed for
+            # this turn but retain the preview handle for a later scoped read.
+            # execute() handles reservation/effect uncertainty separately.
+            self.trace["status"] = "recovery_unavailable"
+            self.answer = (
+                _RECOVERY_UNAVAILABLE if retained_reference is not None or kind != "other"
+                else None
             )
 
     async def propose(self, tool, arguments):
