@@ -963,3 +963,11 @@ persistence, zero prepare/dispatch calls and unchanged provider budgets. Negativ
 cases cover unsupported or ambiguous fields, unloaded schemas, oversized prose,
 and access/effect assertions surrounding a question; none of that prose is
 forwarded. Nested required fields and boolean property schemas are also exercised.
+
+The next #285 review found hosted catalog setup failed before the empty-result
+case reached its tool call. That test used a 100 ms deadline for both setup and
+ordinary responses; the log did not establish the underlying failure cause.
+The HTTP recovery tests now use the normal client deadline for catalog setup
+and non-timeout cases. Only deliberately withheld responses use a one-second
+test deadline after setup. Runtime deadlines and request budgets are unchanged;
+there are no retries or skipped cases. Final-head composed CI remains required.
