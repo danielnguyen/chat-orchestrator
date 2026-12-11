@@ -2459,7 +2459,7 @@ async def test_mcp_authenticated_provider_conversation(
 @pytest.mark.parametrize("surface", ["telegram", "voice_private"])
 @pytest.mark.parametrize("case_index", [0, 1, 2])
 @pytest.mark.parametrize("finish,lost_final_reply", [
-    ("confirm", False), ("confirm", True), ("cancel", False),
+    ("confirm", False), ("confirm", True), ("cancel", False), ("expire", False),
 ])
 async def test_mcp_write_conversation_preview_revision_confirmation(
     delivery_flow, monkeypatch, tmp_path, surface, case_index, caplog, finish, lost_final_reply,
@@ -2535,8 +2535,12 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
             assert not gateway.calls
             monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
             backend.fail = "outcome" if lost_final_reply else None
-            answer = await chat("cancel" if finish == "cancel" else "yes")
-            expected_calls = [] if finish == "cancel" else [corrected]
+            if finish == "expire":
+                backend.value["status"] = "expired"
+                answer = ""  # Abandon the preview; the next turn is ordinary chat.
+            else:
+                answer = await chat("cancel" if finish == "cancel" else "yes")
+            expected_calls = [corrected] if finish == "confirm" else []
             if lost_final_reply:
                 assert "unknown" in answer
                 # Model process loss before the final response reaches durable
@@ -2548,7 +2552,7 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                 assert sum(c["operation"] == "prepare" for c in backend.calls) == 1
             elif finish == "cancel":
                 assert "cancelled" in answer
-            else:
+            elif finish == "confirm":
                 assert "reported completion" in answer and "unsupported" in answer
             assert gateway.calls == expected_calls
             if not lost_final_reply:
@@ -2559,6 +2563,11 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                     ]))
                     assert await chat(question) == expected
                     assert gateway.calls == expected_calls
+                if finish == "expire":
+                    monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
+                    assert "expired" in await chat("yes")
+                    assert "expired" in await chat("cancel")
+                    assert not gateway.calls
                 # A distinct later proposal still needs its own confirmation.
                 previous_id = backend.value["proposal_id"]
                 monkeypatch.setattr(main, "litellm", SequenceLiteLLM([

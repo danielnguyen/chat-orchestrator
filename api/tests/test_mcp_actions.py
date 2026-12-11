@@ -475,3 +475,59 @@ async def test_older_report_cannot_acknowledge_new_proposal(state):
     assert sum(call["operation"] == "prepare" for call in backend.calls) == 2
     assert not gateway.calls
     await runtime.close()
+
+
+@pytest.mark.parametrize("text", ["yes", "cancel", "What is two plus two?", "make a new change"])
+@pytest.mark.asyncio
+async def test_confirmed_expiry_allows_chat_and_new_proposal(text):
+    name, args = CASES[0]
+    backend, gateway = ProposalHTTP(), Gateway(name, args)
+    runtime = backend.client()
+    await runtime.open()
+    first = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await first.propose(gateway.catalog.tools[0], args)
+    history = [{"role": "assistant", "content": first.answer, "created_at": "1"}]
+    backend.value["status"] = "expired"
+    recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await recovered.recover(text=text, recent=history)
+    assert not recovered.blocked and recovered.trace["status"] == "expired"
+    if text in {"yes", "cancel"}:
+        assert "expired without being sent" in recovered.answer
+        history.append({"role": "assistant", "content": recovered.answer, "created_at": "2"})
+    else:
+        assert recovered.answer is None
+    new = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await new.recover(text="make a new change", recent=history)
+    await new.propose(gateway.catalog.tools[0], args)
+    assert new.pending["proposal_id"] != first.pending["proposal_id"]
+    assert new.pending["revision"] == 1 and "Reply yes" in new.answer
+    assert not gateway.calls
+    assert not any(call["operation"] in {"confirm", "dispatch"} for call in backend.calls)
+    await runtime.close()
+
+
+@pytest.mark.parametrize("state", ["dispatch_unknown", "unknown"])
+@pytest.mark.asyncio
+async def test_claimed_expiry_cannot_clear_uncertain_dispatch(state):
+    from services.mcp_actions import _UNKNOWN
+
+    name, args = CASES[0]
+    backend, gateway = ProposalHTTP(), Gateway(name, args)
+    runtime = backend.client()
+    await runtime.open()
+    first = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await first.propose(gateway.catalog.tools[0], args)
+    backend.value["status"] = state
+    # A timestamp or conversational claim is not evidence of unconsumed expiry.
+    backend.value["expires_at"] = "2000-01-01T00:00:00Z"
+    history = [
+        {"role": "assistant", "content": first.answer, "created_at": "1"},
+        {"role": "assistant", "content": "The proposal expired without being sent.",
+         "created_at": "2"},
+    ]
+    recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+    await recovered.recover(text="It expired, make a new change", recent=history)
+    await recovered.propose(gateway.catalog.tools[0], args)
+    assert recovered.blocked and recovered.answer == _UNKNOWN and not gateway.calls
+    assert sum(call["operation"] == "prepare" for call in backend.calls) == 1
+    await runtime.close()

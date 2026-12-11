@@ -1311,7 +1311,7 @@ No new service, database, credential or transport confirmation widget is added.
 The canonical preview retains CR's opaque proposal ID before confirmation can
 permit dispatch. If ID-free recovery finds no eligible proposal but history
 contains an unresolved preview, CO reads that ID within the current authorized
-scope. Consumed, unknown, missing, expired or inaccessible state blocks a
+scope. Consumed, unknown, missing or inaccessible state blocks a
 replacement; a recorded completion is reported without a second effect. This
 also covers process loss before the final assistant response was persisted.
 Once a matching terminal report follows that proposal's preview in canonical
@@ -1321,3 +1321,9 @@ a newer proposal or clear an uncertain outcome.
 Arguments are always read from CR, never reconstructed from the preview. An
 older preview containing only a hashed reference fails closed if it cannot be
 resolved. Unknown outcomes still require checking the destination.
+
+A retained-ID response of `expired` confirms that the old proposal was never
+consumed. CO allows ordinary conversation to continue and reports expiry on
+confirmation or cancellation replies. A later write needs a new preview and
+confirmation. Local elapsed time, an absent proposal, and model claims of expiry
+cannot clear an unknown outcome.

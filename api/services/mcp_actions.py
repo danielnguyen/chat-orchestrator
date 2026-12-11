@@ -184,6 +184,17 @@ class MCPActions:
                 if (recovered.get("proposal_id") != retained_reference
                         or recovered["dispatch_allowed"]):
                     return
+                if recovered["status"] == "expired":
+                    # CR returns expired only for unconsumed proposals. Never
+                    # infer this from elapsed time or a missing lookup result.
+                    self.blocked = False
+                    self.trace["status"] = "expired"
+                    self.answer = (
+                        "That proposal expired without being sent. "
+                        "A new change needs a new preview and confirmation."
+                        if kind in {"confirm", "cancel"} else None
+                    )
+                    return
                 terminal = {"completed": _COMPLETED, "cancelled": _CANCELLED}.get(
                     recovered["status"],
                 )
