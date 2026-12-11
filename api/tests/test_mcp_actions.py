@@ -318,8 +318,9 @@ async def test_actual_cr_http_contract(name, args, tmp_path):
     await memory.open()
     try:
         owner = "mcp-history-" + uuid4().hex
-        conversation = await memory.create_conversation(owner_id=owner, client_id="fixture")
-        conversation_id = conversation["conversation_id"]
+        # Let ordinary admission create the first thread and register its surface.
+        # Supplying a fresh BMS-only thread correctly fails continuation admission.
+        conversation_id = None
         rules, models = _mcp_route_files(tmp_path)
         gateway = Gateway(name, args)
         tool = gateway.catalog.tools[0].name
@@ -348,7 +349,8 @@ async def test_actual_cr_http_contract(name, args, tmp_path):
                 model_registry_path=str(models), allow_manual_override=True,
                 request_id=uuid4().hex, memory_hygiene_enabled=True,
             )
-            assert result["status"] != "failed"
+            assert result["status"] != "failed", result
+            conversation_id = result["conversation_id"]
             bundle = await memory.retrieve_bundle(
                 request_id=uuid4().hex, conversation_id=conversation_id,
                 owner_id=owner, query="yes", retrieval={"scope": "conversation"},
