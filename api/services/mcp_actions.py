@@ -289,7 +289,9 @@ class MCPActions:
             self.answer = "I could not save that proposed change safely. Nothing was sent."
         # Keep private descriptors/arguments out of tool-result traces and receipts.
         return {"status": "unavailable" if self.blocked else "ok",
-                "items": [], "proposal_prepared": not self.blocked}
+                "items": [], "proposal_prepared": not self.blocked,
+                "proposal_status": self.pending["status"] if not self.blocked else "unavailable",
+                "dispatch_attempted": False}
 
     async def execute(self):
         tool = self.current_tool()

@@ -918,3 +918,37 @@ not repeat the write. Check both Telegram text and spoken delivery for complete,
 intelligible consequential values. A reported completion must remain distinct
 from independent verification. No deployment, live sends or paid model tests are
 authorized by these fixture checks.
+
+### MCP prerequisite failure recovery (#284)
+
+At CO base `cd2ac8b552b19f59642a84e10d3cbf82efa3a6dd`, four new tests executed
+the MCP SDK/HTTP client and ordinary provider loop. Tool error, timeout, invalid
+response and HTTP 403 all reached the provider as `tool_denied`; all four
+regressions failed before the fix. The recorded original incident shows discovery,
+a search returning `mcp_tool_error`, a personal-source lookup and budget exhaustion,
+with no proposal. Its search arguments and upstream error are unknown; these
+fixtures do not recover them or prove a particular upstream cause.
+
+Run `api/.venv/bin/python -m pytest api/tests/test_mcp_failure_recovery.py` for
+actual SDK/HTTP failure projection, private/malformed/oversized errors, successful
+output-schema enforcement, and post-effect error/timeout recovery without retries.
+Authenticated provider-shaped chat cases cover direct preparation, absent owner
+or destination, relevant identity lookup, failed prerequisites, and distinct
+recovery for issue comments, spreadsheet append and unfamiliar nested arguments.
+They inspect full provider payload estimates and preparation receipts, enforce
+zero writes before confirmation, and verify canonical Telegram/voice-private
+previews despite scripted false denial/success prose. Existing lifecycle, read,
+mixed-service, deferred reply, G2, replay and prompt-budget suites remain required.
+The focused file is the explicitly authorized new regression file; the existing
+HTTP fixture and two old failure-projection expectations were adjusted in scope.
+
+The client does not export arbitrary upstream diagnostic text. Only bounded local
+categories and context are available for recovery. With partial successful reads,
+model synthesis remains responsible for obeying the truthful-reporting guidance;
+synthetic provider choices are contract evidence, not live model or voice quality.
+
+After owner merge and deployment, ask “Add a comment saying 'MCP confirmation
+test' to danielnguyen/chat-orchestrator issue #282” and inspect the destination,
+issue and exact comment in the preview. Also try one unfamiliar exposed change
+and a request missing its destination. Confirm only an intended effect; otherwise
+correct or cancel. Repeat on the voice surface. This task performs no live writes.
