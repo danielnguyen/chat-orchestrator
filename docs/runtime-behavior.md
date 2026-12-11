@@ -1290,6 +1290,10 @@ reference and revision. It asks for missing fields, corrections, cancellation or
 confirmation. “Yes, but change…” is a correction, never approval. The provider can
 propose replacement arguments but cannot confirm them. Only server-retrieved
 canonical history binds a plain affirmative reply to the displayed revision.
+A canonical message without a promoted-memory record remains eligible with BMS
+`unknown_freshness`/null lifecycle metadata, including hygiene’s non-current
+framing. This binds exact saved text; it does not promote it to current memory
+evidence. Scope, source identity, omission and exact-revision checks still apply.
 If history or output shaping prevents that binding, CO shows the preview again
 and does not execute. Existing privacy and output restrictions remain in force.
 

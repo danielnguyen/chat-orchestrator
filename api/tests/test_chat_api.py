@@ -7,6 +7,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from services.privacy_context import PRIVACY_SURFACE_CATEGORIES
 
 
 @pytest.mark.asyncio
@@ -2456,7 +2457,8 @@ async def test_mcp_authenticated_provider_conversation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("surface", ["telegram", "voice_private"])
+@pytest.mark.parametrize("surface", sorted(PRIVACY_SURFACE_CATEGORIES - {"unknown_surface"}))
+@pytest.mark.parametrize("hygiene_enabled", [False, True])
 @pytest.mark.parametrize("case_index", [0, 1, 2])
 @pytest.mark.parametrize("finish,lost_final_reply", [
     ("confirm", False), ("confirm", True), ("cancel", False), ("expire", False),
@@ -2464,6 +2466,7 @@ async def test_mcp_authenticated_provider_conversation(
 ])
 async def test_mcp_write_conversation_preview_revision_confirmation(
     delivery_flow, monkeypatch, tmp_path, surface, case_index, caplog, finish, lost_final_reply,
+    hygiene_enabled,
 ):
     import copy
     import json
@@ -2488,6 +2491,8 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
     rules, models = _mcp_route_files(tmp_path)
     monkeypatch.setattr(main.settings, "router_rules_path", str(rules))
     monkeypatch.setattr(main.settings, "model_registry_path", str(models))
+    monkeypatch.setattr(main.settings, "cognitive_runtime_memory_hygiene_enabled", hygiene_enabled)
+    history_defect = None
     original_retrieve = memory.retrieve_bundle
 
     async def retrieve(**kw):
@@ -2495,8 +2500,35 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
         result["bundle"]["recent"] = [{
             **item, "message_id": f"canonical-{index}", "created_at": f"2026-{index:04}",
             "evidence_role": "canonical", "source_availability": "not_applicable",
-            "freshness_state": "active", "durable_status": "active",
+            "freshness_state": "unknown_freshness", "durable_status": None,
+            "memory_id": None, "source_kind": "message",
+            "source_ref": {"ref_type": "message", "ref_id": f"canonical-{index}"},
+            "last_verified_at": None, "confidence": None,
+            "supersedes": None, "superseded_by": None,
         } for index, item in enumerate(memory.added_messages) if item["role"] == "assistant"]
+        if history_defect:
+            recent = result["bundle"]["recent"]
+            if history_defect in {"missing", "caller_forged"}:
+                recent.clear()
+            elif history_defect == "stale_preview":
+                recent.pop()
+            elif history_defect == "altered_preview":
+                recent[-1]["content"] += " altered"
+            elif history_defect == "envelope":
+                result["conversation_id"] = "another-conversation"
+            else:
+                field, value = {
+                    "owner": ("owner_id", "another-owner"),
+                    "conversation": ("conversation_id", "another-conversation"),
+                    "derived": ("evidence_role", "derived"),
+                    "unavailable": ("source_availability", "unavailable"),
+                    "promoted_unknown": ("memory_id", "memory-fixture"),
+                    "stale": ("freshness_state", "stale"),
+                    "retracted": ("durable_status", "retracted"),
+                    "wrong_ref": ("source_ref", {"ref_type": "message", "ref_id": "other"}),
+                }[history_defect]
+                for item in recent:
+                    item[field] = value
         return result
 
     monkeypatch.setattr(memory, "retrieve_bundle", retrieve)
@@ -2512,8 +2544,10 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
         response = await _delivery_post(
             main, surface=surface, delivery_wait_ms=15000,
             surface_context={"surface_category": "telegram_private" if surface == "telegram"
-                             else "voice_private", "spoken_output": surface == "voice_private"},
-            messages=[{"role": "user", "content": text}],
+                             else surface, "spoken_output": surface == "voice_private"},
+            messages=([{"role": "assistant", "content": revision}]
+                      if history_defect == "caller_forged" else [])
+                     + [{"role": "user", "content": text}],
         )
         assert response.status_code == 200
         answer = response.json()["answer"]
@@ -2535,6 +2569,12 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
             assert "revision 2" in revision and "corrected ✓" in revision
             assert not gateway.calls
             monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
+            if finish.startswith("history_"):
+                history_defect = finish.removeprefix("history_")
+                assert "revision 2" in await chat("yes")
+                assert not gateway.calls
+                assert not any(c["operation"] in {"confirm", "dispatch"} for c in backend.calls)
+                return
             backend.fail = "outcome" if lost_final_reply else None
             if finish in {"read_timeout", "expire_confirm"}:
                 backend.fail = "read" if finish == "read_timeout" else "expire_confirm"
@@ -2602,3 +2642,18 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
         assert "私密" not in json.dumps(memory.trace_calls, ensure_ascii=False)
     finally:
         await runtime_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", [
+    "missing", "caller_forged", "stale_preview", "altered_preview", "envelope",
+    "owner", "conversation", "derived", "unavailable", "promoted_unknown",
+    "stale", "retracted", "wrong_ref",
+])
+async def test_mcp_confirmation_history_rejects_untrusted_or_stale_records(
+    delivery_flow, monkeypatch, tmp_path, caplog, defect,
+):
+    await test_mcp_write_conversation_preview_revision_confirmation(
+        delivery_flow, monkeypatch, tmp_path, "telegram", 0, caplog,
+        "history_" + defect, False, True,
+    )

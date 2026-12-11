@@ -223,7 +223,7 @@ async def test_effect_metadata_never_defaults_to_read(annotations, effect):
 @pytest.mark.skipif(not os.getenv("MCP_COMPOSED_CONTRACT"), reason="actual CR runs in composed CI")
 @pytest.mark.parametrize("name,args", CASES)
 @pytest.mark.asyncio
-async def test_actual_cr_http_contract(name, args):
+async def test_actual_cr_http_contract(name, args, tmp_path):
     # Existing disposable topology only; this never contacts an MCP backend.
     runtime = RuntimeClient("http://runtime:8000", None)
     await runtime.open()
@@ -302,7 +302,72 @@ async def test_actual_cr_http_contract(name, args):
                                    descriptor=persisted["descriptor"])
     ambiguous = await runtime.mcp_proposal(**later, operation="read")
     assert ambiguous == {"status": "ambiguous", "dispatch_allowed": False}
-    await runtime.close()
+    # Exercise the actual orchestration selection path with durable BMS messages,
+    # not hand-supplied previews. Only provider choices and external effects are synthetic.
+    from clients.memory_store import MemoryStoreClient
+    from services.orchestrate import orchestrate_chat
+    from test_orchestrate_flow import (
+        SequenceLiteLLM,
+        _base_payload,
+        _mcp_route_files,
+        _ordinary_call,
+        _ordinary_completion,
+    )
+
+    memory = MemoryStoreClient("http://bms:8000", "smoke-memory-key")
+    await memory.open()
+    try:
+        owner = "mcp-history-" + uuid4().hex
+        conversation = await memory.create_conversation(owner_id=owner, client_id="fixture")
+        conversation_id = conversation["conversation_id"]
+        rules, models = _mcp_route_files(tmp_path)
+        gateway = Gateway(name, args)
+        tool = gateway.catalog.tools[0].name
+        corrected = copy.deepcopy(args)
+        key = next(k for k, value in corrected.items() if isinstance(value, str))
+        corrected[key] += " corrected"
+        final = {"choices": [{"message": {"content": "Scripted provider response."}}]}
+        for text, completions, expected_revision in [
+            ("Prepare the requested change.", [
+                _ordinary_completion(_ordinary_call(
+                    "discover_mcp_tools", {"names": [tool]}, "load")),
+                _ordinary_completion(_ordinary_call(tool, args, "prepare")), final,
+            ], 1),
+            ("Yes, but correct the requested field.", [
+                _ordinary_completion(_ordinary_call(tool, corrected, "revise")), final,
+            ], 2),
+            ("yes", [], None),
+            ("yes", [], None),
+        ]:
+            result = await orchestrate_chat(
+                payload=_base_payload(owner_id=owner, conversation_id=conversation_id,
+                                      client_id="fixture", surface="dev",
+                                      messages=[{"role": "user", "content": text}]),
+                memory_store=memory, runtime=runtime, mcp=gateway,
+                litellm=SequenceLiteLLM(completions), rules_path=str(rules),
+                model_registry_path=str(models), allow_manual_override=True,
+                request_id=uuid4().hex, memory_hygiene_enabled=True,
+            )
+            assert result["status"] != "failed"
+            bundle = await memory.retrieve_bundle(
+                request_id=uuid4().hex, conversation_id=conversation_id,
+                owner_id=owner, query="yes", retrieval={"scope": "conversation"},
+            )
+            saved = [item for item in bundle["bundle"]["recent"]
+                     if item["role"] == "assistant" and item["content"] == result["answer"]]
+            assert saved
+            assert all(item["freshness_state"] == "unknown_freshness"
+                       and item["durable_status"] is None and item["memory_id"] is None
+                       and item["evidence_role"] == "canonical" for item in saved)
+            if expected_revision:
+                assert f"revision {expected_revision}" in result["answer"]
+                assert not gateway.calls
+            else:
+                assert "reported completion" in result["answer"]
+                assert gateway.calls == [corrected]
+    finally:
+        await memory.close()
+        await runtime.close()
 
 
 @pytest.mark.parametrize("state", ["ambiguous", "accepted", "expired", "dispatch_unknown"])

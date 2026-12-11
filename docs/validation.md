@@ -900,8 +900,12 @@ speech recognition quality.
 
 The complete existing composed smoke topology additionally runs
 `test_actual_cr_http_contract` against the real CR service from that checkout, including
-clarification, exact revision recovery and competing dispatch attempts. These
-three cases skip during isolated API tests and are explicitly enabled by the
+clarification, exact revision recovery and competing dispatch attempts. The cases
+also run prepare/correct/confirm through `orchestrate_chat` with real BMS
+HTTP persistence and retrieval, hygiene enabled and no promoted-memory records.
+The local authenticated chat regression covers every existing recognized surface
+category with hygiene enabled and disabled, plus missing, caller-forged, altered,
+stale and wrong-scope history. The three composed cases skip during isolated API tests and are explicitly enabled by the
 composed script. They carry asyncio markers for strict-mode execution; the
 composed invocation also enables auto mode and validates its JUnit report for
 exactly three executed passes with no skipped cases. The real-CR cases include
