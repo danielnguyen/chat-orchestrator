@@ -394,3 +394,17 @@ async def test_empty_output_schema_still_requires_structured_result(protocol):
     assert (await gateway.call_tool(snapshot, name, {}, request_id="safe"))["status"] != "ok"
     protocol["result"]["structuredContent"] = {}
     assert (await gateway.call_tool(snapshot, name, {}, request_id="safe"))["status"] == "ok"
+
+
+async def test_write_sdk_boundary_requires_reservation(protocol):
+    protocol["catalog"] = [tool("unfamiliar.apply", annotations={"readOnlyHint": False})]
+    gateway = client()
+    assert await gateway.refresh()
+    catalog = gateway.snapshot()
+    name = catalog.tools[0].name
+    protocol["requests"].clear()
+    assert (await gateway.call_tool(catalog, name, {}, request_id="unapproved"))["status"] != "ok"
+    assert "tools/call" not in methods(protocol)
+    assert (await gateway.call_tool(catalog, name, {}, request_id="reserved",
+                                    write_reserved=True))["status"] == "ok"
+    assert methods(protocol).count("tools/call") == 1

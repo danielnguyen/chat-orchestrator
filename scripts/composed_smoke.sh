@@ -50,6 +50,15 @@ git -C "$CR" merge-base --is-ancestor "$CR_COMMIT" main || {
   echo "cognitive-runtime/main does not contain required merge $CR_COMMIT" >&2
   exit 2
 }
+# Check the actual source used to build CR, not merely its local main ref.
+# Later main revisions remain eligible when they contain the reviewed contract.
+MCP_PROPOSAL_PREREQUISITE="a9a9888e20af30a8af0d1be618486b4e18f16413"
+git -C "$CR" merge-base --is-ancestor "$MCP_PROPOSAL_PREREQUISITE" HEAD || {
+  echo "cognitive-runtime/HEAD lacks MCP proposal prerequisite $MCP_PROPOSAL_PREREQUISITE" >&2
+  exit 2
+}
+echo "MCP proposal contract: cr=$(git -C "$CR" rev-parse HEAD) prerequisite=$MCP_PROPOSAL_PREREQUISITE"
+
 git -C "$DSA" merge-base --is-ancestor "$DSA_COMMIT" main || {
   echo "data-source-aggregator/main does not contain required merge $DSA_COMMIT" >&2
   exit 2
@@ -9458,6 +9467,19 @@ run_history_followup_composed_suite
 
 run_world_state_read_scenario
 run_simulated_confirmation_scenario
+
+docker compose -f "$COMPOSE" exec -T -e MCP_COMPOSED_CONTRACT=1 orchestrator \
+  python -m pytest -q -o asyncio_mode=auto tests/test_mcp_actions.py \
+  -k actual_cr_http_contract --junitxml=/tmp/mcp-contract.xml
+docker compose -f "$COMPOSE" exec -T orchestrator python - <<'PY_MCP_CONTRACT'
+import xml.etree.ElementTree as ET
+
+cases = ET.parse("/tmp/mcp-contract.xml").findall(".//testcase")
+assert len(cases) == 3, "All three real-CR contract cases must execute"
+assert all("test_actual_cr_http_contract[" in case.attrib["name"] for case in cases)
+assert all(not list(case) for case in cases), "Skipped or failed CR contract cases are not acceptance"
+print("MCP real-CR contract: 3 executed passes, 0 skipped")
+PY_MCP_CONTRACT
 
 echo "Composed smoke passed: scenarios=A-active-canonical, B-stale-only, C-unsafe-derivative, D-provider-fallback, E-corrected-replacement, F-bms-diagnostics-compat, G-claim-capture-and-explanation, evidence-acquisition, server-owned-history-followups"
 echo "Topology: CO HTTP -> CR HTTP + DSA HTTP -> deterministic external-source fixture HTTP; CO HTTP -> deterministic provider HTTP + BMS HTTP -> PostgreSQL 16 + Qdrant."

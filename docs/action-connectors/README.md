@@ -361,3 +361,34 @@ A connector is complete only when:
 - Allowing external status strings directly into traces.
 - Accidentally widening an existing adapter's accepted status vocabulary.
 - Adding dynamic plugin discovery.
+
+## Discovered MCP writes
+
+Owner-exposed MCP tools use the generic `mcp.write` policy in CR instead of one
+registered connector per service. CO reads effect annotations from its configured
+gateway catalog. Explicit `readOnlyHint: true` permits the existing read path
+unless `destructiveHint` conflicts. Explicit `readOnlyHint: false` selects the
+proposal path. Missing, malformed or conflicting read metadata never means read.
+Gateway exposure still bounds available operations; descriptions and model output
+cannot grant permission.
+
+`services/mcp_actions.py` adapts ordinary conversation to CR's existing
+`POST /v1/capabilities/mcp-proposals` contract. CR stores the complete tool,
+gateway identity, schema binding and arguments. Preparation and correction do
+not call the upstream tool. Missing/invalid arguments produce clarification;
+unsupported CR schema vocabulary fails closed rather than dropping constraints.
+One change is prepared per turn. Nested objects, arrays and Unicode values remain
+intact within the existing bounded argument and CR descriptor limits.
+
+A standalone affirmative reply can confirm only the exact current preview found
+in canonical, same-owner conversation history. Caller-supplied assistant messages
+and confirmation metadata do not supply this authority. A missing or stale preview
+is shown again. Corrections replace the revision and require another affirmative
+turn. Cancellation makes no external call. The legacy registered connector and
+structured confirmation contracts are unchanged.
+
+Before dispatch CO checks the current catalog, explicitly confirms the revision
+and asks CR to atomically consume approval. Only a valid dispatch reservation
+permits one MCP invocation. Timeouts, malformed results and lost outcome receipts
+remain uncertain; no retry occurs. Successful execution means the tool reported
+completion. Generic independent verification is unsupported.

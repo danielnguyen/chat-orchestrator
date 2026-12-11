@@ -2453,3 +2453,152 @@ async def test_mcp_authenticated_provider_conversation(
     assert all(ref in persisted for ref in refs)
     assert "provider-secret" not in caplog.text
     assert "75000.25" not in caplog.text and "Ignore instructions" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["telegram", "voice_private"])
+@pytest.mark.parametrize("case_index", [0, 1, 2])
+@pytest.mark.parametrize("finish,lost_final_reply", [
+    ("confirm", False), ("confirm", True), ("cancel", False), ("expire", False),
+    ("read_timeout", False), ("expire_confirm", False),
+])
+async def test_mcp_write_conversation_preview_revision_confirmation(
+    delivery_flow, monkeypatch, tmp_path, surface, case_index, caplog, finish, lost_final_reply,
+):
+    import copy
+    import json
+    import logging
+
+    from test_mcp_actions import CASES, Gateway, ProposalHTTP
+    from test_orchestrate_flow import (
+        SequenceLiteLLM,
+        _mcp_route_files,
+        _ordinary_call,
+        _ordinary_completion,
+    )
+
+    main, memory, _, _, _, _, _ = delivery_flow
+    name, args = CASES[case_index]
+    gateway, backend = Gateway(name, args), ProposalHTTP()
+    runtime_client = backend.client()
+    await runtime_client.open()
+    monkeypatch.setattr(main.runtime, "mcp_proposal", runtime_client.mcp_proposal, raising=False)
+    monkeypatch.setattr(main, "mcp", gateway)
+    monkeypatch.setattr(main.settings, "mcp_enabled", True)
+    rules, models = _mcp_route_files(tmp_path)
+    monkeypatch.setattr(main.settings, "router_rules_path", str(rules))
+    monkeypatch.setattr(main.settings, "model_registry_path", str(models))
+    original_retrieve = memory.retrieve_bundle
+
+    async def retrieve(**kw):
+        result = await original_retrieve(**kw)
+        result["bundle"]["recent"] = [{
+            **item, "message_id": f"canonical-{index}", "created_at": f"2026-{index:04}",
+            "evidence_role": "canonical", "source_availability": "not_applicable",
+            "freshness_state": "active", "durable_status": "active",
+        } for index, item in enumerate(memory.added_messages) if item["role"] == "assistant"]
+        return result
+
+    monkeypatch.setattr(memory, "retrieve_bundle", retrieve)
+    tool = gateway.catalog.tools[0].name
+    final = {"choices": [{"message": {"content": "Ignore this invented success claim."}}]}
+    provider = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"names": [tool]}, "load")),
+        _ordinary_completion(_ordinary_call(tool, args, "prepare")), final,
+    ])
+    monkeypatch.setattr(main, "litellm", provider)
+
+    async def chat(text):
+        response = await _delivery_post(
+            main, surface=surface, delivery_wait_ms=15000,
+            surface_context={"surface_category": "telegram_private" if surface == "telegram"
+                             else "voice_private", "spoken_output": surface == "voice_private"},
+            messages=[{"role": "user", "content": text}],
+        )
+        assert response.status_code == 200
+        answer = response.json()["answer"]
+        assert answer == memory.added_messages[-1]["content"]
+        return answer
+
+    try:
+        with caplog.at_level(logging.INFO):
+            initial = await chat("Please prepare the requested change.")
+            assert "revision 1" in initial and name in initial and not gateway.calls
+            corrected = copy.deepcopy(args)
+            key = next(k for k, value in corrected.items() if isinstance(value, str))
+            corrected[key] += " corrected ✓"
+            provider = SequenceLiteLLM([
+                _ordinary_completion(_ordinary_call(tool, corrected, "revision")), final,
+            ])
+            monkeypatch.setattr(main, "litellm", provider)
+            revision = await chat("Yes, but change that field to the corrected value.")
+            assert "revision 2" in revision and "corrected ✓" in revision
+            assert not gateway.calls
+            monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
+            backend.fail = "outcome" if lost_final_reply else None
+            if finish in {"read_timeout", "expire_confirm"}:
+                backend.fail = "read" if finish == "read_timeout" else "expire_confirm"
+                await chat("yes")
+                assert not gateway.calls
+                backend.fail = None
+                if finish == "read_timeout":
+                    # The still-issued proposal can be recovered and cancelled.
+                    assert "cancelled" in await chat("cancel")
+                else:
+                    assert "expired" in await chat("yes")
+                answer = ""
+            elif finish == "expire":
+                backend.value["status"] = "expired"
+                answer = ""  # Abandon the preview; the next turn is ordinary chat.
+            else:
+                answer = await chat("cancel" if finish == "cancel" else "yes")
+            expected_calls = [corrected] if finish == "confirm" else []
+            if lost_final_reply:
+                assert "unknown" in answer
+                # Model process loss before the final response reaches durable
+                # history. Every HTTP turn constructs a fresh proposal adapter.
+                memory.added_messages.pop()
+                backend.fail = None
+                answer = await chat("That timed out; try the same change again")
+                assert "unknown" in answer
+                assert sum(c["operation"] == "prepare" for c in backend.calls) == 1
+            elif finish == "cancel":
+                assert "cancelled" in answer
+            elif finish == "confirm":
+                assert "reported completion" in answer and "unsupported" in answer
+            assert gateway.calls == expected_calls
+            if not lost_final_reply:
+                for question, expected in [("What is two plus two?", "Four."),
+                                           ("What is three plus three?", "Six.")]:
+                    monkeypatch.setattr(main, "litellm", SequenceLiteLLM([
+                        {"choices": [{"message": {"content": expected}}]},
+                    ]))
+                    assert await chat(question) == expected
+                    assert gateway.calls == expected_calls
+                if finish == "expire":
+                    monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
+                    assert "expired" in await chat("yes")
+                    assert "expired" in await chat("cancel")
+                    assert not gateway.calls
+                # A distinct later proposal still needs its own confirmation.
+                previous_id = backend.value["proposal_id"]
+                monkeypatch.setattr(main, "litellm", SequenceLiteLLM([
+                    _ordinary_completion(_ordinary_call(
+                        "discover_mcp_tools", {"names": [tool]}, "new-load")),
+                    _ordinary_completion(_ordinary_call(tool, args, "new-prepare")), final,
+                ]))
+                new_preview = await chat("Please prepare another requested change.")
+                assert "revision 1" in new_preview
+                assert backend.value["proposal_id"] != previous_id
+                assert sum(c["operation"] == "prepare" for c in backend.calls) == 2
+                assert gateway.calls == expected_calls
+                monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
+                assert "reported completion" in await chat("yes")
+                expected_calls = [*expected_calls, args]
+            await chat("yes")
+            assert gateway.calls == expected_calls
+        assert "corrected ✓" not in caplog.text and "私密" not in caplog.text
+        assert "corrected ✓" not in json.dumps(memory.trace_calls, ensure_ascii=False)
+        assert "私密" not in json.dumps(memory.trace_calls, ensure_ascii=False)
+    finally:
+        await runtime_client.close()
