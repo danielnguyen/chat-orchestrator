@@ -975,3 +975,21 @@ The HTTP recovery tests now use the normal client deadline for catalog setup
 and non-timeout cases. Only deliberately withheld responses use a one-second
 test deadline after setup. Runtime deadlines and request budgets are unchanged;
 there are no retries or skipped cases. Final-head composed CI remains required.
+
+### Concise MCP completion receipts (#288)
+
+The MCP client/action and authenticated chat suites cover returned destinations
+for spreadsheet, issue-comment and unfamiliar-tool fixtures, plus successful
+results with no URL. They preserve plain-text replies across existing surfaces,
+legacy terminal history, linked/unlinked receipts, repeated confirmation,
+restart and lost-response recovery, unknown outcomes and exact-revision checks.
+URL projection tests reject credential-bearing, malformed, disguised and
+instruction-embedded links; select one explicit result link from multiple URLs;
+and keep all transport requests at the configured fixture gateway.
+
+The implementation baseline is `f294fb3e6345a340f71e98861d0ef7bb3d017e15`.
+At that baseline, full lint reports an existing E501 in `tests/test_briefing.py:228`.
+Keep that failure distinct from lint on the receipt changes. Full API,
+prompt-budget, replay, naming and hosted composed checks remain required;
+composed dependencies retain their existing `main` checkouts and nonblocking
+latency policy. Exact executed results and composition revisions belong in the PR.

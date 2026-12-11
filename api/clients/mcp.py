@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import regex
@@ -139,6 +139,47 @@ def _source_urls(text):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+
+
+def _safe_result_url(value):
+    # A visible receipt must be an exact URL, not prose, a disguised Markdown
+    # link, or a credential. Reuse source validation without changing read output.
+    if (not isinstance(value, str) or not value or len(value) > 2048
+            or re.search(r"[^\x21-\x7e]|[(){}]", value)
+            or _source_urls(value) != [value]):
+        return None
+    parsed = urlsplit(value)
+    if (not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                for label in parsed.hostname.split("."))
+            or re.search(r"%(?![A-Fa-f0-9]{2})|%0[0-9a-f]|%7f", value, re.I)):
+        return None
+    if any(key.casefold() == "sig"
+           or re.search(r"token|secret|password|signature|credential|key", key, re.I)
+           for key, _ in parse_qsl(parsed.query) + parse_qsl(parsed.fragment)):
+        return None
+    return value
+
+
+def _result_url(text):
+    """Select one explicit destination, never links from arbitrary body text."""
+    direct = _safe_result_url(text)
+    if direct:
+        return direct
+    try:
+        value = json.loads(text, object_pairs_hook=_unique_pairs)
+        _bounded_tree(value)
+    except (ValueError, RecursionError):
+        return None
+    # Generic result envelopes only: do not walk author/avatar/body metadata.
+    for _ in range(4):
+        if not isinstance(value, dict):
+            return None
+        for key in ("html_url", "web_url", "result_url", "destination_url", "permalink", "url"):
+            url = _safe_result_url(value.get(key))
+            if url:
+                return url
+        value = value.get("result", value.get("data"))
+    return None
 
 
 def _bounded_tree(value, *, limit=2048, depth=24):
@@ -592,4 +633,6 @@ class MCPClient:
             "text": text[:8000], "truncated": len(text) > 8000,
             "retrieved_at": datetime.now(UTC).isoformat(),
             "source_urls": _source_urls(text[:8000]),
+            "result_url": next((url for part in texts
+                                if part in text[:8000] and (url := _result_url(part))), None),
         }]}
