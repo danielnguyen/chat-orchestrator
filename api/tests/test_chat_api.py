@@ -2647,7 +2647,8 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                 monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
                 assert "reported completion" in await chat("yes"), validation_failures
                 expected_calls = [*expected_calls, args]
-            await chat("yes")
+            duplicate = await chat("yes")
+            assert ("unknown" if lost_final_reply else "no current change") in duplicate
             assert gateway.calls == expected_calls
         assert "corrected ✓" not in caplog.text and "私密" not in caplog.text
         assert "corrected ✓" not in json.dumps(memory.trace_calls, ensure_ascii=False)

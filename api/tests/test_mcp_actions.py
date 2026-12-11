@@ -328,17 +328,17 @@ async def test_actual_cr_http_contract(name, args, tmp_path):
         key = next(k for k, value in corrected.items() if isinstance(value, str))
         corrected[key] += " corrected"
         final = {"choices": [{"message": {"content": "Scripted provider response."}}]}
-        for text, completions, expected_revision in [
+        for text, completions, expected_text in [
             ("Prepare the requested change.", [
                 _ordinary_completion(_ordinary_call(
                     "discover_mcp_tools", {"names": [tool]}, "load")),
                 _ordinary_completion(_ordinary_call(tool, args, "prepare")), final,
-            ], 1),
+            ], "revision 1"),
             ("Yes, but correct the requested field.", [
                 _ordinary_completion(_ordinary_call(tool, corrected, "revise")), final,
-            ], 2),
-            ("yes", [], None),
-            ("yes", [], None),
+            ], "revision 2"),
+            ("yes", [], "reported completion"),
+            ("yes", [], "no current change"),
         ]:
             result = await orchestrate_chat(
                 payload=_base_payload(owner_id=owner, conversation_id=conversation_id,
@@ -361,12 +361,8 @@ async def test_actual_cr_http_contract(name, args, tmp_path):
             assert all(item["freshness_state"] == "unknown_freshness"
                        and item["durable_status"] is None and item["memory_id"] is None
                        and item["evidence_role"] == "canonical" for item in saved)
-            if expected_revision:
-                assert f"revision {expected_revision}" in result["answer"]
-                assert not gateway.calls
-            else:
-                assert "reported completion" in result["answer"]
-                assert gateway.calls == [corrected]
+            assert expected_text in result["answer"]
+            assert gateway.calls == ([] if expected_text.startswith("revision") else [corrected])
     finally:
         await memory.close()
         await runtime.close()
