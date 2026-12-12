@@ -2676,3 +2676,221 @@ async def test_mcp_confirmation_history_rejects_untrusted_or_stale_records(
         delivery_flow, monkeypatch, tmp_path, "telegram", 0, caplog,
         "history_" + defect, False, True,
     )
+
+
+@pytest.fixture
+def configured_chat(monkeypatch, tmp_path):
+    """Real routing, orchestration and LiteLLM serialization; synthetic HTTP only."""
+    import json
+    from pathlib import Path
+
+    import yaml
+    from clients.litellm import LiteLLMClient
+    from test_orchestrate_flow import DurableWorkMemoryStore, FakeRuntime
+
+    main = _load_main(monkeypatch)
+    router = Path(__file__).resolve().parents[1] / "router"
+    rules = tmp_path / "rules.yaml"
+    rules.write_bytes((router / "rules.yaml").read_bytes())
+    registry = yaml.safe_load((router / "model_registry.yaml").read_text())
+    registry["models"]["unfamiliar_registered_alias"] = {
+        "provider": "cloud", "max_context_tokens": 32000,
+        "avg_latency_bucket": "slow", "cost_per_1k_tokens": 0.1,
+    }
+    models = tmp_path / "models.yaml"
+    models.write_text(yaml.safe_dump(registry))
+    memory = DurableWorkMemoryStore()
+    monkeypatch.setattr(main, "memory_store", memory)
+    monkeypatch.setattr(main, "runtime", FakeRuntime())
+    monkeypatch.setattr(main, "litellm", LiteLLMClient("https://provider.example"))
+    monkeypatch.setattr(main.settings, "router_rules_path", str(rules))
+    monkeypatch.setattr(main.settings, "model_registry_path", str(models))
+    calls, failures = [], set()
+
+    def handle(request):
+        assert str(request.url) == "https://provider.example/v1/chat/completions"
+        body = json.loads(request.content)
+        calls.append(body)
+        if body["model"] in failures:
+            return httpx.Response(503, json={"error": "fixture failure"})
+        return httpx.Response(200, json={"choices": [{"message": {
+            "role": "assistant", "content": "Configured model answer.",
+        }}]})
+
+    client_type = httpx.AsyncClient
+
+    def client_factory(**kwargs):
+        kwargs.setdefault("transport", httpx.MockTransport(handle))
+        return client_type(**kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
+    return main, memory, rules, models, calls, failures
+
+
+def _configure_main_route(rules, model, *, fallbacks=()):
+    import yaml
+
+    doc = yaml.safe_load(rules.read_text())
+    for rule in doc["rules"]:
+        if rule["id"] != "override":
+            rule["then"]["selected_model"] = model
+            rule["then"]["fallbacks"] = list(fallbacks)
+    rules.write_text(yaml.safe_dump(doc))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [{}, {"cost_mode": "low"}, {"latency_mode": "fast"}])
+@pytest.mark.parametrize("text", ["Hello there.", "Write a Python function with ```code```."])
+async def test_configured_main_chat_switches_without_restart(configured_chat, monkeypatch,
+                                                           policy, text):
+    main, memory, rules, models, calls, _ = configured_chat
+    resolve = memory.resolve_profile
+
+    async def profile(**kwargs):
+        return {**await resolve(**kwargs), "routing_policy": policy}
+
+    monkeypatch.setattr(memory, "resolve_profile", profile)
+    registry_before = models.read_bytes()
+    client_before = main.litellm
+    for index, model in enumerate(("chat_local_best", "chat_deep_openai",
+                                   "unfamiliar_registered_alias")):
+        _configure_main_route(rules, model)
+        response = await _delivery_post(
+            main, allow_deferred=False, delivery_wait_ms=None,
+            messages=[{"role": "user", "content": text}],
+            surface="telegram", surface_context={"surface_category": "telegram_private"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["selected_model"] == model
+        assert response.json()["answer"] == "Configured model answer."
+        assert len(calls) == index + 1
+        assert calls[-1]["model"] == model
+        trace = memory.trace_calls[-1]["payload"]
+        decision = trace["router_decision"]
+        assert decision["rule_id"] == ("code-task" if "```" in text else "default")
+        assert decision["routing_contract"]["selected_model"] == model
+        assert decision["provider"] == ("local" if model == "chat_local_best" else "cloud")
+        assert trace["model_calls"][0]["model"] == model
+        assert len(trace["model_calls"]) == 1
+        assert trace["manual_override"]["applied"] is False
+        if model != "chat_deep_openai":
+            assert "tools" not in calls[-1]
+        assert "response_format" not in calls[-1]
+        assert memory.added_messages[-1]["content"] == response.json()["answer"]
+        assert memory.work["state"] == "completed"
+    assert models.read_bytes() == registry_before
+    assert main.litellm is client_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [{}, {"cost_mode": "low"}, {"latency_mode": "fast"}])
+@pytest.mark.parametrize("restriction", [None, "request", "profile"])
+@pytest.mark.parametrize("override,allowed", [
+    ("chat_deep_openai", True), ("chat_local_best", True), ("chat_deep_openai", False),
+])
+async def test_configured_main_chat_override_precedence(configured_chat, monkeypatch,
+                                                       policy, restriction, override, allowed):
+    main, memory, rules, _, calls, _ = configured_chat
+    _configure_main_route(rules, "chat_voice_openai")
+    resolve = memory.resolve_profile
+
+    async def profile(**kwargs):
+        return {**await resolve(**kwargs), "routing_policy": {
+            **policy, "local_only": restriction == "profile",
+        }}
+
+    monkeypatch.setattr(memory, "resolve_profile", profile)
+    monkeypatch.setattr(main.settings, "allow_manual_override", allowed)
+    rejected_local = allowed and restriction is not None and override == "chat_deep_openai"
+    applied = allowed and not rejected_local
+    expected = override if applied else (
+        "chat_local_fast" if restriction else "chat_voice_openai"
+    )
+    response = await _delivery_post(
+        main, allow_deferred=False, delivery_wait_ms=None, model_override=override,
+        sensitivity="local_only" if restriction == "request" else "private",
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["selected_model"] == expected
+    assert [call["model"] for call in calls] == [expected]
+    trace = memory.trace_calls[-1]["payload"]
+    contract = trace["router_decision"]["routing_contract"]
+    reason = "disabled" if not allowed else "rejected_local_only" if rejected_local else None
+    assert trace["manual_override"] == {
+        "requested_model": override, "applied": applied, "rejection_reason": reason,
+    }
+    assert contract["manual_override_applied"] == applied
+    assert contract["manual_override_rejection_reason"] == reason
+    assert contract["selected_model"] == expected
+    assert contract["selected_provider"] == ("local" if "local" in expected else "cloud")
+    assert contract["effective_local_only"] == (restriction is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [{}, {"cost_mode": "low"}, {"latency_mode": "fast"}])
+@pytest.mark.parametrize("local_only", [False, True])
+async def test_configured_main_chat_fallback_preserves_eligible_selection(
+    configured_chat, monkeypatch, policy, local_only,
+):
+    main, memory, rules, _, calls, failures = configured_chat
+    primary = "chat_local_best" if local_only else "chat_deep_openai"
+    fallback = "chat_local_best" if local_only else "unfamiliar_registered_alias"
+    # Use a different local primary so a cheaper local candidate cannot hide substitution.
+    if local_only:
+        primary = "chat_local_vision"
+    _configure_main_route(rules, primary, fallbacks=[
+        {"selected_model": "unfamiliar_registered_alias", "provider": "cloud"},
+        {"selected_model": "chat_local_best", "provider": "local"},
+    ])
+    resolve = memory.resolve_profile
+
+    async def profile(**kwargs):
+        return {**await resolve(**kwargs), "routing_policy": {**policy, "local_only": local_only}}
+
+    monkeypatch.setattr(memory, "resolve_profile", profile)
+    failures.add(primary)
+    response = await _delivery_post(main, allow_deferred=False, delivery_wait_ms=None)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "degraded"
+    assert response.json()["selected_model"] == fallback
+    assert [call["model"] for call in calls] == [primary, fallback]
+    trace = memory.trace_calls[-1]["payload"]
+    assert [call["model"] for call in trace["model_calls"]] == [primary, fallback]
+    assert [call["status"] for call in trace["model_calls"]] == ["failed", "ok"]
+    contract = trace["router_decision"]["routing_contract"]
+    assert contract["selected_model"] == fallback
+    assert contract["selected_provider"] == ("local" if local_only else "cloud")
+    assert contract["fallback_used"] is True
+    assert "tools" not in calls[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["unknown", "missing", "missing_context", "no_local"])
+async def test_configured_main_chat_invalid_selection_is_provider_free(
+    configured_chat, monkeypatch, invalid,
+):
+    import yaml
+
+    main, memory, rules, models, calls, _ = configured_chat
+    _configure_main_route(rules, "unregistered" if invalid == "unknown" else "chat_deep_openai")
+    if invalid == "missing":
+        doc = yaml.safe_load(rules.read_text())
+        for rule in doc["rules"]:
+            rule["then"].pop("selected_model", None)
+        rules.write_text(yaml.safe_dump(doc))
+    if invalid in {"missing_context", "no_local"}:
+        doc = yaml.safe_load(models.read_text())
+        if invalid == "missing_context":
+            doc["models"]["chat_deep_openai"].pop("max_context_tokens")
+        else:
+            doc["models"] = {name: info for name, info in doc["models"].items()
+                             if info["provider"] != "local"}
+        models.write_text(yaml.safe_dump(doc))
+    response = await _delivery_post(
+        main, allow_deferred=False, delivery_wait_ms=None,
+        sensitivity="local_only" if invalid == "no_local" else "private",
+    )
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "orchestration_error"
+    assert calls == []
+    assert memory.work["state"] == "failed"
