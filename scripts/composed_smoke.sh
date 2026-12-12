@@ -7470,7 +7470,7 @@ scene_conversation_turn() {
   jq -e --arg scene "$scene" --argjson policies "$SCENE_POLICIES" '
     [.calls[]|select(.kind=="chat")] | length==1 and (.[0] | .status=="ok"
       and .tool_count==(.tool_names|length)
-      and ((.tool_names-["search_personal_sources","read_recent_notifications"])|length)==0
+      and ((.tool_names-["search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
       and .scene_policy_match.scene_id==$scene
       and (if $scene=="absent" then
         all(.normalized_messages[]; . as $message | all($policies[]|select(.content!=""); .content!=$message.content))
@@ -7943,7 +7943,7 @@ PYFIXTURE
       # Ordinary read exposure is permitted; this continuation must execute no tool.
       jq -e '[.calls[]|select(.kind=="chat")]|all(
         .tool_count==(.tool_names|length)
-        and ((.tool_names-["search_personal_sources","read_recent_notifications"])|length)==0
+        and ((.tool_names-["search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
       )' <<<"$calls" >/dev/null || {
         echo "Voice continuation expandable: unexpected provider tool exposure" >&2
         exit 1
@@ -8349,7 +8349,7 @@ PYCOMPAT
     jq -e --arg scene "$scene" --argjson policies "$policies" '
       [.calls[]|select(.kind=="chat")]|length==1 and (.[0]|.status=="ok"
         and .tool_count==(.tool_names|length)
-        and ((.tool_names-["search_personal_sources","read_recent_notifications"])|length)==0
+        and ((.tool_names-["search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
         and .scene_policy_match.scene_id==$scene
         and (($policies[]|select(.scene_id==$scene)|.content) as $content
           | any(.normalized_messages[]; .role=="system" and .content==$content)))' <<<"$calls" >/dev/null
@@ -8444,7 +8444,7 @@ assert_surface_lifecycle_turn() {
   echo "Surface lifecycle turn: surface=$surface session=$status provider_counts=$(jq -c '[.calls[].kind]|group_by(.)|map({key:.[0],value:length})|from_entries' <<<"$calls")"
   jq -e '[.calls[]|select(.kind=="chat")]|all(
     .tool_count==(.tool_names|length)
-    and ((.tool_names-["search_personal_sources","read_recent_notifications"])|length)==0
+    and ((.tool_names-["search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
   )' <<<"$calls" >/dev/null
   jq -e '(.retrieval.prompt_assembly.ordinary_reads.call_count // 0)==0
     and (.retrieval.prompt_assembly.capabilities.executor_call_count // 0)==0' <<<"$trace" >/dev/null
