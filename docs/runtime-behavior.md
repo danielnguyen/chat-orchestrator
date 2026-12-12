@@ -918,7 +918,38 @@ Prompt assembly is explicit and budgeted. Depending on configuration and request
 
 The prompt trace records which bounded layers were included or omitted, source counts and references, budget decisions, and truncation status. Persisted traces exclude full provider prompts and raw private dependency content.
 
-Routing considers the effective local-only constraint, a permitted manual model override, declarative router rules, profile cost and latency policy, and the provider fallback plan. A local-only request or profile can use only local providers, including during fallback. If no compatible local model exists, the request fails rather than routing externally.
+Main-chat model selection comes from the existing file at `ROUTER_RULES_PATH`.
+To switch an already registered and connected model, edit `then.selected_model`
+in the applicable rules (normally `default` and `code-task`, plus `local-only`
+when applicable) and their `fallbacks` in that file. Keep `provider` consistent
+with the registry. The router reads the file on each request, so subsequent
+requests use the new selection without rebuilding or restarting CO or changing
+Node-RED, G2 or Lambda. Use a directory mount when replacing files atomically;
+a single-file bind mount can retain the old file.
+
+An allowed manual override takes precedence over the rule selection. Request
+and profile local-only restrictions take precedence over both; cloud overrides
+are rejected. A valid explicit selection survives default, low-cost and
+fast-latency profile preferences. Those preferences only choose a local
+substitute when a cloud selection cannot satisfy local-only policy. If no
+compatible local model exists, the request fails before inference.
+
+Provider failure uses the first configured fallback, or the first configured
+local fallback under local-only restrictions. If no configured local fallback
+exists, the existing local policy substitute remains available. The attempt
+count stays bounded to one primary and one fallback; this is not a retry of
+every listed model.
+
+The model registry still owns provider identity, context limits and capability
+declarations; LiteLLM still owns alias-to-backend connections. Neither is a
+competing main-chat selector. Unknown aliases or missing context limits fail
+prompt budgeting before inference instead of being silently replaced by a
+profile-selected model. A matched rule missing `selected_model` fails the
+request; the router's existing no-match compatibility default is unchanged.
+Models without `tools: true` do not gain ordinary read tools, and governed
+structured answers still require explicit `structured_output: json_schema`.
+Unsupported structured output follows the existing provider-free degraded
+response. Logical helper routes and embeddings are independent and unchanged.
 
 Provider failure may produce a policy-compatible fallback or a degraded response. It must not cause a permissioned action to execute again.
 
