@@ -7126,7 +7126,7 @@ async def test_orchestrate_rejects_cloud_override_when_profile_is_local_only(tmp
 
 
 @pytest.mark.asyncio
-async def test_orchestrate_applies_latency_and_cost_policy(tmp_path):
+async def test_orchestrate_preserves_route_over_latency_and_cost_policy(tmp_path):
     rules = tmp_path / "rules.yaml"
     models = tmp_path / "models.yaml"
     rules.write_text(
@@ -7197,7 +7197,8 @@ async def test_orchestrate_applies_latency_and_cost_policy(tmp_path):
         allow_manual_override=True,
         request_id="rid-fast-1",
     )
-    assert fast_out["selected_model"] == "chat_fast_cloud"
+    assert fast_out["selected_model"] == "chat_voice_openai"
+    assert fast_llm.calls[0]["model"] == "chat_voice_openai"
 
     cheap_store = PolicyMemoryStore({"cost_mode": "low"})
     cheap_llm = FakeLiteLLM()
@@ -7217,7 +7218,8 @@ async def test_orchestrate_applies_latency_and_cost_policy(tmp_path):
         allow_manual_override=True,
         request_id="rid-cheap-1",
     )
-    assert cheap_out["selected_model"] == "chat_cheap_cloud"
+    assert cheap_out["selected_model"] == "chat_voice_openai"
+    assert cheap_llm.calls[0]["model"] == "chat_voice_openai"
 
 
 @pytest.mark.asyncio
@@ -21405,7 +21407,14 @@ async def test_grounded_unsupported_primary_is_provider_free_and_fail_closed(tmp
         "models:\n"
         "  gpt-4o-mini:\n"
         "    provider: cloud\n"
-        "    max_context_tokens: 128000\n",
+        "    max_context_tokens: 128000\n"
+        "  cheaper-capable-model:\n"
+        "    provider: cloud\n"
+        "    max_context_tokens: 128000\n"
+        "    avg_latency_bucket: fast\n"
+        "    cost_per_1k_tokens: 0\n"
+        "    tools: true\n"
+        "    structured_output: json_schema\n",
         encoding="utf-8",
     )
     memory_store = ClaimCaptureMemoryStore()

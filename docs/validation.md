@@ -993,3 +993,47 @@ Keep that failure distinct from lint on the receipt changes. Full API,
 prompt-budget, replay, naming and hosted composed checks remain required;
 composed dependencies retain their existing `main` checkouts and nonblocking
 latency policy. Exact executed results and composition revisions belong in the PR.
+
+
+## Configured main-chat selection (#291)
+
+The authenticated chat regressions use the existing router and real LiteLLM
+client with synthetic HTTP responses. They change only a temporary routing
+file between successive requests, holding the app, client and registry fixed.
+Local, cloud and unfamiliar registered aliases reach outgoing `model` fields
+for ordinary and code-like requests under default, low-cost and fast profiles.
+They also cover manual override enablement, request/profile local-only
+restrictions, configured fallback ordering, failure accounting, canonical
+persistence and invalid selections. Direct attempt-plan tests cover local
+substitution and fail-closed behavior. The structured-output regression includes
+a cheaper capable alternative to ensure an unsupported selection is not replaced.
+
+```bash
+api/.venv/bin/python -m pytest -q api/tests/test_chat_api.py -k configured_main_chat
+api/.venv/bin/python -m pytest -q api/tests/test_router_rules.py api/tests/test_orchestrate_flow.py api/tests/test_chat_api.py api/tests/test_offline_fallback.py
+make dev-test
+make dev-lint
+make replay-test
+make prompt-budget-test
+make process-naming-check
+```
+
+Removing unconditional profile substitution intentionally makes an unknown
+main-chat alias fail before inference through the existing context-budget
+check. Missing selections/limits remain errors; capability support is never
+inferred from alias names. The repository's production model configuration,
+logical helper routes and embedding mappings are unchanged.
+
+Implementation base: `b2450007c1592b329d5027a10d1f6c25f394d831`.
+Shared AGENTS, WORKFLOW, AUTHORITY, ENGINEERING and OpenHands integration guidance
+were retrieved at `9dcd0db96b69cf8f9db7a32314d50e0c8bcd05e3`, along with target
+AGENTS, CO #248 and the linked home-config #12 clarification and reproduction.
+The 46 selection/fallback/capability regressions reproduced 28 failures against
+that unchanged base and pass with this change. Full local API tests pass
+(7,116 passed; three existing actual-service cases require composed CI).
+Replay, prompt-budget and naming checks pass. Full lint retains the base's
+unrelated E501 at `api/tests/test_briefing.py:228`; changed-file lint passes.
+Local composed smoke stops at the missing sibling-checkout prerequisite.
+Full composed functional CI and independent exact-head OpenHands review remain
+required. These fixtures prove selection and protocol behavior, not live Qwen
+quality or tool use; those remain pending owner rollout and acceptance.

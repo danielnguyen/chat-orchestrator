@@ -32,6 +32,14 @@ def resolve_provider_attempt_plan(
     ]
 
     fallback = choose_fallback(route)
+    if local_only:
+        # Prefer an eligible configured fallback before a policy-selected substitute.
+        fallback = next(
+            (candidate for candidate in route.get("fallbacks", [])
+             if model_provider(candidate.get("selected_model"), registry,
+                               candidate.get("provider")) == "local"),
+            fallback,
+        )
     if fallback:
         fallback_model = fallback.get("selected_model")
         fallback_provider = model_provider(fallback_model, registry, fallback.get("provider"))

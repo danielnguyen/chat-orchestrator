@@ -12763,7 +12763,7 @@ async def orchestrate_chat(
             model_override=override,
         )
 
-        selected_model = route["selected_model"]
+        selected_model = override or route["selected_model"]
         selected_provider = _model_provider(selected_model, registry, route.get("provider"))
 
         if (
@@ -12834,15 +12834,6 @@ async def orchestrate_chat(
             selected_model = local_candidate
             selected_provider = "local"
 
-        policy_candidate = _policy_pick_model(
-            registry,
-            provider=selected_provider,
-            cost_mode=cost_mode,
-            latency_mode=latency_mode,
-        )
-        if policy_candidate:
-            selected_model = policy_candidate
-            selected_provider = _model_provider(selected_model, registry, selected_provider)
         provider_attempt_plan = resolve_provider_attempt_plan(
             registry=registry,
             route=route,
