@@ -303,7 +303,34 @@ If retrieval is unavailable or malformed, the request follows the bounded degrad
 
 ## Optional Data Source Aggregator integration
 
-Data Source Aggregator (DSA) provides read-only external context through `POST /v1/context-pack`. It is disabled by default.
+Data Source Aggregator (DSA) provides read-only external context through
+`POST /v1/context-pack` and `POST /v1/sources/context`. It is disabled by default.
+
+Ordinary authorized conversations on tool-capable routes offer
+`search_personal_sources` and `read_personal_worksheet` without client opt-in.
+Only a model-selected call executes a read. Search is a bounded discovery sample:
+its `complete` flag is always false, even when DSA reports
+`budget.truncated=false`, since candidate limiting precedes that accounting.
+Search preserves bounded source IDs/references and `available_context` descriptors.
+
+The worksheet tool takes only a configured `source_id`, either known already or
+discovered through search. It reuses DSA's `configured_worksheet` operation with
+request ceilings of 250 records, 50,000 serialized UTF-8 bytes and 32,000 text
+characters. DSA's configured limits and `allow_full_fetch` still apply; these
+request ceilings do not increase source permissions. The ordinary response
+validator accepts that text bound without changing governed evidence validators.
+A matching, validated, nonempty worksheet response without errors, warnings or
+truncation is marked complete only for that configured worksheet. Empty, partial
+or failed reads do not establish absence or exhaustive totals. Full worksheet
+content is delivered without the search projection's five-item/8,000-character
+cut. If the existing route input budget forces compaction, completeness is revoked
+and the model receives partial-result guidance, or no follow-up if it still cannot fit.
+
+The existing source inventory, surface/provider restrictions, local-only policy,
+mandatory containment, provenance and persistence checks apply to both DSA tools.
+No new action authority or execution budget is introduced. Search, worksheet read
+and answer fit within the existing three-round/five-call/four-inference ceilings.
+The opt-in compatibility and governed paths below remain separate.
 
 Service configuration uses:
 

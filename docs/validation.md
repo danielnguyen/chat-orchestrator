@@ -495,7 +495,8 @@ merge; the live check is a later owner-run acceptance step.
 ## Model-directed personal reads
 
 Tool-capable routes (`tools: true` in the existing model registry) offer fixed
-`search_personal_sources` and `read_recent_notifications` operations. DSA still
+`search_personal_sources`, `read_personal_worksheet` and
+`read_recent_notifications` operations. DSA still
 requires its existing service configuration, but ordinary requests do not need
 `external_context`. Explicit opted-in evidence requests retain their existing route.
 No inference classifier or keyword router chooses these reads. Ordinary dialogue
@@ -515,10 +516,31 @@ service. These APIs cannot enforce the full domain, artifact and relationship sc
 source tags and notification delivery do not establish containment permission.
 Normal BMS retrieval continues to use its existing mandatory policy.
 CR action capabilities retain their existing authorization and confirmation flow.
-The two ordinary handlers never accept an owner, URL, HTTP method or action from
+The ordinary handlers never accept an owner, URL, HTTP method or action from
 the model. DSA inventory constrains searches to enabled, ready, read-only sources
 at low/medium sensitivity; local-only requests cannot call DSA. Provider restrictions
 are checked again after fallback before tool execution.
+
+Worksheet contract tests in `test_orchestrate_flow.py` exercise actual LiteLLM
+and DSA clients with a deterministic HTTP fixture. Search-then-read and direct
+reads deliver more than 12,000 characters, including twelve usage rows, a later
+standing fee, another network and an out-of-period fee. Charging, printing and
+equipment-rental fixtures calculate from the delivered tool text; expected values
+are derived independently. This is deterministic contract evidence, not actual-model
+acceptance. Negative cases cover exposure, source permissions, upstream limits,
+malformed responses, false search truncation flags and completeness after compaction.
+
+After owner-controlled release, the owner should repeat the original calculation
+pattern on the intended configured worksheet and an unfamiliar total/average
+follow-up. Independently total all matching usage and same-period fees, then divide
+by matching units. Correlate each request ID across CO ordinary-read events,
+DSA `POST /v1/sources/context`, provider completion and canonical BMS persistence.
+Verify that the entire configured worksheet reached the model and fees beyond the
+search sample were included. Keep private rows and answers out of GitHub. If a
+source limit prevents completion, record the observed error/limit privately and
+report incomplete coverage; do not infer the live configuration from defaults.
+Record actual-model quality and latency separately from functional CI.
+No paid inference or deployment is part of the fixture validation.
 
 Notification recall uses `GET /v1/proactive/suggestions` with server-derived owner
 and `delivery_status=delivered`. CO also checks owner, delivery timestamp (past seven
