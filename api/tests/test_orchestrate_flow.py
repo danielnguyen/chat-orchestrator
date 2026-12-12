@@ -48494,3 +48494,42 @@ async def test_ordinary_worksheet_upstream_limits_are_unavailable(monkeypatch, c
     assert delivered == [{"status": "unavailable", "reason_code": "tool_failure", "items": []}]
     assert trace["call_count"] == 1
     assert "PRIVATE UPSTREAM DETAILS" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worksheet_locator", [
+    "Ledger", "'Ledger!2026'", "'Owner''s Ledger'", "'Owner''s Ledger!2026'",
+])
+async def test_ordinary_worksheet_accepts_dsa_quoted_names(worksheet_locator):
+    response = _configured_worksheet_context_response()
+    reference = f"google_sheets:vehicle_log_primary:{worksheet_locator}!A2:E20"
+    response["results"][0]["source_ref"] = reference
+    dsa = _ordinary_worksheet_dsa(response)
+    result = await capability_service.execute_ordinary_read(
+        name="read_personal_worksheet", arguments={"source_id": "vehicle_log_primary"},
+        owner_id="owner", request_id="quoted-worksheet", dsa=dsa,
+        memory_store=FakeMemoryStore(), local_only=False,
+    )
+    assert result["status"] == "ok" and result["complete"] is True
+    assert result["items"][0]["source_ref"] == reference
+    assert result["items"][0]["text"] == response["results"][0]["text"]
+    assert len(dsa.context_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", [
+    "google_sheets:other:'Ledger!2026'!A2:E20",
+    "google_sheets:vehicle_log_primary:'Ledger!2026!A2:E20",
+    "google_sheets:vehicle_log_primary:'Ledger!2026'!A0:E20",
+    "google_sheets:vehicle_log_primary:'Ledger!2026'!A2",
+    "google_sheets:vehicle_log_primary:'Ledger!2026'!A2:E20:extra",
+])
+async def test_ordinary_worksheet_quoted_names_preserve_reference_checks(reference):
+    response = _configured_worksheet_context_response()
+    response["results"][0]["source_ref"] = reference
+    result = await capability_service.execute_ordinary_read(
+        name="read_personal_worksheet", arguments={"source_id": "vehicle_log_primary"},
+        owner_id="owner", request_id="invalid-quoted-worksheet",
+        dsa=_ordinary_worksheet_dsa(response), memory_store=FakeMemoryStore(), local_only=False,
+    )
+    assert result == {"status": "denied", "reason_code": "source_denied", "items": []}

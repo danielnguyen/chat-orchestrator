@@ -3077,7 +3077,8 @@ async def execute_ordinary_read(*, name: str, arguments: dict[str, Any],
         response = OrdinaryWorksheetResponse.model_validate(raw)
         if any(item.source_id != source_id
                or not re.fullmatch(
-                   rf"google_sheets:{re.escape(source_id)}:[^!]+!"
+                   rf"google_sheets:{re.escape(source_id)}:"
+                   r"(?:'[^']*(?:''[^']*)*'|[^!]+)!"
                    r"[A-Z]+[1-9][0-9]*:[A-Z]+[1-9][0-9]*", item.source_ref,
                )
                or item.source_type != "google_sheets"
