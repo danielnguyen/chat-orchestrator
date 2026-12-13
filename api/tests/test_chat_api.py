@@ -2469,8 +2469,10 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
     hygiene_enabled,
 ):
     import copy
+    import gc
     import json
     import logging
+    import threading
 
     from clients import mcp as mcp_client
     from test_mcp_actions import CASES, Gateway, ProposalHTTP
@@ -2485,10 +2487,42 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
     validate = mcp_client._validate
 
     def validate_arguments(schema, arguments):
+        started = mcp_client.perf_counter()
+        validation_thread = threading.get_ident()
+        gc_started = None
+        gc_in_budget = False
+        gc_seconds = 0.0
+        budget_gc_seconds = 0.0
+        gc_collections = [0, 0, 0]
+
+        def observe_gc(phase, info):
+            nonlocal gc_started, gc_in_budget, gc_seconds, budget_gc_seconds
+            if threading.get_ident() != validation_thread:
+                return
+            now = mcp_client.perf_counter()
+            if phase == "start":
+                gc_started = now
+                gc_in_budget = mcp_client._VALIDATION_BUDGET.get() is not None
+            elif phase == "stop" and gc_started is not None:
+                elapsed = now - gc_started
+                gc_seconds += elapsed
+                if gc_in_budget:
+                    budget_gc_seconds += elapsed
+                gc_collections[info["generation"]] += 1
+                gc_started = None
+
+        gc.callbacks.append(observe_gc)
         try:
             return validate(schema, arguments)
         except ValueError as exc:
-            failure = {"error": str(exc)}
+            # Aggregate timings only; never retain schemas or argument contents.
+            failure = {
+                "error": str(exc),
+                "validation_elapsed_ms": (mcp_client.perf_counter() - started) * 1000,
+                "gc_elapsed_ms": gc_seconds * 1000,
+                "budget_gc_elapsed_ms": budget_gc_seconds * 1000,
+                "gc_collections_by_generation": gc_collections,
+            }
             if str(exc) == "validation_limit":
                 # _validate resets its ContextVar before this handler runs.
                 # Read only budget metadata retained by the raising frame.
@@ -2506,6 +2540,8 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                     traceback = traceback.tb_next
             validation_failures.append(failure)
             raise
+        finally:
+            gc.callbacks.remove(observe_gc)
 
     monkeypatch.setattr(mcp_client, "_validate", validate_arguments)
     main, memory, _, _, _, _, _ = delivery_flow
