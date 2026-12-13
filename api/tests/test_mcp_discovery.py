@@ -407,6 +407,7 @@ def terminal_completion(text="", **message_fields):
 @pytest.mark.parametrize("final", [False, True])
 @pytest.mark.parametrize("outcome", ["answer", "empty", "exception", "tool", "function",
                                     "capability", "exhausted"])
+@pytest.mark.asyncio
 async def test_empty_read_recovery_is_one_inference_without_execution(final, outcome):
     snapshot = catalog()
     name = snapshot.tools[0].name
@@ -468,6 +469,7 @@ async def test_empty_read_recovery_is_one_inference_without_execution(final, out
     terminal_completion(function_call={}),
     terminal_completion(capability_request={}),
 ])
+@pytest.mark.asyncio
 async def test_noneligible_completions_never_retry(response):
     snapshot = catalog()
     name = snapshot.tools[0].name
@@ -481,6 +483,7 @@ async def test_noneligible_completions_never_retry(response):
 
 @pytest.mark.parametrize("upstream", ["github_get_issue", "observatory_read_spectrum"])
 @pytest.mark.parametrize("recover", [True, False])
+@pytest.mark.asyncio
 async def test_empty_recovery_reaches_caller_and_persistence(tmp_path, upstream, recover):
     rules, models = _mcp_route_files(tmp_path)
     gateway = ConversationMCPGateway()
@@ -509,6 +512,7 @@ async def test_empty_recovery_reaches_caller_and_persistence(tmp_path, upstream,
 
 
 @pytest.mark.parametrize("kind", ["initial", "discovery", "failed_read"])
+@pytest.mark.asyncio
 async def test_empty_completion_without_successful_read_does_not_retry(kind):
     snapshot = catalog()
     name = snapshot.tools[0].name
