@@ -396,3 +396,142 @@ async def test_complete_initial_and_fallback_payload_guards(tmp_path, fallback, 
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
     assert trace["ordinary_read_exposure"]["mcp_reason"] == "prompt_budget_exhausted"
     assert trace["capabilities"]["provider_call_count"] == len(provider.calls)
+
+
+def terminal_completion(text="", **message_fields):
+    return {"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": text, **message_fields,
+    }}]}
+
+
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("outcome", ["answer", "empty", "exception", "tool", "function",
+                                    "capability", "exhausted"])
+async def test_empty_read_recovery_is_one_inference_without_execution(final, outcome):
+    snapshot = catalog()
+    name = snapshot.tools[0].name
+    executed, payloads, model_calls = [], [], [{}]
+    retry = {
+        "answer": terminal_completion("Recovered."),
+        "empty": terminal_completion(),
+        "exception": RuntimeError("synthetic failure"),
+        "tool": _ordinary_completion(_ordinary_call(name, {}, "retry")),
+        "function": terminal_completion(function_call={"name": name}),
+        "capability": terminal_completion(capability_request={"name": name}),
+    }.get(outcome)
+
+    async def execute(name, arguments):
+        executed.append(name)
+        return {"status": "ok", "items": [{"source_ref": "synthetic:record"}]}
+
+    async def infer(messages, tools):
+        payloads.append(copy.deepcopy((messages, tools)))
+        model_calls.append({})
+        response = terminal_completion() if len(payloads) == 1 else retry
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    answer, trace, sources = await _run_ordinary_reads(
+        completion=_ordinary_completion(_ordinary_call(name, {})),
+        messages=[{"role": "user", "content": "Read the saved assumptions."}],
+        tools=snapshot.descriptors({name}), execute=execute, infer=infer,
+        request_id="synthetic", model_calls=model_calls, max_rounds=1 if final else 3,
+        max_calls=5, max_inferences=2 if outcome == "exhausted" else 4,
+        input_budget=16000, catalog=snapshot, model="selected-model",
+    )
+    assert executed == [name]
+    assert sources == [{"source_ref": {"ref_type": "external_source",
+                                       "ref_id": "synthetic:record"}}]
+    assert len(payloads) == (1 if outcome == "exhausted" else 2)
+    assert len(model_calls) == 1 + len(payloads)
+    if len(payloads) == 2:
+        assert payloads[0] == payloads[1]
+        assert trace["reasons"].count("empty_completion_retry") == 1
+        assert trace["payload_estimated_units"][0] == trace["payload_estimated_units"][1]
+    text = answer["choices"][0]["message"]["content"]
+    assert text == "Recovered." if outcome == "answer" else "couldn't complete" in text
+
+
+@pytest.mark.parametrize("response", [
+    terminal_completion("Normal answer."),
+    terminal_completion(refusal="I cannot help."),
+    {"choices": [{"finish_reason": "content_filter", "message": {
+        "role": "assistant", "content": ""}}]},
+    {"choices": [{"finish_reason": "length", "message": {
+        "role": "assistant", "content": ""}}]},
+    {"choices": [{"finish_reason": "stop", "message": {"role": "assistant"}}]},
+    terminal_completion([]),
+    terminal_completion({}, reasoning_content="hidden"),
+    {"choices": [{"finish_reason": "stop", "message": None}]},
+    terminal_completion(tool_calls={}),
+    terminal_completion(function_call={}),
+    terminal_completion(capability_request={}),
+])
+async def test_noneligible_completions_never_retry(response):
+    snapshot = catalog()
+    name = snapshot.tools[0].name
+    _, trace, _, calls, payloads = await run_loop(
+        snapshot, [_ordinary_completion(_ordinary_call(name, {})), response],
+        tools=snapshot.descriptors({name}),
+    )
+    assert len(calls) == len(payloads) == 1
+    assert "empty_completion_retry" not in trace["reasons"]
+
+
+@pytest.mark.parametrize("upstream", ["github_get_issue", "observatory_read_spectrum"])
+@pytest.mark.parametrize("recover", [True, False])
+async def test_empty_recovery_reaches_caller_and_persistence(tmp_path, upstream, recover):
+    rules, models = _mcp_route_files(tmp_path)
+    gateway = ConversationMCPGateway()
+    gateway.catalog = CatalogSnapshot.from_tools([{
+        "name": upstream, "description": "Read a synthetic record.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    }])
+    name = gateway.catalog.tools[0].name
+    provider = SequenceLiteLLM([
+        discover([name]), _ordinary_completion(_ordinary_call(name, {})),
+        terminal_completion(), terminal_completion("Recovered record." if recover else ""),
+    ])
+    memory = FakeMemoryStore()
+    result = await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), memory_store=memory, runtime=FakeRuntime(),
+        litellm=provider, mcp=gateway, rules_path=str(rules), model_registry_path=str(models),
+        allow_manual_override=True, request_id="recovery",
+    )
+    assert len(provider.calls) == 4
+    assert provider.calls[-1] == provider.calls[-2]
+    assert len(gateway.calls) == 1
+    assert result["answer"] == memory.added_messages[-1]["content"]
+    assert (result["answer"] == "Recovered record." if recover
+            else "couldn't complete" in result["answer"])
+
+
+@pytest.mark.parametrize("kind", ["initial", "discovery", "failed_read"])
+async def test_empty_completion_without_successful_read_does_not_retry(kind):
+    snapshot = catalog()
+    name = snapshot.tools[0].name
+    model_calls, executed, payloads = [{}], [], []
+
+    async def execute(name, arguments):
+        executed.append(name)
+        return {"status": "unavailable", "items": []}
+
+    async def infer(messages, tools):
+        model_calls.append({})
+        payloads.append((messages, tools))
+        return terminal_completion()
+
+    initial = (terminal_completion() if kind == "initial" else discover([name])
+               if kind == "discovery" else _ordinary_completion(_ordinary_call(name, {})))
+    _, trace, _ = await _run_ordinary_reads(
+        completion=initial, messages=[{"role": "user", "content": "Read a record."}],
+        tools=[DISCOVER_MCP_TOOL, *snapshot.descriptors({name})],
+        execute=execute, infer=infer, request_id="synthetic", model_calls=model_calls,
+        max_rounds=3, max_calls=5, max_inferences=4, input_budget=16000,
+        catalog=snapshot, model="selected-model",
+    )
+    assert len(payloads) == (0 if kind == "initial" else 1)
+    assert len(executed) == (1 if kind == "failed_read" else 0)
+    assert "empty_completion_retry" not in trace["reasons"]
