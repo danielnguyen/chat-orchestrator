@@ -26,6 +26,7 @@ MAX_WIRE_BYTES = 512000
 MAX_SCHEMA_BYTES = 32000
 MAX_TOOLS = 128
 MAX_PAGES = 8
+MAX_RESULT_CHARS = 8000
 
 
 DISCOVER_MCP_NAME = "discover_mcp_tools"
@@ -115,7 +116,7 @@ def _failure_reason(exc):
     return "mcp_unavailable"
 
 
-def _source_urls(text):
+def _source_urls(text, *, limit=5):
     """Retain only URLs actually present in returned text; never fetch them."""
     found = []
     for match in re.finditer(r'https?://[^\s<>"\\]+', text):
@@ -132,7 +133,7 @@ def _source_urls(text):
             continue
         if url not in found:
             found.append(url)
-        if len(found) == 5:
+        if limit is not None and len(found) == limit:
             break
     return found
 
@@ -199,6 +200,85 @@ def _bounded_tree(value, *, limit=2048, depth=24):
             for child in item:
                 visit(child, level + 1)
     visit(value, 0)
+
+
+def _compact_result(value, budget, counts):
+    """Fit JSON without slicing its syntax; fund small siblings before large ones.
+
+    None is a legitimate source value, so omission has a separate sentinel.
+    Collection order is preserved even though allocation visits small values first.
+    """
+    encoded = _json(value)
+    if len(encoded) <= budget:
+        return value
+    if isinstance(value, str):
+        marker = " [truncated]"
+        if len(_json(marker)) > budget:
+            return _OMITTED
+        low, high = 0, len(value)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if len(_json(value[:mid] + marker)) <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        counts["shortened_strings"] += 1
+        return value[:low] + marker
+    if not isinstance(value, (dict, list)) or budget < 2:
+        return _OMITTED
+    entries = list(value.items()) if isinstance(value, dict) else list(enumerate(value))
+    def key_cost(key):
+        return len(_json(key)) + 1 if isinstance(value, dict) else 0
+
+    ordered = sorted(entries, key=lambda pair: key_cost(pair[0]) + len(_json(pair[1])))
+    kept, remaining = {}, budget - 2
+    for index, (key, child) in enumerate(ordered):
+        overhead = key_cost(key) + bool(kept)
+        allowance = remaining // (len(ordered) - index) - overhead
+        projected = _compact_result(child, allowance, counts)
+        if projected is _OMITTED:
+            counts["omitted_fields" if isinstance(value, dict) else "omitted_items"] += 1
+            continue
+        kept[key] = projected
+        remaining -= overhead + len(_json(projected))
+    if isinstance(value, dict):
+        return {key: kept[key] for key, _ in entries if key in kept}
+    return [kept[key] for key, _ in entries if key in kept]
+
+
+_OMITTED = object()
+
+
+def _project_large_result(texts, *, has_structured_content):
+    """Recognize structured MCP output without changing legacy plain-text output."""
+    values, structured = [], False
+    for text in texts:
+        try:
+            value = json.loads(text, object_pairs_hook=_unique_pairs)
+            _bounded_tree(value)
+            _json(value)  # Reject non-finite numbers before treating text as JSON.
+        except (ValueError, RecursionError):
+            value = text
+        structured |= isinstance(value, (dict, list))
+        values.append(value)
+    if not structured:
+        return None
+    # Only remove the known structuredContent mirror. Repeated TextContent
+    # records can be distinct events and must retain their multiplicity.
+    if has_structured_content:
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False)
+
+        mirror = canonical(values[-1])
+        if any(isinstance(value, (dict, list)) and canonical(value) == mirror
+               for value in values[:-1]):
+            values.pop()
+    counts = {"shortened_strings": 0, "omitted_fields": 0, "omitted_items": 0}
+    projected = _compact_result(values[0] if len(values) == 1 else values,
+                                MAX_RESULT_CHARS, counts)
+    text = _json(projected)
+    parts = [projected] if len(values) == 1 else projected
+    return text, [part if isinstance(part, str) else _json(part) for part in parts], counts
 
 
 def _pattern(validator, pattern, instance, schema):
@@ -628,11 +708,23 @@ class MCPClient:
             raise ValueError("empty_result")
         # A receipt identifies returned content, never an invented remote URL.
         digest = hashlib.sha256(text.encode()).hexdigest()
+        visible = text[:MAX_RESULT_CHARS]
+        visible_parts = [part for part in texts if part in visible]
+        truncated, extra = len(text) > MAX_RESULT_CHARS, {}
+        if truncated and (projection := _project_large_result(
+            texts, has_structured_content=result.structuredContent is not None,
+        )) is not None:
+            visible, visible_parts, counts = projection
+            truncated = any(counts.values())
+            extra["compaction"] = counts
+        # Compaction must not turn a shortened URL into an invented source link.
+        original_urls = set(_source_urls(text, limit=None)) if extra else None
+        source_urls = [url for url in _source_urls(visible)
+                       if original_urls is None or url in original_urls]
         return {"status": "ok", "items": [{
             "source_ref": f"mcp:{name}:{digest}", "source_id": name,
-            "text": text[:8000], "truncated": len(text) > 8000,
+            "text": visible, "truncated": truncated, **extra,
             "retrieved_at": datetime.now(UTC).isoformat(),
-            "source_urls": _source_urls(text[:8000]),
-            "result_url": next((url for part in texts
-                                if part in text[:8000] and (url := _result_url(part))), None),
+            "source_urls": source_urls,
+            "result_url": next((url for part in visible_parts if (url := _result_url(part))), None),
         }]}
