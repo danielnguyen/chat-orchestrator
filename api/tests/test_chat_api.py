@@ -2488,7 +2488,23 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
         try:
             return validate(schema, arguments)
         except ValueError as exc:
-            validation_failures.append(str(exc))
+            failure = {"error": str(exc)}
+            if str(exc) == "validation_limit":
+                # _validate resets its ContextVar before this handler runs.
+                # Read only budget metadata retained by the raising frame.
+                traceback = exc.__traceback__
+                while traceback is not None:
+                    frame = traceback.tb_frame
+                    if (frame.f_globals is vars(mcp_client)
+                            and frame.f_code.co_name == "bounded"):
+                        budget = frame.f_locals["budget"]
+                        failure.update(
+                            remaining_operations=budget[0],
+                            deadline_exceeded_at_capture=mcp_client.perf_counter() > budget[1],
+                        )
+                        break
+                    traceback = traceback.tb_next
+            validation_failures.append(failure)
             raise
 
     monkeypatch.setattr(mcp_client, "_validate", validate_arguments)
