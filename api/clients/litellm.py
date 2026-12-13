@@ -2,10 +2,47 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from typing import Any
 
 import httpx
+
+
+def _log_completion(result, *, request_id, model):
+    # Diagnostics must never change the provider response or expose response text.
+    try:
+        choices = result.get("choices") or []
+        choice = choices[0] if choices else {}
+        message = choice.get("message") or {}
+        content = message.get("content")
+        reasoning = message.get("reasoning_content")
+        usage = result.get("usage") or {}
+        tool_calls = message.get("tool_calls") or []
+        metadata = {
+            "request_id": request_id[:128], "model": model[:128],
+            "choice_count": len(choices),
+            "finish_reason": choice.get("finish_reason") if choice.get("finish_reason") in
+                {"stop", "length", "tool_calls", "function_call", "content_filter", None}
+                else "unknown",
+            "content_type": type(content).__name__,
+            "content_characters": len(content) if isinstance(content, str) else None,
+            "extracted_characters": len(content) if isinstance(content, str) else 0,
+            "reasoning_characters": len(reasoning) if isinstance(reasoning, str) else None,
+            "tool_call_count": len(tool_calls),
+            "tool_call_names": [
+                name if isinstance(name := call.get("function", {}).get("name"), str)
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) else "unknown"
+                for call in tool_calls[:32]
+            ],
+            "usage": {key: usage.get(key) if type(usage.get(key)) is int else None
+                      for key in ("prompt_tokens", "completion_tokens", "total_tokens")},
+        }
+        logging.getLogger("uvicorn.error.litellm").info(
+            "provider_completion %s", json.dumps(metadata, ensure_ascii=True),
+        )
+    except Exception:
+        pass  # Malformed metadata or a logging failure must not break a completion.
 
 
 class LiteLLMClient:
@@ -54,7 +91,9 @@ class LiteLLMClient:
                 json=payload,
             )
             resp.raise_for_status()
-            return resp.json()
+            result = resp.json()
+            _log_completion(result, request_id=request_id, model=model)
+            return result
 
     async def search_public_web(self, *, request_id: str, query: str) -> dict[str, Any]:
         """One bounded named-tool request; no redirects, fallback or automatic retry."""

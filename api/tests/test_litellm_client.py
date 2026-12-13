@@ -1,8 +1,80 @@
 from __future__ import annotations
 
+import json
+import logging
+
 import httpx
 import pytest
 from clients.litellm import LiteLLMClient
+from services.capabilities import provider_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["chat_local_best", "chat_voice_openai"])
+@pytest.mark.parametrize("content,finish,tool_calls", [
+    ("private-answer", "stop", []),
+    ("", "length", []),
+    (None, "stop", []),
+    ([{"type": "text", "text": "private-answer"}], "stop", []),
+    ("", "tool_calls", [{"function": {"name": "lookup", "arguments": "private-args"}}]),
+    ("", "private-finish", [{"function": {"name": {"secret": "private-name"}}}]),
+])
+async def test_completion_metadata_preserves_response_and_omits_text(
+    monkeypatch, caplog, model, content, finish, tool_calls,
+):
+    response = {
+        "choices": [{"finish_reason": finish, "message": {
+            "content": content, "reasoning_content": "private-reasoning",
+            "tool_calls": tool_calls,
+        }}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                  "extra": "private-usage"},
+    }
+
+    async def fake_post(self, url, *, json=None, **kwargs):
+        assert json == {"model": model, "messages": [{"role": "user", "content": "private"}]}
+        return httpx.Response(200, json=response, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    caplog.set_level(logging.INFO, logger="uvicorn.error.litellm")
+    result = await LiteLLMClient("http://provider.local", "private-key").chat(
+        request_id="rid", model=model, messages=[{"role": "user", "content": "private"}],
+    )
+    assert result == response
+    records = [r for r in caplog.records if r.name == "uvicorn.error.litellm"]
+    assert len(records) == 1
+    line = records[0].getMessage()
+    assert "private" not in line
+    metadata = json.loads(line.removeprefix("provider_completion "))
+    assert metadata == {
+        "request_id": "rid", "model": model, "choice_count": 1,
+        "finish_reason": "unknown" if finish == "private-finish" else finish,
+        "content_type": type(content).__name__,
+        "content_characters": len(content) if isinstance(content, str) else None,
+        "extracted_characters": len(provider_text(response)),
+        "reasoning_characters": 17,
+        "tool_call_count": len(tool_calls),
+        "tool_call_names": (["unknown" if finish == "private-finish" else "lookup"]
+                            if tool_calls else []),
+        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [None, {}, {"choices": [None]},
+                                         {"choices": [{"message": {"content": "ok"}}]}])
+async def test_completion_diagnostics_cannot_break_response(monkeypatch, response):
+    async def fake_post(self, url, **kwargs):
+        return httpx.Response(200, content=json.dumps(response), request=httpx.Request("POST", url))
+
+    def broken_log(*args, **kwargs):
+        raise RuntimeError("logging unavailable")
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(logging.getLogger("uvicorn.error.litellm"), "info", broken_log)
+    assert await LiteLLMClient("http://provider.local").chat(
+        request_id="rid", model="chat_local_best", messages=[],
+    ) == response
 
 
 @pytest.mark.asyncio
