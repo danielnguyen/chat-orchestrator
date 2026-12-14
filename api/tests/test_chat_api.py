@@ -2495,15 +2495,15 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
         budget_gc_seconds = 0.0
         gc_collections = [0, 0, 0]
 
-        def observe_gc(phase, info):
+        def observe_gc(gc_event, info):
             nonlocal gc_started, gc_in_budget, gc_seconds, budget_gc_seconds
             if threading.get_ident() != validation_thread:
                 return
             now = mcp_client.perf_counter()
-            if phase == "start":
+            if gc_event == "start":
                 gc_started = now
                 gc_in_budget = mcp_client._VALIDATION_BUDGET.get() is not None
-            elif phase == "stop" and gc_started is not None:
+            elif gc_event == "stop" and gc_started is not None:
                 elapsed = now - gc_started
                 gc_seconds += elapsed
                 if gc_in_budget:
