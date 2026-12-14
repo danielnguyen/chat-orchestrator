@@ -7,6 +7,7 @@ import pytest
 from clients.mcp import (
     DISCOVER_MCP_NAME,
     DISCOVER_MCP_TOOL,
+    MCP_FAILURE_MESSAGES,
     CatalogSnapshot,
     discovery_arguments,
 )
@@ -529,7 +530,7 @@ async def test_empty_completion_without_successful_read_does_not_retry(kind):
 
     initial = (terminal_completion() if kind == "initial" else discover([name])
                if kind == "discovery" else _ordinary_completion(_ordinary_call(name, {})))
-    _, trace, _ = await _run_ordinary_reads(
+    answer, trace, _ = await _run_ordinary_reads(
         completion=initial, messages=[{"role": "user", "content": "Read a record."}],
         tools=[DISCOVER_MCP_TOOL, *snapshot.descriptors({name})],
         execute=execute, infer=infer, request_id="synthetic", model_calls=model_calls,
@@ -538,4 +539,131 @@ async def test_empty_completion_without_successful_read_does_not_retry(kind):
     )
     assert len(payloads) == (0 if kind == "initial" else 1)
     assert len(executed) == (1 if kind == "failed_read" else 0)
+    assert "empty_completion_retry" not in trace["reasons"]
+    content = answer["choices"][0]["message"]["content"]
+    if kind == "initial":
+        assert answer == initial
+    elif kind == "discovery":
+        assert content == EMPTY_RESPONSE_FAILURE
+    else:
+        assert MCP_FAILURE_MESSAGES["mcp_unavailable"] in content
+        assert EMPTY_RESPONSE_FAILURE not in content
+
+
+EMPTY_RESPONSE_FAILURE = (
+    "I couldn't complete that request because the model returned an empty response."
+)
+
+
+@pytest.mark.parametrize("text", [None, "", " \t\n"])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("exhausted", [False, True])
+@pytest.mark.asyncio
+async def test_empty_discovery_continuation_fails_without_retry(text, final, exhausted):
+    snapshot = catalog()
+    model_calls, payloads = [{}], []
+
+    async def execute(*args):
+        pytest.fail("Discovery must not execute a backend read")
+
+    async def infer(messages, tools):
+        payloads.append(copy.deepcopy((messages, tools)))
+        model_calls.append({})
+        return terminal_completion(text)
+
+    answer, trace, sources = await _run_ordinary_reads(
+        completion=discover(), messages=[{"role": "user", "content": "Find a record."}],
+        tools=[DISCOVER_MCP_TOOL], execute=execute, infer=infer,
+        request_id="empty-discovery", model_calls=model_calls,
+        max_rounds=1 if final else 3, max_calls=5,
+        max_inferences=2 if exhausted else 4, input_budget=16000,
+        catalog=snapshot, model="selected-model",
+    )
+    assert answer["choices"][0]["message"]["content"] == EMPTY_RESPONSE_FAILURE
+    assert len(payloads) == 1 and len(model_calls) == 2
+    assert not sources
+    assert trace["reasons"].count("empty_completion") == 1
+    assert "empty_completion_retry" not in trace["reasons"]
+    assert trace["call_count"] == trace["discovery_count"] == 1
+    assert bool(payloads[0][1]) == (not final and not exhausted)
+
+
+@pytest.mark.parametrize("upstream", ["github_get_issue", "observatory_read_spectrum"])
+@pytest.mark.parametrize("text", [None, "", " \t\n"])
+@pytest.mark.parametrize("limits", [{}, {"read_max_rounds": 1}, {"read_max_inferences": 2}])
+@pytest.mark.asyncio
+async def test_empty_discovery_failure_persists_into_next_turn(tmp_path, upstream, text, limits):
+    class ConversationMemory(FakeMemoryStore):
+        async def retrieve_bundle(self, **kwargs):
+            result = await super().retrieve_bundle(**kwargs)
+            template = result["bundle"]["recent"][0]
+            result["bundle"]["recent"] = [
+                {**template, **saved,
+                 "message_id": f"saved-{index}",
+                 "source_ref": {"ref_type": "message", "ref_id": f"saved-{index}"}}
+                for index, saved in enumerate(self.added_messages)
+                if saved["conversation_id"] == kwargs["conversation_id"]
+            ]
+            return result
+
+    rules, models = _mcp_route_files(tmp_path)
+    gateway, memory = ConversationMCPGateway(), ConversationMemory()
+    gateway.catalog = CatalogSnapshot.from_tools([{
+        "name": upstream, "description": "Read a synthetic record.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    }])
+    name = gateway.catalog.tools[0].name
+    provider = SequenceLiteLLM([
+        discover([name]), terminal_completion(text), terminal_completion("The Moon orbits Earth."),
+    ])
+    options = dict(memory_store=memory, runtime=FakeRuntime(), litellm=provider, mcp=gateway,
+                   rules_path=str(rules), model_registry_path=str(models),
+                   allow_manual_override=True)
+    first = await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[
+            {"role": "user", "content": "Read the synthetic record."},
+        ]), request_id="empty-first", **options, **limits,
+    )
+    assert first["answer"] == EMPTY_RESPONSE_FAILURE
+    assert memory.added_messages[-1]["content"] == EMPTY_RESPONSE_FAILURE
+    assert len(provider.calls) == 2 and gateway.calls == []
+    saved_first = copy.deepcopy(memory.added_messages)
+    question = "What does the Moon orbit?"
+    second = await orchestrate_chat(
+        payload=_base_payload(surface="telegram", conversation_id=first["conversation_id"],
+                              messages=[{"role": "user", "content": question}]),
+        request_id="unrelated-second", **options,
+    )
+    assert second["answer"] == "The Moon orbits Earth."
+    assert len(provider.calls) == 3 and gateway.calls == []
+    assert memory.added_messages[:len(saved_first)] == saved_first
+    messages = provider.calls[-1]["messages"]
+    assert any(m["role"] == "assistant" and EMPTY_RESPONSE_FAILURE in m["content"]
+               for m in messages)
+    assert messages[-1] == {"role": "user", "content": question}
+    assert not any(m["role"] == "tool" or m.get("tool_calls") for m in messages)
+    assert name not in {t["function"]["name"] for t in provider.calls[-1].get("tools", [])}
+
+
+@pytest.mark.parametrize("response", [
+    terminal_completion("Normal answer."),
+    terminal_completion(refusal="I cannot help."),
+    {"choices": [{"finish_reason": "content_filter", "message": {
+        "role": "assistant", "content": ""}}]},
+    {"choices": [{"finish_reason": "length", "message": {
+        "role": "assistant", "content": ""}}]},
+    {"choices": [{"finish_reason": "stop", "message": {"role": "assistant"}}]},
+    terminal_completion([]),
+    terminal_completion({}, reasoning_content="hidden"),
+    terminal_completion(tool_calls={}),
+    terminal_completion(function_call={}),
+    terminal_completion(capability_request={}),
+])
+@pytest.mark.asyncio
+async def test_discovery_does_not_reclassify_other_terminal_completions(response):
+    answer, trace, _, calls, payloads = await run_loop(catalog(), [discover(), response])
+    assert answer == response
+    assert len(payloads) == 1 and calls == []
+    assert "empty_completion" not in trace["reasons"]
     assert "empty_completion_retry" not in trace["reasons"]

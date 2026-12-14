@@ -3734,6 +3734,10 @@ async def _run_ordinary_reads(
         ordinary_read_log(request_id, "unregistered", trace["round_count"],
                           trace["call_count"], reason)
         trace["reasons"].append(reason)
+        if reason == "empty_completion":
+            return finish({"choices": [{"message": {"content": (
+                "I couldn't complete that request because the model returned an empty response."
+            )}}]})
         detail = (
             "I couldn't complete the lookup within the read or context limit."
             if reason in {"budget_exhausted", "prompt_budget_exhausted"}
@@ -3972,9 +3976,9 @@ async def _run_ordinary_reads(
         except Exception:
             return stop("provider_failure")
         message = _completion_message(completion)
-        # Only a valid, empty terminal follow-up can recover. Reuse the exact
-        # continuation, including final-round descriptors, within the same budget.
-        if (read_succeeded and isinstance(message, dict)
+        # Close valid empty continuations explicitly. Only successful reads may
+        # recover, reusing the exact continuation within the same budget.
+        if (isinstance(message, dict)
                 and message.get("role") == "assistant"
                 and "content" in message
                 and (message["content"] is None or isinstance(message["content"], str))
@@ -3983,6 +3987,8 @@ async def _run_ordinary_reads(
                 and not message.get("refusal")
                 and all(message.get(k) in (None, []) for k in
                         ("tool_calls", "function_call", "capability_request"))):
+            if not read_succeeded:
+                return stop("empty_completion")
             if len(model_calls) >= max_inferences:
                 return stop("budget_exhausted")
             trace["reasons"].append("empty_completion_retry")

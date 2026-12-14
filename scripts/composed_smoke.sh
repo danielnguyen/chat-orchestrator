@@ -4406,10 +4406,24 @@ run_deferred_delivery_scenario() {
     if [ "$(jq -r '.state' <<<"$work")" = "completed" ]; then break; fi
     sleep 0.1
   done
-  jq -e --arg work "$work_id" --arg request "$request_id" '
+  if ! jq -e --arg work "$work_id" --arg request "$request_id" '
     .work_id == $work and .request_id == $request and .state == "completed"
     and .assistant_message_id != null and .failure_code == null
-  ' <<<"$work" >/dev/null
+  ' <<<"$work" >/dev/null; then
+    # Failure-only scalar evidence: never emit identifiers or response contents.
+    jq -c --arg work "$work_id" --arg request "$request_id" '
+      def known($allowed): . as $value |
+        if . == null or ($allowed | index($value)) != null then . else "unrecognized" end;
+      {diagnostic: "deferred_work_completion",
+       work_id_matches: (.work_id == $work), request_id_matches: (.request_id == $request),
+       completed: (.state == "completed"), assistant_message_present: (.assistant_message_id != null),
+       failure_code_absent: (.failure_code == null),
+       state: (.state | known(["pending", "running", "completed", "failed"])),
+       failure_code: (.failure_code | known(["interrupted", "execution_failed",
+                                            "dependency_unavailable", "authority_unavailable"]))}
+    ' <<<"$work" >&2
+    return 1
+  fi
   proof="$(psql_exec -At -v owner="$owner" -v client="$client" -v work="$work_id" \
     -v request="$request_id" -v conversation="$conversation" <<'SQL'
 SELECT json_build_object(
