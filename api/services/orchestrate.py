@@ -3685,6 +3685,7 @@ async def _run_ordinary_reads(
     public_search_attempted = False
     mcp_failures: list[str] = []
     proposal_prepared = False
+    read_succeeded = False
     allowed = {tool["function"]["name"] for tool in tools}
     history = list(messages)
     selected: set[str] = set()
@@ -3874,6 +3875,12 @@ async def _run_ordinary_reads(
                                                               DISCOVER_MCP_NAME}
                                                   else "tool_denied")
                                 else:
+                                    read_succeeded |= (
+                                        name != DISCOVER_MCP_NAME
+                                        and not result.get("proposal_prepared")
+                                        and (catalog is None or name not in catalog.names
+                                             or catalog.get(name).effect == "read")
+                                    )
                                     proposal_prepared |= result.get("proposal_prepared") is True
                                     ordinary_read_log(
                                         request_id, name, trace["round_count"],
@@ -3964,6 +3971,37 @@ async def _run_ordinary_reads(
             completion = await infer(deepcopy(history), deepcopy(next_tools))
         except Exception:
             return stop("provider_failure")
+        message = _completion_message(completion)
+        # Only a valid, empty terminal follow-up can recover. Reuse the exact
+        # continuation, including final-round descriptors, within the same budget.
+        if (read_succeeded and isinstance(message, dict)
+                and message.get("role") == "assistant"
+                and "content" in message
+                and (message["content"] is None or isinstance(message["content"], str))
+                and not (message["content"] or "").strip()
+                and completion["choices"][0].get("finish_reason") == "stop"
+                and not message.get("refusal")
+                and all(message.get(k) in (None, []) for k in
+                        ("tool_calls", "function_call", "capability_request"))):
+            if len(model_calls) >= max_inferences:
+                return stop("budget_exhausted")
+            trace["reasons"].append("empty_completion_retry")
+            ordinary_read_log(request_id, "unregistered", trace["round_count"],
+                              trace["call_count"], "empty_completion_retry")
+            trace["payload_estimated_units"].append(estimate)
+            try:
+                completion = await infer(deepcopy(history), deepcopy(next_tools))
+            except Exception:
+                return stop("provider_failure")
+            message = _completion_message(completion)
+            if (not isinstance(message, dict)
+                    or message.get("role") != "assistant"
+                    or not isinstance(message.get("content"), str)
+                    or not message["content"].strip()
+                    or any(message.get(k) not in (None, []) for k in
+                           ("tool_calls", "function_call", "capability_request"))):
+                return stop("provider_failure")
+            return finish(completion)
         if final:
             message = _completion_message(completion)
             if message is None:
