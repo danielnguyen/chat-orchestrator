@@ -2483,6 +2483,10 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
         _ordinary_completion,
     )
 
+    # Collect garbage accumulated by earlier parameter cases before this flow.
+    # A full-suite GC pause can exceed the real 50 ms validation deadline.
+    # Keep automatic GC, production limits and all failure assertions intact.
+    gc.collect()
     validation_failures = []
     validate = mcp_client._validate
 
