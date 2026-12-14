@@ -564,3 +564,25 @@ def test_telegram_shape_survives_optional_reduction_or_fails_closed():
     assert result.trace["prompt_budget"]["final_within_budget"]
     with pytest.raises(PromptBudgetError):
         assemble_prompt(**kwargs, prompt_budget_contract=_contract(80))
+
+
+def test_tool_evidence_shares_history_budget_and_preserves_current_turn():
+    from services.prompt_assembly import encode_tool_evidence
+
+    evidence = encode_tool_evidence([{"tool": "inventory", "result": {
+        "status": "ok", "items": [{"text": "OLD_EVIDENCE " + "x" * 9000}],
+    }}])
+    result = assemble_prompt(
+        profile={"prompt_overlay": ""},
+        retrieval_bundle={"bundle": {"recent": [
+            {"role": "assistant", "content": "Old answer.", "tool_evidence": evidence},
+        ], "semantic": [], "artifact_refs": []}},
+        current_messages=[{"role": "user", "content": "Current question."}],
+        prompt_budget_contract=_contract(150),
+    )
+    assert estimate_prompt_tokens(result.messages) <= 150
+    assert result.messages[-1] == {"role": "user", "content": "Current question."}
+    assert all("OLD_EVIDENCE" not in m["content"] for m in result.messages)
+    assert result.trace["prompt_budget"]["dropped_context"]["by_reason"][
+        "prompt_budget_recent_history_omitted"
+    ] == 1

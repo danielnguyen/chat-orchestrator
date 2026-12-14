@@ -1059,3 +1059,21 @@ Local composed smoke stops at the missing sibling-checkout prerequisite.
 Full composed functional CI and independent exact-head OpenHands review remain
 required. These fixtures prove selection and protocol behavior, not live Qwen
 quality or tool use; those remain pending owner rollout and acceptance.
+
+## Historical tool evidence
+
+Run `pytest api/tests/test_mcp_discovery.py api/tests/test_prompt_assembly.py`
+for generic two-turn retention, an independently initialized provider, unfamiliar
+inventory and observatory tools, all fixed ordinary read tools, failures,
+truncation, scope rejection, containment and memory-hygiene checks. These fixtures
+inspect durable persistence and actual provider-bound messages; provider responses
+are scripted and do not establish live model quality. Source canaries must remain
+out of traces and logs. Full API, prompt-budget, replay, naming, composed checks
+and independent review remain required.
+
+The matching BMS change adds only an optional recent-message projection from
+existing metadata. Deploy both reviewed changes before live acceptance. In one
+conversation, request a read and then ask an indirect question about a detail
+omitted from its first answer; repeat with an unrelated tool and a failed read.
+Check that historical results are distinguished from fresh reads and failures
+from successful evidence. Old conversations cannot recover discarded receipts.

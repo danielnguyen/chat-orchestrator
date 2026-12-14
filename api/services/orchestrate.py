@@ -190,7 +190,13 @@ from services.profile_apply import (
     resolved_speaker_reference,
     speaker_label,
 )
-from services.prompt_assembly import PromptAssembly, assemble_prompt, calibration_guidance
+from services.prompt_assembly import (
+    PromptAssembly,
+    assemble_prompt,
+    calibration_guidance,
+    encode_tool_evidence,
+    valid_tool_evidence,
+)
 from services.prompt_assembly import restraint_trace as sanitize_restraint_trace
 from services.prompt_budget import (
     PromptBudgetContract,
@@ -1294,6 +1300,8 @@ def _retained_observed_metadata(
         if isinstance(content, str):
             estimated_chars += len(content)
             has_code_like_content = has_code_like_content or bool(CODE_LIKE_RE.search(content))
+        if valid_tool_evidence(item.get("tool_evidence")):
+            estimated_chars += len(item["tool_evidence"])
     for item in artifacts:
         snippet = item.get("snippet")
         if isinstance(snippet, str):
@@ -1586,6 +1594,11 @@ def _apply_persona_containment_result_boundary(
                 _record_omission(trace, reason)
             else:
                 # Attribution belongs only to admitted canonical history in this conversation.
+                if (output is retained_recent and kept["role"] == "assistant"
+                        and item.get("evidence_role") == "canonical"
+                        and item.get("conversation_id") == conversation_id
+                        and valid_tool_evidence(item.get("tool_evidence"))):
+                    kept["tool_evidence"] = item["tool_evidence"]
                 reference = item.get("speaker_profile_ref")
                 if (
                     output is retained_recent
@@ -3675,6 +3688,7 @@ async def _run_ordinary_reads(
     tools: list[dict[str, Any]], execute: Any, infer: Any, request_id: str,
     model_calls: list[dict[str, Any]], max_rounds: int, max_calls: int,
     max_inferences: int, input_budget: int, catalog: Any = None, model: str = "",
+    evidence: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     """Bounded provider-protocol loop. Action capabilities never enter this executor."""
     trace = {"round_count": 0, "call_count": 0, "discovery_count": 0,
@@ -3933,6 +3947,12 @@ async def _run_ordinary_reads(
                         sources.extend({"source_ref": ref} for ref in item.get("source_refs", []))
             history.append({"role": "tool", "tool_call_id": call["id"],
                             "content": json.dumps(result, ensure_ascii=True)})
+            if (evidence is not None and len(evidence) < 5 and name != DISCOVER_MCP_NAME
+                    and name in allowed and isinstance(result, dict)
+                    and not result.get("proposal_prepared")
+                    and (catalog is None or name not in catalog.names
+                         or catalog.get(name).effect == "read")):
+                evidence.append({"tool": name, "result": deepcopy(result)})
         allowed = {tool["function"]["name"] for tool in tools}
         final = (trace["round_count"] >= max_rounds or trace["call_count"] >= max_calls
                  or len(model_calls) >= max_inferences - 1)
@@ -11923,6 +11943,29 @@ async def orchestrate_chat(
                     reason="retained_context_unavailable",
                 )
             retrieval_dispatch_trace["bms_retrieval_call_issued"] = True
+            # Optional tool data is accepted only from this exact canonical history,
+            # even when the broader persona containment feature is disabled.
+            if isinstance(retrieval_bundle, dict):
+                evidence_envelope_valid = (
+                    retrieval_bundle.get("request_id") == request_id
+                    and retrieval_bundle.get("conversation_id") == conversation_id
+                )
+                evidence_bundle = retrieval_bundle.get("bundle")
+                if isinstance(evidence_bundle, dict):
+                    for collection in ("recent", "semantic"):
+                        evidence_items = evidence_bundle.get(collection)
+                        if not isinstance(evidence_items, list):
+                            continue
+                        for item in evidence_items:
+                            if isinstance(item, dict) and not (
+                                evidence_envelope_valid and collection == "recent"
+                                and item.get("owner_id") == payload["owner_id"]
+                                and item.get("conversation_id") == conversation_id
+                                and item.get("role") == "assistant"
+                                and item.get("evidence_role") == "canonical"
+                                and valid_tool_evidence(item.get("tool_evidence"))
+                            ):
+                                item.pop("tool_evidence", None)
             if (
                 not isinstance(retrieval_bundle, dict)
                 and mandatory_policy.containment_policy is None
@@ -13898,6 +13941,7 @@ async def orchestrate_chat(
         )
         read_tools = []
         read_sources = []
+        read_evidence: list[dict[str, Any]] = []
         # Only ordinary reads default to allowed for a validated absent BMS row.
         # Presence, ambient listening and memory permissions keep their own gates.
         permission_status = surface_permission["surface_permission_status"]
@@ -14491,6 +14535,7 @@ async def orchestrate_chat(
                 execute=execute_read, infer=infer_read, request_id=request_id,
                 model_calls=model_calls, max_rounds=read_max_rounds, max_calls=read_max_calls,
                 max_inferences=read_max_inferences, catalog=mcp_catalog, model=selected_model,
+                evidence=read_evidence,
                 input_budget=prompt.trace.get("prompt_budget", {}).get(
                     "effective_hard_input_budget", 8000,
                 ),
@@ -15422,6 +15467,9 @@ async def orchestrate_chat(
         )
 
         assistant_metadata = {"request_id": request_id, "selected_model": selected_model}
+        retained_tool_evidence = encode_tool_evidence(read_evidence)
+        if retained_tool_evidence:
+            assistant_metadata["tool_evidence"] = retained_tool_evidence
         speaker_ref = resolved_speaker_reference(profile, owner_id=payload["owner_id"])
         if speaker_ref is not None and selected_model != "not_called":
             assistant_metadata["speaker_profile_ref"] = speaker_ref

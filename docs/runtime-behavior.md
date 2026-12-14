@@ -1439,3 +1439,28 @@ retain normal model synthesis and source references; their truthful wording
 still depends on the provider following the supplied failure guidance. Canonical
 previews and uncertain-effect responses remain authoritative. No classifier,
 extra inference, retry, or increased context budget is introduced.
+
+## Tool evidence on conversation follow-ups
+
+Ordinary tool reads retain their projected results separately from the visible
+answer in canonical assistant-message metadata (`tool_evidence`). This applies
+to fixed personal-source, worksheet, notification and web reads and dynamically
+loaded MCP read tools. Discovery catalogs and write proposals are excluded;
+action confirmation and execution remain on their existing authority path.
+There is no additional inference or backend read. Each turn retains at most five
+results in 12,000 serialized characters, including explicit failures. Oversized
+results become marked excerpts with bounded source references.
+
+BMS returns this optional field only on recent canonical assistant messages.
+CO accepts it only for the exact request, owner and conversation, then applies
+existing containment, memory hygiene and prompt budgets. At most 12,000 evidence
+characters enter recent history, preferring newer records. Source data stays in
+assistant-history content with separate static guidance identifying it as
+historical, untrusted and potentially partial. It never grants action authority.
+Evidence travels with its message and is omitted if that message is filtered or
+removed for budget; source bodies are not added to diagnostic traces.
+
+The optional BMS projection is a rollout prerequisite. Old messages and older BMS
+versions remain readable without evidence; missing evidence does not establish
+that a tool was never called. Previously discarded results cannot be recovered
+by this change. Live follow-up answer quality still requires owner acceptance.

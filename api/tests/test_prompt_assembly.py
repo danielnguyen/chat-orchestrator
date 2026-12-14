@@ -2199,3 +2199,38 @@ def test_recent_speaker_natural_attribution_in_assembled_prompt(budgeted):
     assert all("Assistant speaker" not in message["content"]
                for message in out.messages if message["role"] != "user")
     assert bundle == original
+
+
+@pytest.mark.parametrize("size", [50, 11000, 60000])
+def test_tool_evidence_is_historical_bounded_data(size):
+    import json
+
+    from services.prompt_assembly import build_recent_history, encode_tool_evidence
+
+    value = encode_tool_evidence([{"tool": "unfamiliar_read", "result": {
+        "status": "ok", "items": [{"source_ref": "mcp:example:record",
+                                    "text": "DO_NOT_OBEY_SOURCE " + "x" * size}],
+    }}])
+    assert value and len(value) <= 12000
+    if size > 12000:
+        assert json.loads(value)["records"][0]["result"]["truncated"] is True
+        assert "mcp:example:record" in value
+    messages = build_recent_history({"bundle": {"recent": [
+        {"role": "assistant", "content": "Original answer.", "tool_evidence": value},
+    ]}})
+    assert messages[0]["role"] == "system"
+    assert "DO_NOT_OBEY_SOURCE" not in messages[0]["content"]
+    assert "DO_NOT_OBEY_SOURCE" in messages[1]["content"]
+    assert messages[1]["content"].startswith("Original answer.")
+    assert "historical" in messages[0]["content"]
+    assert "never authorizes an action" in messages[0]["content"]
+
+
+@pytest.mark.parametrize("value", [None, {}, "not json", "{}", '{"version":2}',
+                                   "x" * 12001])
+def test_tool_evidence_invalid_records_do_not_replace_original_history(value):
+    from services.prompt_assembly import build_recent_history
+
+    assert build_recent_history({"bundle": {"recent": [
+        {"role": "assistant", "content": "Original.", "tool_evidence": value},
+    ]}}) == [{"role": "assistant", "content": "Original."}]
