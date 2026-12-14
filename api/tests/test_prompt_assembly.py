@@ -2201,6 +2201,59 @@ def test_recent_speaker_natural_attribution_in_assembled_prompt(budgeted):
     assert bundle == original
 
 
+@pytest.mark.parametrize("budgeted", [False, True])
+@pytest.mark.parametrize("historical,active,prefix", [
+    ("owner:data:2", "owner:data:2", ""),
+    ("owner:data:1", "owner:data:2", ""),
+    ("owner:lab_analyst:1", "owner:lab_analyst:3", ""),
+    ("owner:star_trek_q:1", "owner:picard:1", "Q said:\n"),
+    ("owner:picard:1", "owner:star_trek_q:1", "Picard said:\n"),
+    ("other:data:2", "owner:data:2", "data said:\n"),
+    ("owner:star_trek_picard:1", "owner:picard:1", "Picard said:\n"),
+    ("owner:data:2", None, "data said:\n"),
+    ("owner:data:2", "owner:data:0", "data said:\n"),
+    ("owner:data:2", {"name": "data"}, "data said:\n"),
+    (None, "owner:data:2", ""),
+    ("owner:dev:1", "owner:data:2", ""),
+])
+def test_recent_history_attributes_only_other_resolved_speakers(
+    budgeted, historical, active, prefix,
+):
+    from copy import deepcopy
+
+    from services.prompt_assembly import encode_tool_evidence
+    from services.prompt_budget import PromptBudgetContract, ProviderAttempt
+
+    evidence = encode_tool_evidence([{"tool": "inventory", "result": {
+        "status": "ok", "items": [{"text": "blue bolts: 23"}],
+    }}])
+    bundle = {"bundle": {"recent": [
+        {"role": "assistant", "content": "24", "speaker_profile_ref": historical,
+         "tool_evidence": evidence},
+        {"role": "user", "content": "data said: is a literal quote."},
+        {"role": "assistant", "content": "data said:\nA previously saved quotation.",
+         "speaker_profile_ref": historical},
+    ]}}
+    original = deepcopy(bundle)
+    budget = PromptBudgetContract(
+        attempts=[ProviderAttempt("fixture", "local", 4096, "primary")],
+        output_token_reserve=128, context_safety_margin=64,
+    ) if budgeted else None
+    out = assemble_prompt(
+        profile={"prompt_overlay": "Answer the current question.",
+                 "effective_profile_ref": active},
+        retrieval_bundle=bundle,
+        current_messages=[{"role": "user", "content": "What did that result contain?"}],
+        prompt_budget_contract=budget,
+    )
+    assert {"role": "assistant", "content": prefix + "24"
+            + "\n\nRecorded tool evidence (historical JSON):\n" + evidence} in out.messages
+    assert {"role": "assistant", "content": prefix
+            + "data said:\nA previously saved quotation."} in out.messages
+    assert {"role": "user", "content": "data said: is a literal quote."} in out.messages
+    assert bundle == original
+
+
 @pytest.mark.parametrize("size", [50, 11000, 60000])
 def test_tool_evidence_is_historical_bounded_data(size):
     import json

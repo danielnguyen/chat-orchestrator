@@ -472,6 +472,15 @@ verify transport and prompt behavior, not actual-model recognition or a live BMS
 release. Attribution applies only to canonical recent history, not semantic or
 long-term memory, historical backfill, or trace joins.
 
+Recent history adds `Q said:` only when Q differs from the active resolved
+profile. Messages from the active speaker retain their original content without
+an added attribution. Speaker identity uses owner and profile name; a profile
+version or model change does not create a different speaker. Unknown active
+references retain the existing attribution. Display aliases alone do not make
+two profiles identical. Ordinary and budget-rebuilt prompts follow the same
+rule, and stored text, speaker metadata and tool evidence stay unchanged.
+Existing literal prefixes in stored replies are not removed.
+
 Owner-run live validation remains **pending** until reviewed CO and companion
 BMS releases are authorized and deployed. Using the established owner-approved
 local direct-API path from CO #248 (or the existing Telegram bot), retain the same

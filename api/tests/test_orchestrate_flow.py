@@ -46316,7 +46316,14 @@ def test_containment_projects_only_authorized_recent_speaker(reference, variant)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("expose_attribution", [True, False])
 @pytest.mark.parametrize("profile_source", ["requested", "surface_default", "global_default"])
-async def test_recent_speaker_wire_roundtrip(tmp_path, expose_attribution, profile_source):
+@pytest.mark.parametrize("speakers,other_prefixes", [
+    (["star_trek_q", "picard", "star_trek_q"], ["Q said:\n", "Picard said:\n"]),
+    (["data", "data", "data"], ["", ""]),
+    (["lab_analyst", "data", "lab_analyst"], ["lab_analyst said:\n", "data said:\n"]),
+])
+async def test_recent_speaker_wire_roundtrip(
+    tmp_path, expose_attribution, profile_source, speakers, other_prefixes,
+):
     """Exercise CO append/retrieve HTTP contracts against old and new BMS shapes."""
     saved = []
     profiles = {
@@ -46325,8 +46332,12 @@ async def test_recent_speaker_wire_roundtrip(tmp_path, expose_attribution, profi
                         "prompt_overlay": "You are Q."},
         "picard": {"profile_name": "picard", "effective_profile_ref": "owner:picard:1",
                    "prompt_overlay": "You are Picard."},
+        "data": {"profile_name": "data", "effective_profile_ref": "owner:data:1",
+                 "prompt_overlay": "You are Data."},
+        "lab_analyst": {"profile_name": "lab_analyst",
+                        "effective_profile_ref": "owner:lab_analyst:1",
+                        "prompt_overlay": "You are the lab analyst."},
     }
-    speakers = ["star_trek_q", "picard", "star_trek_q"]
     answers = ["The moon is made of imaginary marmalade.", "Q made that moon joke.",
                "Picard correctly credited me."]
     conversation_id = "00000000-0000-4000-8000-000000000255"
@@ -46357,7 +46368,7 @@ async def test_recent_speaker_wire_roundtrip(tmp_path, expose_attribution, profi
             if expose_attribution and reference:
                 item["speaker_profile_ref"] = reference
             if expose_attribution and message["role"] == "assistant" and index == 1:
-                assert item["speaker_profile_ref"] == "owner:star_trek_q:1"
+                assert item["speaker_profile_ref"] == f"owner:{speakers[0]}:1"
             recent.append(item)
         return httpx.Response(200, json={
             "request_id": body["request_id"], "conversation_id": conversation_id,
@@ -46421,14 +46432,18 @@ async def test_recent_speaker_wire_roundtrip(tmp_path, expose_attribution, profi
         assert len(provider.calls) == 3
         assert len(memory.profile_calls) == 3
         messages = provider.calls[1]["messages"]
-        prefix = "Q said:\n" if expose_attribution else ""
+        prefix = other_prefixes[0] if expose_attribution else ""
         assert {"role": "assistant", "content": prefix + answers[0]} in messages
-        assert {"role": "system", "content": "You are Picard."} in messages
-        assert {"role": "system", "content": "You are Q."} not in messages
+        assert {"role": "system", "content": profiles[speakers[1]]["prompt_overlay"]} in messages
+        if speakers[0] != speakers[1]:
+            assert {"role": "system", "content": profiles[speakers[0]]["prompt_overlay"]
+                    } not in messages
         later_messages = provider.calls[2]["messages"]
-        picard_prefix = "Picard said:\n" if expose_attribution else ""
-        assert {"role": "assistant", "content": picard_prefix + answers[1]} in later_messages
-        assert {"role": "system", "content": "You are Q."} in later_messages
+        other_prefix = other_prefixes[1] if expose_attribution else ""
+        assert {"role": "assistant", "content": other_prefix + answers[1]} in later_messages
+        assert {"role": "assistant", "content": answers[0]} in later_messages
+        assert {"role": "system", "content": profiles[speakers[2]]["prompt_overlay"]
+                } in later_messages
         for question in questions:
             assert {"role": "user", "content": question} in later_messages
         assert [m["content"] for m in saved if m["role"] == "user"] == questions

@@ -14,7 +14,7 @@ from services.privacy_context import (
     PRIVACY_SURFACE_CATEGORIES,
     PRIVACY_ZONES,
 )
-from services.profile_apply import speaker_label
+from services.profile_apply import same_speaker, speaker_label
 from services.prompt_budget import (
     PromptBudgetContract,
     PromptBudgetError,
@@ -240,7 +240,9 @@ def valid_tool_evidence(value: Any) -> bool:
         return False
 
 
-def build_recent_history(retrieval_bundle: dict[str, Any]) -> list[dict[str, str]]:
+def build_recent_history(
+    retrieval_bundle: dict[str, Any], *, active_speaker_ref: str | None = None,
+) -> list[dict[str, str]]:
     bundle = retrieval_bundle.get("bundle", {})
     messages: list[dict[str, str]] = []
 
@@ -267,7 +269,9 @@ def build_recent_history(retrieval_bundle: dict[str, Any]) -> list[dict[str, str
         role = item.get("role")
         content = item.get("content", "")
         if role in VALID_ROLES and content:
-            label = speaker_label(item.get("speaker_profile_ref")) if role == "assistant" else None
+            reference = item.get("speaker_profile_ref")
+            label = (speaker_label(reference) if role == "assistant"
+                     and not same_speaker(reference, active_speaker_ref) else None)
             attribution = f"{label} said:\n" if label else ""
             evidence = retained_evidence.get(index)
             suffix = ("\n\nRecorded tool evidence (historical JSON):\n" + evidence
@@ -500,6 +504,7 @@ def _apply_prompt_budget(
     contract: PromptBudgetContract,
     base_layers: list[dict[str, Any]],
     profile_messages: list[dict[str, str]],
+    active_speaker_ref: str | None,
     calibration_messages: list[dict[str, str]],
     style_messages: list[dict[str, str]],
     response_shape_messages: list[dict[str, str]],
@@ -629,7 +634,9 @@ def _apply_prompt_budget(
                     build_retrieval_messages(working_retrieval),
                     {"snippets": retrieval_snippet_trace(working_retrieval)},
                 ),
-                ("recent_history", build_recent_history(working_retrieval), {}),
+                ("recent_history", build_recent_history(
+                    working_retrieval, active_speaker_ref=active_speaker_ref,
+                ), {}),
                 ("current_messages", [*request_history, *current_turn], {}),
             ]
         )
@@ -2010,7 +2017,10 @@ def assemble_prompt(
         )
     )
 
-    recent_history = build_recent_history(retrieval_bundle)
+    active_speaker_ref = profile.get("effective_profile_ref")
+    recent_history = build_recent_history(
+        retrieval_bundle, active_speaker_ref=active_speaker_ref,
+    )
     messages.extend(recent_history)
     layers.append(_layer_trace("recent_history", recent_history))
 
@@ -2025,6 +2035,7 @@ def assemble_prompt(
                 contract=prompt_budget_contract,
                 base_layers=layers,
                 profile_messages=profile_messages,
+                active_speaker_ref=active_speaker_ref,
                 calibration_messages=calibration_messages,
                 style_messages=style_messages,
                 response_shape_messages=response_shape_messages,
