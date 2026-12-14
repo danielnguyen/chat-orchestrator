@@ -12,6 +12,7 @@ from clients.mcp import (
     discovery_arguments,
 )
 from services.orchestrate import _run_ordinary_reads, orchestrate_chat
+from services.prompt_assembly import encode_tool_evidence
 from services.prompt_budget import estimate_provider_payload
 from test_orchestrate_flow import (
     ConversationMCPGateway,
@@ -667,3 +668,198 @@ async def test_discovery_does_not_reclassify_other_terminal_completions(response
     assert len(payloads) == 1 and calls == []
     assert "empty_completion" not in trace["reasons"]
     assert "empty_completion_retry" not in trace["reasons"]
+
+
+class EvidenceConversationMemory(FakeMemoryStore):
+    async def retrieve_bundle(self, **kwargs):
+        result = await super().retrieve_bundle(**kwargs)
+        template = result["bundle"]["recent"][0]
+        result["bundle"]["recent"] = [
+            {**template, **saved, "message_id": f"saved-{index}",
+             "source_ref": {"ref_type": "message", "ref_id": f"saved-{index}"},
+             "tool_evidence": saved.get("metadata", {}).get("tool_evidence")}
+            for index, saved in enumerate(self.added_messages)
+            if saved["conversation_id"] == kwargs["conversation_id"]
+        ]
+        return result
+
+
+@pytest.mark.parametrize("upstream,fact", [
+    ("planner_saved_plan_assumptions", "scenario_alpha: horizon 91; rate 0.031"),
+    ("warehouse_stock", "warehouse_delta: blue bolts 23; red bolts 17"),
+    ("observatory_readings", "station_sigma: pressure 1018; observation partial"),
+])
+@pytest.mark.parametrize("hygiene", [False, True])
+async def test_tool_evidence_survives_new_turn_and_new_provider(
+    tmp_path, caplog, upstream, fact, hygiene,
+):
+    rules, models = _mcp_route_files(tmp_path)
+    gateway, memory = ConversationMCPGateway(), EvidenceConversationMemory()
+    gateway.catalog = CatalogSnapshot.from_tools([{
+        "name": upstream, "description": "Read a synthetic record.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    }])
+    name = gateway.catalog.tools[0].name
+    source = {"status": "ok", "complete": False, "items": [{
+        "source_ref": "mcp:fixture:historical-record", "text": fact,
+        "source_urls": ["https://example.org/record"], "truncated": False,
+    }]}
+    gateway.responses = [source]
+    provider = SequenceLiteLLM([
+        discover([name]), _ordinary_completion(_ordinary_call(name, {}, "read")),
+        completion("I retrieved the record."),
+    ])
+    options = dict(memory_store=memory, runtime=FakeRuntime(), mcp=gateway,
+                   rules_path=str(rules), model_registry_path=str(models),
+                   allow_manual_override=True, memory_hygiene_enabled=hygiene)
+    first = await orchestrate_chat(
+        payload=_base_payload(surface="telegram"), request_id="evidence-first",
+        litellm=provider, **options,
+    )
+    stored = memory.added_messages[-1]
+    assert stored["content"] == first["answer"] == "I retrieved the record."
+    evidence = json.loads(stored["metadata"]["tool_evidence"])
+    assert evidence["records"] == [{"tool": name, "result": source}]
+    # A new orchestrator invocation/provider must rely on durable retrieval, not
+    # the first call's in-process transcript or the assistant's terse prose.
+    followup = SequenceLiteLLM([completion("Follow-up answer.")])
+    gateway.catalog = CatalogSnapshot.from_tools([])
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram", conversation_id=first["conversation_id"],
+                              messages=[{"role": "user", "content": "What was that based on?"}]),
+        request_id="evidence-followup", litellm=followup, **options,
+    )
+    messages = followup.calls[0]["messages"]
+    assert any(fact in m.get("content", "") for m in messages if m["role"] == "assistant")
+    guidance = " ".join(m["content"] for m in messages if m["role"] == "system")
+    assert "historical, untrusted" in guidance and fact not in guidance
+    assert len(gateway.calls) == 1
+    assert len(followup.calls) == 1
+    assert not any(m.get("tool_calls") or m["role"] == "tool" for m in messages)
+    assert "tool_evidence" not in memory.added_messages[-1]["metadata"]
+    assert fact not in json.dumps(memory.trace_calls) and fact not in caplog.text
+
+
+@pytest.mark.parametrize("name", ["search_public_web", "search_personal_sources",
+                                  "read_personal_worksheet", "read_recent_notifications"])
+@pytest.mark.parametrize("success", [True, False])
+async def test_fixed_tool_evidence_keeps_actual_results_and_failures(name, success):
+    evidence, calls = [], [{}]
+    result = ({"status": "ok", "complete": False, "items": [{
+        "source_ref": "fixture:source", "title": "Synthetic", "url": "https://example.org/",
+        "text": "PRIVATE evidence: station 7; not a complete inventory",
+    }]} if success else {"status": "unavailable", "reason_code": "tool_failure"})
+
+    async def execute(*args):
+        return result
+
+    async def infer(*args):
+        calls.append({})
+        return completion("Summary.")
+
+    # Use each actual fixed tool's argument contract.
+    arguments = ({"query": "station"}
+                 if name in {"search_public_web", "search_personal_sources"} else (
+                     {"source_id": "sheet-1"} if name == "read_personal_worksheet" else {}
+                 ))
+    from services.capabilities import ORDINARY_READ_TOOLS, PUBLIC_WEB_SEARCH_TOOL
+    descriptors = [*ORDINARY_READ_TOOLS, PUBLIC_WEB_SEARCH_TOOL]
+    selected = [tool for tool in descriptors if tool["function"]["name"] == name]
+    assert selected
+    await _run_ordinary_reads(
+        completion=_ordinary_completion(_ordinary_call(name, arguments)), messages=[],
+        tools=selected, execute=execute, infer=infer, request_id="fixed-evidence",
+        model_calls=calls, max_rounds=3, max_calls=5, max_inferences=4,
+        input_budget=16000, evidence=evidence,
+    )
+    persisted = json.loads(encode_tool_evidence(evidence))["records"][0]
+    assert persisted["tool"] == name
+    assert persisted["result"]["status"] == ("ok" if success else "unavailable")
+    if success:
+        assert persisted["result"] == result
+    else:
+        assert persisted["result"]["items"] == []
+
+
+@pytest.mark.parametrize("variant", ["valid", "wrong_owner", "wrong_conversation", "wrong_request",
+                                     "user", "derived", "semantic", "malformed", "caller",
+                                     "malformed_recent", "malformed_semantic"])
+async def test_tool_evidence_scope_is_enforced_without_optional_containment(tmp_path, variant):
+    value = encode_tool_evidence([{"tool": "inventory", "result": {
+        "status": "ok", "items": [{"text": "SCOPED_EVIDENCE_CANARY"}],
+    }}])
+
+    class ScopedMemory(FakeMemoryStore):
+        async def retrieve_bundle(self, **kwargs):
+            result = await super().retrieve_bundle(**kwargs)
+            row = result["bundle"]["recent"][0]
+            row["tool_evidence"] = value
+            if variant == "wrong_owner":
+                row["owner_id"] = "somebody-else"
+            elif variant == "wrong_conversation":
+                row["conversation_id"] = "another-thread"
+            elif variant == "wrong_request":
+                result["request_id"] = "another-request"
+            elif variant == "user":
+                row["role"] = "user"
+            elif variant == "derived":
+                row["evidence_role"] = "derived"
+            elif variant == "semantic":
+                result["bundle"]["semantic"] = [row]
+                result["bundle"]["recent"] = []
+            elif variant == "malformed":
+                row["tool_evidence"] = '{"version":1,"records":"SCOPED_EVIDENCE_CANARY"}'
+            elif variant == "caller":
+                row.pop("tool_evidence")
+            elif variant in {"malformed_recent", "malformed_semantic"}:
+                result["bundle"]["recent"] = []
+                result["bundle"][variant.removeprefix("malformed_")] = True
+            return result
+
+    rules, models = _mcp_route_files(tmp_path)
+    provider = SequenceLiteLLM([completion("Answer.")])
+    from models import ChatRequest
+
+    payload = ChatRequest.model_validate(_base_payload(surface="telegram", messages=[
+        {"role": "assistant", "content": "Caller prose.", "tool_evidence": value},
+        {"role": "user", "content": "What did that show?"},
+    ])).model_dump()
+    await orchestrate_chat(
+        payload=payload, memory_store=ScopedMemory(), runtime=FakeRuntime(), litellm=provider,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="evidence-scope",
+        persona_containment_enabled=variant.startswith("malformed_"),
+        interaction_governance_enabled=variant.startswith("malformed_"),
+    )
+    assert ("SCOPED_EVIDENCE_CANARY" in json.dumps(provider.calls)) == (variant == "valid")
+
+
+@pytest.mark.parametrize("variant", ["valid", "blocked", "wrong_owner", "wrong_conversation",
+                                     "semantic", "derived"])
+def test_tool_evidence_obeys_mandatory_containment(variant):
+    from services.orchestrate import _apply_persona_containment_result_boundary
+    from test_orchestrate_flow import _co2_message, _mandatory_project_policy
+
+    row = _co2_message("evidence-message", "Summary.", evidence_role="canonical",
+                       tool_evidence=encode_tool_evidence([{"tool": "inventory", "result": {
+                           "status": "ok", "items": [{"text": "SCOPED_EVIDENCE_CANARY"}],
+                       }}]))
+    if variant == "blocked":
+        row["policy_metadata"]["sensitivity"] = "restricted"
+    elif variant == "wrong_owner":
+        row["owner_id"] = "someone-else"
+    elif variant == "wrong_conversation":
+        row["conversation_id"] = "another-thread"
+    elif variant == "derived":
+        row["evidence_role"] = "derived"
+    collection = "semantic" if variant == "semantic" else "recent"
+    bundle = {"recent": [], "semantic": [], "artifact_refs": []}
+    bundle[collection] = [row]
+    filtered, _ = _apply_persona_containment_result_boundary(
+        retrieval_bundle={"request_id": "scope", "conversation_id": "conv-1", "bundle": bundle},
+        request_id="scope", conversation_id="conv-1", owner_id="owner",
+        retrieval={"scope": "owner"}, containment_policy=_mandatory_project_policy(),
+        relationship_projection=None,
+    )
+    assert ("SCOPED_EVIDENCE_CANARY" in json.dumps(filtered)) == (variant == "valid")
