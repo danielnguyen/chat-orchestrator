@@ -148,13 +148,13 @@ async def test_litellm_chat_ordinary_payload_is_unchanged_without_optional_field
 
 
 @pytest.mark.asyncio
-async def test_litellm_chat_supports_strict_bounded_classifier_request(monkeypatch):
+async def test_litellm_chat_omits_reasoning_for_proxy_defaults(monkeypatch):
     client = LiteLLMClient("http://provider.local", timeout_ms=30000)
     captured = {}
     response_format = {
         "type": "json_schema",
         "json_schema": {
-            "name": "intent",
+            "name": "evidence_source_interpretation",
             "strict": True,
             "schema": {"type": "object", "additionalProperties": False},
         },
@@ -170,28 +170,26 @@ async def test_litellm_chat_supports_strict_bounded_classifier_request(monkeypat
 
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
     await client.chat(
-        request_id="classifier-request",
-        model="gpt-5-mini",
+        request_id="helper-request",
+        model="chat_voice_openai",
         messages=[{"role": "user", "content": "Where did that come from?"}],
         response_format=response_format,
         max_completion_tokens=512,
-        reasoning_effort="minimal",
         timeout_ms=3000,
     )
 
     assert captured == {
         "json": {
-            "model": "gpt-5-mini",
+            "model": "chat_voice_openai",
             "messages": [
                 {"role": "user", "content": "Where did that come from?"}
             ],
             "response_format": response_format,
             "max_completion_tokens": 512,
-            "reasoning_effort": "minimal",
         },
         "headers": {
             "Content-Type": "application/json",
-            "X-Request-ID": "classifier-request",
+            "X-Request-ID": "helper-request",
         },
         "timeout": 3.0,
     }

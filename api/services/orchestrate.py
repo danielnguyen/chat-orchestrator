@@ -299,11 +299,9 @@ _RETIREMENT_POLICY_UNAVAILABLE = (
 )
 _EVIDENCE_INTERPRETER_ROUTE = "evidence_interpreter"
 _EVIDENCE_INTERPRETER_MAX_COMPLETION_TOKENS = 512
-_EVIDENCE_INTERPRETER_REASONING_EFFORT = "medium"
 _DIAGNOSTIC_ADVISORY_ROUTE = "diagnostic_advisory"
 _EVIDENCE_REASONING_ROUTE = "evidence_reasoning"
 _EVIDENCE_REASONING_MAX_COMPLETION_TOKENS = 2048
-_EVIDENCE_REASONING_REASONING_EFFORT = "medium"
 _MULTI_ITEM_REASONING_TEXT_LIMIT = 4000
 _SINGLE_ITEM_REASONING_TEXT_LIMIT = 12000
 _MAX_REASONING_EVIDENCE_ITEMS = 8
@@ -330,7 +328,6 @@ _PROVENANCE_SUPPORT_LIMITATIONS = {
     "material_exclusion",
 }
 _DIAGNOSTIC_ADVISORY_MAX_COMPLETION_TOKENS = 512
-_DIAGNOSTIC_ADVISORY_REASONING_EFFORT = "minimal"
 _DIAGNOSTIC_ADVISORY_TIMEOUT_MS = 5000
 _EVIDENCE_LOGGER = logging.getLogger("uvicorn.error.chat_orchestrator.evidence")
 _STRUCTURAL_PROVIDER_ERROR_PARAMS = {
@@ -7653,7 +7650,7 @@ async def _interpret_evidence_request(
     _EVIDENCE_LOGGER.info(
         "semantic_interpreter_started event=semantic_interpreter_started "
         "component=chat-orchestrator request_id=%s logical_route=%s model=%s "
-        "provider=%s timeout_ms=%s max_completion_tokens=%s reasoning_effort=%s "
+        "provider=%s timeout_ms=%s max_completion_tokens=%s "
         "schema=%s",
         request_id,
         _EVIDENCE_INTERPRETER_ROUTE,
@@ -7661,7 +7658,6 @@ async def _interpret_evidence_request(
         route["provider"],
         timeout_ms,
         _EVIDENCE_INTERPRETER_MAX_COMPLETION_TOKENS,
-        _EVIDENCE_INTERPRETER_REASONING_EFFORT,
         schema_name,
     )
     try:
@@ -7671,7 +7667,6 @@ async def _interpret_evidence_request(
             messages=messages,
             response_format=response_format,
             max_completion_tokens=_EVIDENCE_INTERPRETER_MAX_COMPLETION_TOKENS,
-            reasoning_effort=_EVIDENCE_INTERPRETER_REASONING_EFFORT,
             timeout_ms=timeout_ms,
         )
     except httpx.TimeoutException as exc:
@@ -7841,7 +7836,6 @@ async def _diagnose_process_failure(
                 tools=[],
                 response_format=diagnostic_advisory_response_format(),
                 max_completion_tokens=_DIAGNOSTIC_ADVISORY_MAX_COMPLETION_TOKENS,
-                reasoning_effort=_DIAGNOSTIC_ADVISORY_REASONING_EFFORT,
                 timeout_ms=_DIAGNOSTIC_ADVISORY_TIMEOUT_MS,
             )
         except httpx.TimeoutException:
@@ -8721,7 +8715,6 @@ async def _run_general_evidence_reasoning(
             tools=[],
             response_format=evidence_reasoning_response_format(),
             max_completion_tokens=_EVIDENCE_REASONING_MAX_COMPLETION_TOKENS,
-            reasoning_effort=_EVIDENCE_REASONING_REASONING_EFFORT,
             timeout_ms=timeout_ms,
         )
     except Exception:
@@ -10198,7 +10191,6 @@ async def orchestrate_chat(
     general_evidence_reasoning_presentation_enabled: bool | None = None,
     general_evidence_reasoning_timeout_ms: int | None = None,
     history_followup_enabled: bool = False,
-    intent_classifier_timeout_ms: int = 3000,
     evidence_interpreter_timeout_ms: int = 5000,
     response_action_mode: str = "shadow",
     interrupt_policy_mode: str = "off",

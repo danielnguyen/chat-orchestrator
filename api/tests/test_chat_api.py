@@ -71,31 +71,20 @@ async def test_composed_scene_fixture_rejects_malformed_configuration(policies):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_primary", [False, True])
-@pytest.mark.parametrize("reasoning_effort", ["minimal", "low", None])
-async def test_composed_classifier_records_request_settings(fail_primary, reasoning_effort):
+@pytest.mark.parametrize("reasoning_effort", ["medium", None])
+async def test_composed_helper_records_request_settings(fail_primary, reasoning_effort):
+    from services.evidence_acquisition import diagnostic_advisory_response_format
     from tools import composed_provider_stub as stub
 
-    request_id = "classifier-request"
+    request_id = "helper-request"
     body = {
-        "model": "gpt-5-mini",
+        "model": "chat_voice_openai",
         "messages": [
-            {"role": "system", "content": "Classify the current turn."},
+            {"role": "system", "content": "Return a bounded diagnostic."},
             {"role": "user", "content": "Which records did you check?"},
         ],
         "max_completion_tokens": 512,
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "history_followup_classification",
-                "strict": True,
-                "schema": {
-                    "additionalProperties": False,
-                    "required": [
-                        "intent", "confidence", "target_mode", "new_verification_requested",
-                    ],
-                },
-            },
-        },
+        "response_format": diagnostic_advisory_response_format(),
     }
     if reasoning_effort is not None:
         body["reasoning_effort"] = reasoning_effort
@@ -123,7 +112,7 @@ async def test_composed_classifier_records_request_settings(fail_primary, reason
             assert record["message_count"] == 2
             assert record["normalized_messages"] == body["messages"]
             assert record["response_format_type"] == "json_schema"
-            assert record["response_schema_name"] == "history_followup_classification"
+            assert record["response_schema_name"] == "process_failure_diagnostic_advisory"
             assert record["response_schema_strict"] is True
             assert record["response_schema_additional_properties"] is False
             assert record["response_schema_required"] == (
@@ -928,7 +917,7 @@ async def test_chat_endpoint_preserves_request_level_external_context_contract(
 
 
 @pytest.mark.asyncio
-async def test_chat_endpoint_passes_independent_classifier_timeouts(monkeypatch):
+async def test_chat_endpoint_passes_interpreter_timeout_and_ignores_retired_setting(monkeypatch):
     monkeypatch.setenv("INTENT_CLASSIFIER_TIMEOUT_MS", "1111")
     monkeypatch.setenv("EVIDENCE_INTERPRETER_TIMEOUT_MS", "4321")
     main = _load_main(monkeypatch)
@@ -960,16 +949,15 @@ async def test_chat_endpoint_passes_independent_classifier_timeouts(monkeypatch)
         )
 
     assert response.status_code == 200
-    assert main.settings.intent_classifier_timeout_ms == 1111
+    assert not hasattr(main.settings, "intent_classifier_timeout_ms")
     assert main.settings.evidence_interpreter_timeout_ms == 4321
-    assert captured_kwargs[0]["intent_classifier_timeout_ms"] == 1111
+    assert "intent_classifier_timeout_ms" not in captured_kwargs[0]
     assert captured_kwargs[0]["evidence_interpreter_timeout_ms"] == 4321
 
 
-def test_classifier_timeout_defaults_are_independent(monkeypatch):
+def test_evidence_interpreter_timeout_default(monkeypatch):
     main = _load_main(monkeypatch)
 
-    assert main.settings.intent_classifier_timeout_ms == 3000
     assert main.settings.evidence_interpreter_timeout_ms == 5000
 
 

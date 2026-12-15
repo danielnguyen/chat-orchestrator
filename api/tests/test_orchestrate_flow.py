@@ -2262,6 +2262,62 @@ class SequenceLiteLLM(FakeLiteLLM):
         return result
 
 
+@pytest.fixture(params=[
+    {"model": "openai/responses/gpt-6-luna", "reasoning_effort": "medium", "store": False},
+    {"model": "replacement-backend", "reasoning_effort": "low", "store": False},
+], ids=["luna-config", "replacement-config"])
+def helper_wire(monkeypatch, request):
+    """Run existing orchestration cases through the real client, with a proxy fixture.
+
+    This proves CO wire compatibility and configuration ownership, not live inference
+    or the proxy's provider-specific Responses translation.
+    """
+    from clients.litellm import LiteLLMClient
+
+    original_chat = SequenceLiteLLM.chat
+    original_client = httpx.AsyncClient
+    profile = request.param
+    captured = []
+    schemas = {
+        "evidence_source_interpretation": 512,
+        "process_failure_diagnostic_advisory": 512,
+        "general_evidence_reasoning_proposal": 2048,
+    }
+
+    async def wire_chat(self, **kwargs):
+        async def proxy_fixture(http_request):
+            body = json.loads(http_request.content)
+            schema = body.get("response_format", {}).get("json_schema", {})
+            if schema.get("name") in schemas:
+                captured.append(body)
+                assert http_request.url.path == "/v1/chat/completions"
+                assert body["model"] == "chat_voice_openai"
+                assert "reasoning_effort" not in body
+                assert "store" not in body
+                assert body["max_completion_tokens"] == schemas[schema["name"]]
+                assert schema["strict"] is True
+                assert "tools" not in body
+                # A proxy merges alias defaults with per-request options. A helper
+                # override would overwrite these defaults and fail this assertion.
+                effective = {**profile, **{k: v for k, v in body.items() if k != "model"}}
+                assert effective["model"] == profile["model"]
+                assert effective["reasoning_effort"] == profile["reasoning_effort"]
+                assert effective["store"] is False
+            result = await original_chat(self, **kwargs)
+            return httpx.Response(200, json=result)
+
+        def client_with_transport(**options):
+            return original_client(transport=httpx.MockTransport(proxy_fixture), **options)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(httpx, "AsyncClient", client_with_transport)
+            return await LiteLLMClient("http://proxy.fixture").chat(**kwargs)
+
+    monkeypatch.setattr(SequenceLiteLLM, "chat", wire_chat)
+    yield captured
+    assert captured
+
+
 class FailingLiteLLM(FakeLiteLLM):
     async def chat(self, **kwargs):
         self.calls.append(kwargs)
@@ -14502,7 +14558,7 @@ def _write_evidence_interpreter_route_files(tmp_path):
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_interpreter:\n"
-        + "    model: gpt-5.6-sol\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -14519,19 +14575,19 @@ def _write_diagnostic_route_files(
     routes = (
         "logical_routes:\n"
         "  diagnostic_advisory:\n"
-        "    model: gpt-5-mini\n"
+        "    model: chat_voice_openai\n"
         "    provider: cloud\n"
     )
     if include_interpreter:
         routes += (
             "  evidence_interpreter:\n"
-            "    model: gpt-5-mini\n"
+            "    model: chat_voice_openai\n"
             "    provider: local\n"
         )
     if include_reasoning:
         routes += (
             "  evidence_reasoning:\n"
-            "    model: gpt-5.6-sol\n"
+            "    model: chat_voice_openai\n"
             "    provider: cloud\n"
         )
     models.write_text(models.read_text(encoding="utf-8") + routes, encoding="utf-8")
@@ -15640,7 +15696,7 @@ async def _run_hybrid_comparison_case(
             models.read_text(encoding="utf-8")
             + "logical_routes:\n"
             + "  evidence_reasoning:\n"
-            + "    model: gpt-5-mini\n"
+            + "    model: chat_voice_openai\n"
             + "    provider: cloud\n",
             encoding="utf-8",
         )
@@ -15782,7 +15838,7 @@ async def _run_targeted_cross_source_case(
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_reasoning:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -16216,7 +16272,7 @@ async def _run_bounded_exhaustive_case(
             models.read_text(encoding="utf-8")
             + "logical_routes:\n"
             + "  evidence_reasoning:\n"
-            + "    model: gpt-5-mini\n"
+            + "    model: chat_voice_openai\n"
             + "    provider: cloud\n",
             encoding="utf-8",
         )
@@ -17936,7 +17992,7 @@ async def test_general_evidence_reasoning_activation_across_semantic_cases(
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_reasoning:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -18985,7 +19041,7 @@ async def test_general_evidence_reasoning_combines_structured_and_prose_with_con
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_reasoning:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -19290,6 +19346,7 @@ def test_prompt_trace_retains_only_structural_reasoning_continuation_status():
 )
 async def test_general_evidence_reasoning_failure_blocks_legacy_terminal_path(
     tmp_path,
+    helper_wire,
     shadow_completion,
     expected_failure_code,
     expected_failure_detail_code,
@@ -19300,7 +19357,7 @@ async def test_general_evidence_reasoning_failure_blocks_legacy_terminal_path(
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_reasoning:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -19423,7 +19480,7 @@ async def test_general_evidence_reasoning_cannot_override_consequence_authority(
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_reasoning:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -19544,7 +19601,7 @@ async def test_general_evidence_reasoning_passes_claim_sensitive_completeness_to
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_reasoning:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -22401,6 +22458,7 @@ def _neutral_diagnostic_source_response():
 @pytest.mark.asyncio
 async def test_step13_dsa_failure_uses_one_bounded_advisory_and_no_answer_provider(
     tmp_path,
+    helper_wire,
 ):
     rules, models = _write_diagnostic_route_files(tmp_path, include_interpreter=True)
     memory_store = FakeMemoryStore()
@@ -22447,8 +22505,8 @@ async def test_step13_dsa_failure_uses_one_bounded_advisory_and_no_answer_provid
     diagnostic_call = litellm.calls[1]
     assert diagnostic_call["tools"] == []
     assert diagnostic_call["response_format"]["type"] == "json_schema"
-    assert diagnostic_call["model"] == "gpt-5-mini"
-    assert diagnostic_call["reasoning_effort"] == "minimal"
+    assert diagnostic_call["model"] == "chat_voice_openai"
+    assert "reasoning_effort" not in diagnostic_call
     assert len(dsa.calls) == 1
     diagnostic_input = json.dumps(diagnostic_call["messages"], sort_keys=True)
     assert "fact_1" in diagnostic_input
@@ -22502,12 +22560,14 @@ async def test_step13_dsa_failure_uses_one_bounded_advisory_and_no_answer_provid
     "completion",
     [
         _provider_completion("{"),
+        _provider_completion(""),
         RuntimeError("PRIVATE DIAGNOSTIC PROVIDER FAILURE"),
     ],
-    ids=["malformed", "provider-failure"],
+    ids=["malformed", "empty", "provider-failure"],
 )
 async def test_step13_diagnostic_failure_renders_facts_without_retry_or_fallback(
     tmp_path,
+    helper_wire,
     completion,
 ):
     rules, models = _write_diagnostic_route_files(tmp_path, include_interpreter=True)
@@ -23539,7 +23599,7 @@ async def test_evidence_interpreter_http_error_logs_bounded_structural_detail(
     assert "provider_error_param=response_format" in logs
     assert "provider_error_code=invalid_schema" in logs
     assert "max_completion_tokens=512" in logs
-    assert "reasoning_effort=medium" in logs
+    assert "reasoning_effort=" not in logs
     assert "Invalid schema for response_format" in logs
     assert "uniqueItems" in logs
     assert next(
@@ -23586,6 +23646,7 @@ async def test_evidence_interpreter_http_error_logs_bounded_structural_detail(
 )
 async def test_evidence_interpreter_dependency_failures_are_classified_privately(
     tmp_path,
+    helper_wire,
     caplog,
     failure,
     failure_class,
@@ -23713,11 +23774,11 @@ async def test_evidence_interpreter_success_logs_only_structural_result(
     assert "event=semantic_interpreter_completed" in logs
     assert "request_id=rid-evidence-operator-diagnostics" in logs
     assert "logical_route=evidence_interpreter" in logs
-    assert "model=gpt-5.6-sol" in logs
+    assert "model=chat_voice_openai" in logs
     assert "provider=cloud" in logs
     assert "timeout_ms=5000" in logs
     assert "max_completion_tokens=512" in logs
-    assert "reasoning_effort=medium" in logs
+    assert "reasoning_effort=" not in logs
     assert "interpretation_status=resolved" in logs
     assert "operation_hint=aggregate" in logs
     assert "candidate_count=1" in logs
@@ -23731,10 +23792,10 @@ async def test_evidence_interpreter_success_logs_only_structural_result(
     assert "PRIVATE_" not in logs
     assert "aggregate_function" not in logs
     assert "median" not in logs
-    assert litellm.calls[0]["model"] == "gpt-5.6-sol"
+    assert litellm.calls[0]["model"] == "chat_voice_openai"
     assert litellm.calls[0]["timeout_ms"] == 5000
     assert litellm.calls[0]["max_completion_tokens"] == 512
-    assert litellm.calls[0]["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in litellm.calls[0]
     response_format = litellm.calls[0]["response_format"]
     assert response_format["type"] == "json_schema"
     assert response_format["json_schema"]["name"] == (
@@ -23866,7 +23927,7 @@ async def test_ordinary_chat_uses_semantic_no_match_then_existing_provider_path(
     assert len(litellm.calls) == 2
     assert litellm.calls[0]["timeout_ms"] == 5000
     assert litellm.calls[0]["max_completion_tokens"] == 512
-    assert litellm.calls[0]["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in litellm.calls[0]
     assert dsa.list_calls == [{}]
     assert dsa.calls == []
     assert runtime.evidence_plan_calls == []
@@ -24479,10 +24540,10 @@ async def test_ambiguous_comparison_probe_reaches_governed_reasoning(tmp_path):
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_interpreter:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n"
         + "  evidence_reasoning:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -24607,10 +24668,10 @@ async def test_matched_non_targeted_refinement_reaches_probe_and_reasoning(tmp_p
         models.read_text(encoding="utf-8")
         + "logical_routes:\n"
         + "  evidence_interpreter:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n"
         + "  evidence_reasoning:\n"
-        + "    model: gpt-5-mini\n"
+        + "    model: chat_voice_openai\n"
         + "    provider: cloud\n",
         encoding="utf-8",
     )
@@ -25447,6 +25508,7 @@ async def test_step13_invalid_value_advisory_uses_count_without_normalizing_valu
 @pytest.mark.asyncio
 async def test_structured_representation_failure_reaches_qualified_shadow_reasoning(
     tmp_path,
+    helper_wire,
 ):
     response = _aggregate_structured_response()
     structured = response["results"][0]["structured_data"]
@@ -25515,6 +25577,11 @@ async def test_structured_representation_failure_reaches_qualified_shadow_reason
     assert 'Median for "Reading"' not in out["answer"]
     assert out.get("pending_action") is None
     assert len(litellm.calls) == 3
+    assert {call["response_format"]["json_schema"]["name"] for call in helper_wire} == {
+        "evidence_source_interpretation",
+        "process_failure_diagnostic_advisory",
+        "general_evidence_reasoning_proposal",
+    }
     reasoning_calls = [
         call
         for call in litellm.calls
@@ -25524,8 +25591,8 @@ async def test_structured_representation_failure_reaches_qualified_shadow_reason
         == "general_evidence_reasoning_proposal"
     ]
     assert len(reasoning_calls) == 1
-    assert reasoning_calls[0]["model"] == "gpt-5.6-sol"
-    assert reasoning_calls[0]["reasoning_effort"] == "medium"
+    assert reasoning_calls[0]["model"] == "chat_voice_openai"
+    assert "reasoning_effort" not in reasoning_calls[0]
     assert reasoning_calls[0]["max_completion_tokens"] == 2048
     assert reasoning_calls[0]["timeout_ms"] == 5000
     assert reasoning_calls[0]["tools"] == []
@@ -26769,7 +26836,7 @@ async def _run_advisory_evidence_case(
             models.read_text(encoding="utf-8")
             + "logical_routes:\n"
             + "  evidence_reasoning:\n"
-            + "    model: gpt-5-mini\n"
+            + "    model: chat_voice_openai\n"
             + "    provider: cloud\n",
             encoding="utf-8",
         )
@@ -36716,8 +36783,6 @@ async def test_orchestrate_malformed_required_bundle_still_fails(tmp_path):
 def _write_history_route_files(
     tmp_path,
     *,
-    model="gpt-5-mini",
-    provider="cloud",
     include_evidence_interpreter=False,
 ):
     rules, models = _write_default_route_files(tmp_path)
@@ -36728,12 +36793,9 @@ def _write_history_route_files(
         "    structured_output: json_schema\n"
         "    max_context_tokens: 128000\n"
         "logical_routes:\n"
-        "  intent_classifier:\n"
-        f"    model: {model}\n"
-        f"    provider: {provider}\n"
         + (
             "  evidence_interpreter:\n"
-            "    model: gpt-5-mini\n"
+            "    model: chat_voice_openai\n"
             "    provider: cloud\n"
             if include_evidence_interpreter
             else ""
@@ -37310,20 +37372,15 @@ async def _run_history_followup(
     completion=None,
     policy_status="accepted",
     payload_overrides=None,
-    model="gpt-5-mini",
-    provider="cloud",
     routing_policy=None,
     litellm_override=None,
     memory_store_override=None,
     runtime_override=None,
     orchestration_options=None,
-    intent_classifier_timeout_ms=3000,
     evidence_interpreter_timeout_ms=5000,
 ):
     rules, models = _write_history_route_files(
         tmp_path,
-        model=model,
-        provider=provider,
     )
     memory_store = memory_store_override or ImmediateHistoryMemoryStore(
         routing_policy=routing_policy
@@ -37347,7 +37404,6 @@ async def _run_history_followup(
         interaction_governance_enabled=True,
         claim_record_capture_enabled=True,
         history_followup_enabled=True,
-        intent_classifier_timeout_ms=intent_classifier_timeout_ms,
         evidence_interpreter_timeout_ms=evidence_interpreter_timeout_ms,
         request_id="request-history-followup",
         **(orchestration_options or {}),
@@ -37355,35 +37411,11 @@ async def _run_history_followup(
     return result, memory_store, runtime, litellm
 
 
-def test_intent_classifier_logical_route_is_closed_and_configurable(tmp_path):
-    _, cloud = _write_history_route_files(tmp_path)
-    assert _load_logical_route(str(cloud), "intent_classifier") == {
-        "model": "gpt-5-mini",
-        "provider": "cloud",
-    }
-    _, local = _write_history_route_files(
-        tmp_path,
-        model="local-intent-model",
-        provider="local",
-    )
-    assert _load_logical_route(str(local), "intent_classifier") == {
-        "model": "local-intent-model",
-        "provider": "local",
-    }
-    local.write_text("models: {}\nlogical_routes: {}\n", encoding="utf-8")
-    assert _load_logical_route(str(local), "intent_classifier") is None
-    local.write_text(
-        "models: {}\nlogical_routes:\n  intent_classifier:\n    model: x\n    provider: other\n",
-        encoding="utf-8",
-    )
-    assert _load_logical_route(str(local), "intent_classifier") is None
-
-
 def test_evidence_interpreter_logical_route_is_distinct_and_configurable(tmp_path):
     _, models = _write_evidence_interpreter_route_files(tmp_path)
 
     assert _load_logical_route(str(models), "evidence_interpreter") == {
-        "model": "gpt-5.6-sol",
+        "model": "chat_voice_openai",
         "provider": "cloud",
     }
     assert _load_logical_route(str(models), "intent_classifier") is None
@@ -38435,7 +38467,7 @@ async def test_support_reverification_enters_existing_governed_path_once(
     assert history["answer_provider_call_count"] == 0
     assert history["fresh_verification_entry_status"] == "entered_existing_governed_path"
     assert len(trace["model_calls"]) == 1
-    assert trace["model_calls"][0]["model"] != "gpt-5-mini"
+    assert trace["model_calls"][0]["model"] == "gpt-4o-mini"
     assert trace["prompt"]["claim_capture"]["reason_code"] == (
         "compound_verification_response"
     )
@@ -38622,7 +38654,7 @@ async def test_support_compound_structured_excerpt_label_boundary_fails_closed(
     assert "PRIVATE-STRUCTURED-LABEL-SENTINEL" not in result["answer"]
     assert result["answer"].endswith(f"New verification:\n{replacement}")
     assert len(provider.calls) == 1
-    assert provider.calls[0]["model"] != "gpt-5-mini"
+    assert provider.calls[0]["model"] == "gpt-4o-mini"
     assert len(dsa.calls) == 1
     assert len(dsa.list_calls) == 1
     assert dsa.fetch_calls == []
@@ -45425,7 +45457,7 @@ async def test_withheld_reasoning_clarification_is_request_bound(
     rules, models = _write_default_route_files(tmp_path)
     models.write_text(
         models.read_text() + "logical_routes:\n  evidence_reasoning:\n"
-        "    model: gpt-5-mini\n    provider: cloud\n"
+        "    model: chat_voice_openai\n    provider: cloud\n"
     )
     runtime = FakeRuntime(evidence_plan_response=_targeted_plan_response(
         request_id="rid-input-gap", question=question,
@@ -46218,10 +46250,9 @@ async def test_ordinary_evidence_bypass_preserves_privacy_before_provider(tmp_pa
     "What about that evidence?",
     "Could you check that correction: the gardener is Neri?",
 ])
-@pytest.mark.parametrize("classifier_route", ["cloud", "unsupported"])
-async def test_ambiguous_followups_use_only_the_ordinary_answer(tmp_path, text, classifier_route):
+async def test_ambiguous_followups_use_only_the_ordinary_answer(tmp_path, text):
     result, memory, runtime, provider = await _run_history_followup(
-        tmp_path, text=text, provider=classifier_route,
+        tmp_path, text=text,
     )
     assert result["status"] == "ok"
     assert result["answer"] == "hello"
@@ -46244,15 +46275,15 @@ async def test_ambiguous_followups_use_only_the_ordinary_answer(tmp_path, text, 
 
 
 @pytest.mark.asyncio
-async def test_evidence_interpreter_uses_nondefault_timeout(tmp_path):
+async def test_evidence_interpreter_uses_nondefault_timeout(tmp_path, helper_wire):
     provider = SequenceLiteLLM([
         _evidence_interpreter_completion("resolved", "lookup", ["PRIVATE_SOURCE_ID_SENTINEL"]),
     ])
     await _call_evidence_interpreter(tmp_path=tmp_path, litellm=provider, timeout_ms=4321)
-    assert provider.calls[0]["model"] == "gpt-5.6-sol"
+    assert provider.calls[0]["model"] == "chat_voice_openai"
     assert provider.calls[0]["timeout_ms"] == 4321
     assert provider.calls[0]["max_completion_tokens"] == 512
-    assert provider.calls[0]["reasoning_effort"] == "medium"
+    assert "reasoning_effort" not in provider.calls[0]
 
 
 @pytest.mark.parametrize("reference", [

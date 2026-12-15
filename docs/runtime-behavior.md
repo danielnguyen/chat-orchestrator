@@ -761,15 +761,26 @@ normalized dispositions, their structural relation, sorted category names, and
 sorted reason codes. An unavailable generic result is recorded as unavailable;
 no generic decision is inferred from provider prose or a failed call.
 
-General evidence reasoning is routed to GPT-5.6 Sol through its existing
-logical provider route. It requests medium provider reasoning effort with a
-bounded maximum of 2048 completion tokens and retains its existing timeout.
-Semantic interpretation remains probabilistic, while deterministic derivation
-and Cognitive Runtime conclusion authority remain unchanged. Simpler bounded
-provider roles remain on cheaper models. Generic reasoning and its
-user-visible presentation remain separately controlled and default off; these
-route parameters do not change retries, fallback behavior, or presentation
-permission.
+The bundled `evidence_interpreter`, `diagnostic_advisory`, and `evidence_reasoning`
+logical routes all use `chat_voice_openai` with provider `cloud`. LiteLLM's alias
+configuration owns the backend and model-specific options, including reasoning
+effort. CO omits those options so proxy defaults apply. Prompts, strict schemas,
+completion caps (512, 512, and 2048 tokens respectively), and existing timeouts
+remain task-owned. Cloud eligibility, local-only and surface restrictions still
+apply; a local answer override does not change helper routes. Generic reasoning
+and its presentation remain separately controlled and default off.
+
+For a model replacement, update the existing LiteLLM alias configuration once;
+helper source code needs no model-name change. Coordinate rollout with
+[home-config #19](https://github.com/danielnguyen/home-config/issues/19): first
+deploy CO's removal of helper reasoning overrides, then have the owner sync and
+activate the LiteLLM options and external CO helper registry. Verify both services
+use the intended configuration before declaring rollout complete. Preserve normal
+and code routing, the Qwen3.5 local alias, and existing feature flags. After release,
+the owner runs a minimal compatibility smoke for each enabled helper: supported
+request settings, parseable schema output, and preserved policy/failure behavior.
+Deterministic fixtures do not establish live inference quality. Historical quality,
+latency, accuracy, and cost parity are not acceptance gates for this migration.
 
 When a proposed claim materially uses a requested deterministic derivation,
 the provider places a structural derivation placeholder in the claim instead
@@ -1091,43 +1102,19 @@ JSON is neither reconstructed nor retained by history or compound rendering.
 `HISTORY_FOLLOWUP_ENABLED=false` keeps the established quoted and request-supplied
 history behavior above unchanged. When enabled, the current user turn may enter a
 server-owned immediate-history path without the client resending the previous
-assistant response. `INTENT_CLASSIFIER_TIMEOUT_MS` defaults to 3000 milliseconds
-and is bounded like other dependency timeouts.
+assistant response. Exact quoted targets are parsed first and remain on the
+separately bounded exact-reference path. Recognized support, acquisition-checked,
+coverage, gaps, and re-verification forms use deterministic intent detection with
+no classifier or model call. Other wording follows ordinary conversation using
+authorized context and the answer model; it does not trigger a classifier or a
+classifier-failure clarification. The retired classifier route and timeout
+setting are removed.
 
-Exact quoted targets are parsed first and remain on the separately bounded
-exact-reference path. Exact canonical support, acquisition-checked, coverage,
-gaps, and re-verification forms then use a deterministic fast path with no model
-call. Only short, structurally plausible unresolved wording is
-classifier-eligible; ordinary topic questions, advice about what the user should
-check, questions about what another person checked, generic checksum
-instructions, and materially long turns do not call the classifier.
-
-Eligible paraphrases may make at most one LiteLLM call through the logical route
-`intent_classifier`, initially mapped to the cloud model `gpt-5-mini`. This route
-is independent of answer routing, so configuring a future local model changes no
-durable contract. The request has no tools, uses a strict JSON-schema response
-format and a small output-token limit, and carries only a bounded current user
-turn plus a fixed classification instruction. It never receives previous
-assistant text, retained records, evidence, source identity, owner or conversation
-identity, profile overlays, hidden reasoning, or the answer prompt.
-
-The classifier runs only after effective profile and pre-classification privacy
-signals are available. A cloud route is unavailable to local-only requests or
-profiles, disallowed providers, and high or restricted surface sensitivity. A
-future local route may run under local-only policy. Missing or malformed route
-configuration, unavailable LiteLLM, timeout, transport failure, malformed output,
-and policy-disallowed classification fail closed to one narrow clarification.
-There is no repair call, semantic retry, alternate classifier, or answer-model
-fallback.
-
-Every valid deterministic or classifier candidate receives one additional
-interaction-governance evaluation from Cognitive Runtime. Chat Orchestrator
-strictly validates the response scope and complete closed history policy.
-Cognitive Runtime owns confidence thresholds, ambiguity, target-mode disposition,
+Every valid deterministic candidate receives one additional interaction-governance
+evaluation from Cognitive Runtime. Chat Orchestrator validates the response scope
+and complete closed history policy. Cognitive Runtime owns target-mode disposition
 and permission to attempt immediate history. Rejected and not-applicable results
-preserve ordinary handling. Clarification is provider-free. A classifier claiming
-an explicit reference without a parsed exact quote cannot select a target and
-receives clarification.
+preserve ordinary handling. Clarification is provider-free.
 
 Only an accepted immediate-previous policy with history lookup allowed makes one
 `POST /v1/internal/immediate-history/resolve` call. The request contains only the
@@ -1200,8 +1187,8 @@ lineage result, render status, fresh-verification entry status, and
 historical-rendering answer-provider call count. It contains no turn text, prompts, raw classifier
 output, lineage object, root assistant message ID, exact confidence reasoning,
 record or source identifiers, provider
-responses, or unrestricted exceptions. Classifier accounting is separate from
-answer-provider `model_calls`.
+responses, or unrestricted exceptions. Retained classifier trace fields are inert
+(zero calls); accounting is separate from answer-provider `model_calls`.
 
 This path does not implement vague arbitrary-history search, backward scanning,
 provider reconstruction of history, classifier-selected records, automatic
