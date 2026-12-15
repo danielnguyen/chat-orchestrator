@@ -38,6 +38,13 @@ def speaker_label(reference: Any) -> str | None:
     return {"star_trek_q": "Q", "picard": "Picard", "star_trek_picard": "Picard"}.get(name, name)
 
 
+def same_speaker(reference: Any, active_reference: Any) -> bool:
+    """Profile revisions keep the same speaker; display aliases do not establish identity."""
+    if speaker_label(reference) is None or speaker_label(active_reference) is None:
+        return False
+    return reference.rsplit(":", 1)[0] == active_reference.rsplit(":", 1)[0]
+
+
 def resolved_speaker_reference(profile: dict[str, Any], *, owner_id: str) -> str | None:
     reference = profile.get("effective_profile_ref")
     expected = f"{owner_id}:{profile.get('profile_name')}:{profile.get('profile_version')}"
