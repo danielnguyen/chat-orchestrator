@@ -581,7 +581,6 @@ async def chat(body: ChatRequest, request: Request = None) -> ChatResponse:
             claim_record_capture_enabled=settings.claim_record_capture_enabled,
             evidence_acquisition_enabled=settings.evidence_acquisition_enabled,
             history_followup_enabled=settings.history_followup_enabled,
-            intent_classifier_timeout_ms=settings.intent_classifier_timeout_ms,
             evidence_interpreter_timeout_ms=(
                 settings.evidence_interpreter_timeout_ms
             ),

@@ -94,12 +94,6 @@ class Settings(BaseSettings):
         default=False,
         alias="HISTORY_FOLLOWUP_ENABLED",
     )
-    intent_classifier_timeout_ms: int = Field(
-        default=3000,
-        alias="INTENT_CLASSIFIER_TIMEOUT_MS",
-        ge=100,
-        le=30000,
-    )
     evidence_interpreter_timeout_ms: int = Field(
         default=5000,
         alias="EVIDENCE_INTERPRETER_TIMEOUT_MS",

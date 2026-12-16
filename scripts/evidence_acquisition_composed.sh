@@ -827,8 +827,8 @@ assert_semantic_interpreter_calls() {
             "aggregate_function", "aggregate_field_name"]
       and .tool_count == 0
       and .max_completion_tokens == 512
-      and .model == "gpt-5.6-sol"
-      and .reasoning_effort == "medium"
+      and .model == "chat_voice_openai"
+      and .reasoning_effort == null
       and .status == "ok"
       and ((keys - [
         "kind",
@@ -864,6 +864,8 @@ assert_diagnostic_advisory_calls() {
       and .response_schema_required
         == ["diagnosis_status", "confidence", "hypotheses", "next_step"]
       and .max_completion_tokens == 512
+      and .model == "chat_voice_openai"
+      and .reasoning_effort == null
       and .status == "ok"
     ))
   ' <<<"$provider_calls" >/dev/null
@@ -890,6 +892,9 @@ assert_general_evidence_reasoning_calls() {
         "material_exclusions",
         "derivation_requests"
       ]
+      and .max_completion_tokens == 2048
+      and .model == "chat_voice_openai"
+      and .reasoning_effort == null
       and .status == "ok"
     ))
   ' <<<"$provider_calls" >/dev/null
@@ -5312,7 +5317,6 @@ assert_ordinary_history_case() {
   assert_jq "history.ordinary_followup.provider" "$calls" '
     [.calls[] | select(.kind == "chat")] as $answers
     | ($answers | length) == 1
-    and $answers[0].model != "gpt-5-mini"
     and $answers[0].tool_count == ($answers[0].tool_names | length)
     and (($answers[0].tool_names - ["search_personal_sources", "read_personal_worksheet", "read_recent_notifications"]) | length) == 0
     and $answers[0].response_schema_name != "history_followup_classification"
@@ -6095,13 +6099,13 @@ MATRIX
     and .prompt.history_followup.fresh_verification_entry_status == "entered_existing_governed_path"
     and .prompt.history_followup.answer_provider_call_count == 0
     and (.model_calls | length) == 1
-    and all(.model_calls[]; .model != "gpt-5-mini")
     and .prompt.claim_capture.eligibility_status == "ineligible"
     and .prompt.claim_capture.reason_code == "compound_verification_response"
   '
   assert_jq "history.h7.provider" "$calls" '
-    ([.calls[] | select(.kind == "chat" and .model == "gpt-5-mini")] | length) == 0
-    and ([.calls[] | select(.kind == "chat" and .model != "gpt-5-mini")] | length) == 1
+    (.calls | length) == 1
+    and .calls[0].kind == "chat"
+    and .calls[0].response_schema_name != "history_followup_classification"
   '
   assert_dsa_operation_counts "$audit" 1 0 0
   assert_evidence_runtime_events "$diagnostics" "$request_id" 1 1 1 1

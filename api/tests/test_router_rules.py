@@ -23,7 +23,7 @@ def test_diagnostic_advisory_uses_bounded_logical_route():
     )
 
     assert registry["logical_routes"]["diagnostic_advisory"] == {
-        "model": "gpt-5-mini",
+        "model": "chat_voice_openai",
         "provider": "cloud",
     }
 
@@ -34,21 +34,18 @@ def test_general_evidence_reasoning_uses_bounded_logical_route():
     )
 
     assert registry["logical_routes"]["evidence_reasoning"] == {
-        "model": "gpt-5.6-sol",
+        "model": "chat_voice_openai",
         "provider": "cloud",
     }
 
 
-def test_evidence_interpreter_uses_sol_while_intent_classifier_remains_on_mini():
+def test_evidence_interpreter_uses_shared_cloud_alias_and_classifier_is_retired():
     registry = yaml.safe_load(
         (ROOT / "router" / "model_registry.yaml").read_text(encoding="utf-8")
     )
 
-    assert registry["logical_routes"]["intent_classifier"] == {
-        "model": "gpt-5-mini",
-        "provider": "cloud",
-    }
+    assert "intent_classifier" not in registry["logical_routes"]
     assert registry["logical_routes"]["evidence_interpreter"] == {
-        "model": "gpt-5.6-sol",
+        "model": "chat_voice_openai",
         "provider": "cloud",
     }

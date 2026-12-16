@@ -267,22 +267,17 @@ chained support explanations followed by one governed bare fresh verification,
 CO-only restart durability, ordinary-answer lineage termination, and malformed,
 unsupported, wrong-kind, cross-owner, cross-conversation, surface-mismatched,
 missing, recursive, and association-invalid stored lineage. They also retain
-canonical support and acquisition wording without a model,
-four natural paraphrases using one strict `intent_classifier` call to the configured
-`gpt-5-mini` route, CR policy, BMS newest-response resolution, provider-free
-historical rendering, classifier degradation and local-only denial, CR confidence
-boundaries, no backward scan, one explicitly requested governed verification, and
-unauthenticated BMS rejection. Classifier calls are counted separately from answer
-provider calls: pure history has no answer-provider call, while explicit fresh
-verification has one classifier call and one governed answer call after successful
-history resolution. Pure history proves exactly one CR history-policy call, one
-BMS v2 resolution call, zero answer-provider calls, and zero DSA calls. Traces
-retain only the closed resolution source, dereference count, and lineage result;
-public responses, provider prompts, CR and DSA payloads, and persisted traces
-contain no lineage or root identity. Provider diagnostics retain only bounded
-structural fields and the existing disposable normalized-message fixture data needed to prove the strict
-schema, token limit, zero tools, fixed instruction, current-user-only input, and
-absence of history or identifiers.
+canonical support and acquisition wording without a model. Four ordinary
+paraphrases use one answer call with no classifier, history lookup, source
+acquisition, or action; explicit provenance requests retain CR policy and BMS
+newest-response resolution. CR confidence boundaries are checked directly.
+Explicit fresh verification uses deterministic history resolution and one governed
+answer call. Pure history proves exactly one CR history-policy call, one BMS v2
+resolution call, zero answer-provider calls, and zero DSA calls. Local-only
+conversation remains local. Traces retain only the closed resolution source,
+dereference count, and lineage result; public responses, provider prompts, CR and
+DSA payloads, and persisted traces contain no lineage or root identity. There is
+no backward scan, and unauthenticated BMS requests remain rejected.
 
 Historical support and acquisition follow-ups now render human-readable source
 names, safe connector locations, contributions, and practical limitations from the
