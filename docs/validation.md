@@ -1094,7 +1094,7 @@ paraphrases. A failed or older BMS search leaves normal chat available.
 
 The focused fixtures in `tests/test_memory_store_client.py` and
 `tests/test_orchestrate_flow.py` exercise the POST contract and a future classified
-response, including an empty result matching BMS PR #87 at `e024370`. They do not
+response, including an empty result matching the companion BMS change at `e024370`. They do not
 prove a real bridge promotion is classified: that companion head withholds all
 matches. Positive integration against the updated BMS and owner-run private
 Telegram acceptance remain pending. No live user data or paid provider is needed
