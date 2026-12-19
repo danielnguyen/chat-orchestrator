@@ -48591,9 +48591,9 @@ async def test_ordinary_worksheet_quoted_names_preserve_reference_checks(referen
 
 @pytest.mark.parametrize(("question", "summary"), [
     ("What's on my Tuesday routine?",
-     "Tuesday routine: recurring task to polish the brass telescope."),
+     "Tuesday routine: recurring task to polish the brass telescope every Tuesday."),
     ("Check your long-term memories. What recurring task do I have every Tuesday?",
-     "Tuesday routine: recurring task to polish the brass telescope."),
+     "Tuesday routine: recurring task to polish the brass telescope every Tuesday."),
     ("What is my Friday schedule?", "Friday schedule: sort the paper lanterns."),
     ("What is my work preference?", "Work preference: quiet planning before meetings."),
 ])
@@ -48640,7 +48640,8 @@ async def test_promoted_memory_lookup_reaches_private_chat(tmp_path, question, s
 def _promoted_fixture(**changes):
     return {
         "memory_id": "00000000-0000-4000-8000-000000000001", "owner_id": "owner",
-        "summary": "Tuesday routine: polish the brass telescope.", "memory_type": "procedural",
+        "summary": "Tuesday routine: polish the brass telescope every Tuesday.",
+        "memory_type": "procedural",
         "source_refs": [{"ref_type": "github_issue", "ref_id": "fixture/1",
                          "support_kind": "direct"}], "confidence": 0.9,
         "status": "active", "promotion_state": "promoted", "freshness_state": "active",
@@ -48769,7 +48770,10 @@ async def test_promoted_memory_fallback_does_not_search_again(tmp_path, conflict
         calls.append(kwargs)
         return {"memories": [_promoted_fixture()]}
     async def select_recall(**kwargs):
-        candidate_id = kwargs["candidates"][0]["candidate_id"]
+        candidate = next(item for item in kwargs["candidates"]
+                         if item["candidate_id"] == _promoted_fixture()["memory_id"])
+        candidate_id = candidate["candidate_id"]
+        assert "summary" not in candidate
         decisions = [{"candidate_id": candidate_id, "decision": "suppress",
                       "mention_strategy": "none", "prompt_eligible": False}]
         if conflict:
@@ -48882,3 +48886,125 @@ async def test_promoted_conflicting_identity_never_reaches_provider(tmp_path, ch
         request_id="conflicting-recall",
     )
     assert "polish the brass telescope" not in json.dumps(llm.calls)
+
+
+@pytest.mark.asyncio
+async def test_promoted_lookup_respects_effective_compatibility_scope(tmp_path):
+    rules, models = _write_default_route_files(tmp_path)
+    memory = FakeMemoryStore()
+    calls = []
+    async def search(**kwargs):
+        calls.append(kwargs)
+        return {"memories": [_promoted_fixture()]}
+    memory.search_promoted_memories = search
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[
+            {"role": "user", "content": "What is my Tuesday routine?"}]),
+        memory_store=memory, runtime=None, litellm=FakeLiteLLM(),
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="compatibility-recall",
+    )
+    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "conversation"
+    assert calls == []
+
+
+@pytest.mark.parametrize("changes", [
+    {"owner_id": "other"}, {"status": "forgotten"}, {"freshness_state": "stale"},
+    {"policy_metadata": {"memory_domains": ["personal"], "sensitivity": "restricted"}},
+    {"source_refs": []}, {"expires_at": "2000-01-01T00:00:00Z"},
+])
+def test_promoted_denied_records_never_reach_relevance(monkeypatch, changes):
+    def forbidden(*args):
+        raise AssertionError("relevance received a denied record")
+    monkeypatch.setattr(orchestrate_service, "_promoted_relevance", forbidden)
+    assert not orchestrate_service._promoted_memory_candidates(
+        {"memories": [_promoted_fixture(**changes)]}, owner_id="owner",
+        query="Tuesday routine", policy=None, allowed_domains=None,
+        blocked_domains=None, existing_ids=set(), now=datetime.now(UTC),
+    )
+
+
+@pytest.mark.parametrize(("question", "summary"), [
+    ("What's on my Tuesday routine?", "Clean the telescope every Tuesday."),
+    ("Check your long-term memories. What recurring task do I have every Tuesday?",
+     "Clean the telescope every Tuesday."),
+    ("What is my Thursday routine?", "Dust the mosaic each Thursday."),
+    ("What is my weekly Thursday routine?", "Dust the mosaic each Thursday."),
+    ("What is my Thursday routine?", "Dust the mosaic weekly on Thursday."),
+    ("What is my work preference?", "Work preference: quiet planning before meetings."),
+])
+@pytest.mark.asyncio
+async def test_promoted_natural_recall_uses_evidence_for_durable_reply(tmp_path, question, summary):
+    rules, models = _write_default_route_files(tmp_path)
+    memory = FakeMemoryStore()
+    original_retrieve = memory.retrieve_bundle
+    async def retrieve(**kwargs):
+        bundle = await original_retrieve(**kwargs)
+        bundle["bundle"].update({"semantic": [], "artifact_refs": []})
+        return bundle
+    memory.retrieve_bundle = retrieve
+    calls = []
+    async def search(**kwargs):
+        calls.append(kwargs)
+        return {"memories": [
+            _promoted_fixture(summary=summary),
+            _promoted_fixture(memory_id="00000000-0000-4000-8000-000000000002",
+                              summary="Tuesday news: a telescope exhibition opened.",
+                              memory_type="factual",
+                              source_refs=[{"ref_type": "github_issue", "ref_id": "fixture/2"}]),
+        ]}
+    async def select_recall(**kwargs):
+        assert all("summary" not in item for item in kwargs["candidates"])
+        return {"decisions": [{"candidate_id": item["candidate_id"],
+                               "decision": "implicit_only", "mention_strategy": "implicit"}
+                              for item in kwargs["candidates"]]}
+    class EvidenceProvider(FakeLiteLLM):
+        async def chat(self, **kwargs):
+            self.calls.append(kwargs)
+            evidence = []
+            for message in kwargs["messages"]:
+                for line in message.get("content", "").splitlines():
+                    if line.startswith('- {"summary":'):
+                        evidence.append(json.loads(line[2:])["summary"])
+            return {"choices": [{"message": {"content": evidence[0] if evidence else "No match"}}]}
+    memory.search_promoted_memories, memory.select_recall = search, select_recall
+    provider = EvidenceProvider()
+    result = await orchestrate_chat(
+        payload=_base_payload(surface="telegram", client_id="telegram:new", messages=[
+            {"role": "user", "content": question}]),
+        memory_store=memory, runtime=FakeRuntime(), litellm=provider,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="natural-recall",
+    )
+    assert len(calls) == len(provider.calls) == 1
+    assert "Tuesday news" not in json.dumps(provider.calls)
+    assert result["answer"] == summary == memory.added_messages[-1]["content"]
+
+
+@pytest.mark.parametrize(("question", "summary"), [
+    ("What's my Tuesday routine?", "Tuesday news: a telescope exhibition opened."),
+    ("What's my Tuesday routine?", "Tuesday routine news: a telescope exhibition opened."),
+    ("What's my Tuesday routine?", "Clean the telescope on Tuesday."),
+    ("What's my Tuesday routine?", "Clean the telescope every other Tuesday."),
+    ("What's my Tuesday gardening routine?", "Clean the telescope every Tuesday."),
+    ("What's my Tuesday gym routine?", "Clean the telescope every Tuesday."),
+    ("What's my Wednesday routine?", "Clean the telescope every Tuesday."),
+    ("What's my Tuesday routine?", "Polish the brass telescope."),
+    ("What's my Tuesday routine?", "x" * 700 + " Clean the telescope every Tuesday."),
+])
+def test_promoted_relevance_withholds_weak_or_incompatible_matches(question, summary):
+    assert orchestrate_service._promoted_relevance(question, summary, "procedural") is None
+
+
+def test_promoted_relevance_withholds_ambiguous_recurring_matches():
+    first = _promoted_fixture(summary="Clean the telescope every Tuesday.")
+    second = _promoted_fixture(
+        memory_id="00000000-0000-4000-8000-000000000002",
+        summary="Water the orchids every Tuesday.",
+        source_refs=[{"ref_type": "github_issue", "ref_id": "fixture/2"}],
+    )
+    assert not orchestrate_service._promoted_memory_candidates(
+        {"memories": [first, second]}, owner_id="owner", query="What's my Tuesday routine?",
+        policy=None, allowed_domains=None, blocked_domains=None, existing_ids=set(),
+        now=datetime.now(UTC),
+    )

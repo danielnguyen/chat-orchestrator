@@ -761,7 +761,7 @@ async def test_promoted_memory_search_posts_private_body(service):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response", [
-    httpx.Response(404), httpx.Response(405), httpx.Response(422),
+    httpx.Response(404), httpx.Response(405), httpx.Response(422), httpx.Response(503),
     httpx.Response(200, content=b"not json"),
     httpx.Response(200, content=b"x" * 65537),
     httpx.Response(200, json={"memories": [None] * 11}),
@@ -792,3 +792,20 @@ async def test_promoted_memory_search_timeout_is_sanitized():
         assert "PRIVATE_SENTINEL" not in str(error.value)
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("members", [
+    '"sensitivity":"restricted","sensitivity":"low"',
+    '"sensitivity":"low","sensitivity":"restricted"',
+])
+async def test_promoted_search_rejects_duplicate_nested_policy_members(service, members, caplog):
+    client, responses, calls = service
+    body = ('{"memories":[{"policy_metadata":{' + members + '}}]}').encode()
+    responses.append(httpx.Response(200, content=body))
+    with pytest.raises(RuntimeError, match="memory_search_unavailable") as exc:
+        await client.search_promoted_memories(
+            request_id="r", owner_id="owner", query="PRIVATE_SENTINEL", limit=5,
+        )
+    assert "PRIVATE_SENTINEL" not in str(exc.value) + caplog.text
+    assert len(calls) == 1

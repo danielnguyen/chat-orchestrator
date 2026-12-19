@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import logging
@@ -4172,6 +4173,49 @@ def _recall_context(
     }
 
 
+def _promoted_relevance(query: str, summary: str, memory_type: str) -> float | None:
+    """Match lexical topics, or a shared interval plus recurring intent."""
+    query, summary = query[:500], summary[:700]
+    stop = {"what", "when", "where", "which", "with", "your", "have", "every",
+            "check", "long", "term", "memory", "memories", "about", "please",
+            "the", "for", "and", "you", "can", "are", "was", "does", "from"}
+    intent = {"routine", "recurring", "recurrence", "habit", "habitual", "regular",
+              "schedule", "scheduled", "task", "tasks", "weekly"}
+    recurring_intent = {"routine", "recurring", "recurrence", "habit", "habitual",
+                        "regular", "weekly"}
+    def terms(text: str) -> set[str]:
+        return {word for word in re.findall(r"[^\W_]{3,}", text.lower()) if word not in stop}
+    query_terms = terms(query)
+    summary_terms = terms(summary)
+    if (len(query_terms) >= 2 and query_terms.issubset(summary_terms)
+            and not query_terms.intersection(recurring_intent)):
+        return 1.0
+    if memory_type != "procedural" or not (query_terms & intent):
+        return None
+    anchors = set(re.findall(r"\b(?:every|each)\s+([^\W\d_]{4,})\b", summary.lower()))
+    weekday_names = {day.lower() for day in calendar.day_name}
+    anchors |= set(re.findall(
+        r"\bweekly\s+(?:on\s+)?([^\W\d_]{4,})\b", summary.lower(),
+    )) & weekday_names
+    anchors -= {"other", "second", "third"}
+    shared = anchors & query_terms
+    if len(shared) != 1:
+        return None
+    if "weekly" in query_terms and not shared.issubset(weekday_names):
+        return None
+    # Extra content words are constraints, not interchangeable schedule language.
+    topics = query_terms - intent - shared
+    if not topics.issubset(summary_terms):
+        return None
+    cadence = (
+        r"\b(?:every\s+other|alternate|biweekly|fortnightly|monthly|daily|yearly|"
+        r"twice\s+(?:a|per)|(?:every|each)\s+\d+)\b"
+    )
+    if re.search(cadence, query.lower()) or re.search(cadence, summary.lower()):
+        return None
+    return 0.8
+
+
 def _promoted_memory_candidates(
     response: Any, *, owner_id: str, query: str, policy: dict[str, Any] | None,
     allowed_domains: list[str] | None, blocked_domains: list[str] | None,
@@ -4201,13 +4245,6 @@ def _promoted_memory_candidates(
             conflicted_ids.add(identity)
         else:
             records_by_id[identity] = record
-    stop = {"what", "when", "where", "which", "with", "your", "have", "every",
-            "check", "long", "term", "memory", "memories", "about", "please"}
-    def terms(text: str) -> set[str]:
-        return {word for word in re.findall(r"[^\W_]{4,}", text.lower()) if word not in stop}
-    query_terms = terms(query[:500])
-    if len(query_terms) < 2:
-        return []
     admitted = []
     seen_refs = set(existing_refs or ())
     for item in response["memories"]:
@@ -4228,7 +4265,6 @@ def _promoted_memory_candidates(
                 or not isinstance(summary, str)
                 or not summary.strip() or len(summary) > 4000
                 or not _bounded_contract_text(item.get("memory_type"), max_length=64)
-                or not query_terms.issubset(terms(summary[:700]))
                 or item.get("status") != "active"
                 or item.get("promotion_state") != "promoted"
                 or item.get("freshness_state") != "active"):
@@ -4292,17 +4328,23 @@ def _promoted_memory_candidates(
                 continue
         except (KeyError, ValueError, TypeError, AttributeError):
             continue
+        relevance = _promoted_relevance(query, summary, item["memory_type"])
+        if relevance is None:
+            continue
         existing_ids.add(memory_id)
         seen_refs.update(ref_keys)
         admitted.append({
             "candidate_id": memory_id, "candidate_type": "memory_item",
             "summary": summary[:700], "source_refs": refs,
-            "relevance_score": len(query_terms & terms(summary[:700])) / len(query_terms),
+            "relevance_score": relevance,
             "salience_score": 0.5, "recency_score": 0.6,
             "metadata": {"truth_state": "active", "explicit_callback_allowed": False,
                          "confidence": confidence, "updated_at": item["updated_at"],
                          "summary_truncated": len(summary) > 700},
         })
+    # A broad interval question cannot disambiguate multiple weak matches.
+    if sum(item["relevance_score"] < 1.0 for item in admitted) > 1:
+        return [item for item in admitted if item["relevance_score"] == 1.0]
     return admitted
 
 
@@ -12308,7 +12350,7 @@ async def orchestrate_chat(
         }
         recall_candidates = build_recall_candidates(retrieval_bundle)
         searched_candidates: list[dict[str, Any]] = []
-        explicit_retrieval = payload.get("retrieval")
+        explicit_retrieval = effective_payload.get("retrieval")
         surface_context = effective_payload.get("surface_context") or {}
         private_surface = resolve_privacy_surface(effective_payload) in {
             "desktop_private", "mobile_private", "telegram_private", "voice_private",
@@ -12368,7 +12410,10 @@ async def orchestrate_chat(
                     "matched" if searched_candidates
                     else "withheld" if search_response["memories"] else "empty"
                 )
-                recall_candidates.extend(searched_candidates)
+                recall_candidates.extend(
+                    {key: value for key, value in item.items() if key != "summary"}
+                    for item in searched_candidates
+                )
             except Exception:
                 memory_recall_dependency_trace["promoted_search_status"] = "unavailable"
         elif search_allowed:

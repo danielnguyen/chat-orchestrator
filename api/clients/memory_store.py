@@ -10,6 +10,15 @@ from uuid import UUID
 import httpx
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_json_member")
+        result[key] = value
+    return result
+
+
 def validate_presence_surface_permission(
     response: Any, *, owner_id: str, surface: str,
 ) -> dict[str, Any]:
@@ -719,7 +728,7 @@ class MemoryStoreClient:
                         if len(body) + len(chunk) > 65536:
                             raise ValueError("search_response_too_large")
                         body.extend(chunk)
-            result = json.loads(body)
+            result = json.loads(body, object_pairs_hook=_unique_json_object)
             if (not isinstance(result, dict) or set(result) != {"memories"}
                     or not isinstance(result["memories"], list)
                     or len(result["memories"]) > 10):

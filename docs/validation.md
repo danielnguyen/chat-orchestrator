@@ -1089,13 +1089,18 @@ turn and pass classified, relevant results through recall selection. The search
 runs only when surface permission and existing retrieval and personalization
 boundaries allow it. It withholds cross-conversation search under a conversation
 or client scope, a containment lock, or active memory hygiene; the latter cannot
-currently evaluate these search records. Search is lexical and may miss
-paraphrases. A failed or older BMS search leaves normal chat available.
+currently evaluate these search records. Search uses lexical topic matching and
+a bounded recurring-interval signal; ambiguous and unsupported paraphrases are
+withheld. A failed or older BMS search leaves normal chat available. Search
+summaries remain local during recall selection, which receives only the fields
+needed for its decision and provenance.
 
 The focused fixtures in `tests/test_memory_store_client.py` and
 `tests/test_orchestrate_flow.py` exercise the POST contract and a future classified
 response, including an empty result matching the companion BMS change at `e024370`. They do not
 prove a real bridge promotion is classified: that companion head withholds all
-matches. Positive integration against the updated BMS and owner-run private
+matches. The later companion head `693e8a2` returns unavailable because its
+shared key does not establish owner and surface authority. Positive integration
+against a compatible BMS and owner-run private
 Telegram acceptance remain pending. No live user data or paid provider is needed
 for the local tests.
