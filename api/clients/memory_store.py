@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from datetime import datetime
 from typing import Any
@@ -700,6 +701,32 @@ class MemoryStoreClient:
         if response_request_id is not None and response_request_id != request_id:
             raise RuntimeError("retrieval_request_id_mismatch")
         return response
+
+    async def search_promoted_memories(
+        self, *, request_id: str, owner_id: str, query: str, limit: int = 5,
+    ) -> dict[str, Any]:
+        try:
+            async with asyncio.timeout(2):
+                client = await self._client_for_request()
+                async with client.stream(
+                    "POST", f"{self.base_url}/v1/internal/memory/search",
+                    headers={"X-API-Key": self.api_key, "X-Request-ID": request_id},
+                    json={"owner_id": owner_id, "query": query[:500], "limit": limit},
+                ) as response:
+                    response.raise_for_status()
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > 65536:
+                            raise ValueError("search_response_too_large")
+                        body.extend(chunk)
+            result = json.loads(body)
+            if (not isinstance(result, dict) or set(result) != {"memories"}
+                    or not isinstance(result["memories"], list)
+                    or len(result["memories"]) > 10):
+                raise ValueError("invalid_search_response")
+            return result
+        except Exception:
+            raise RuntimeError("memory_search_unavailable") from None
 
     async def select_recall(
         self,

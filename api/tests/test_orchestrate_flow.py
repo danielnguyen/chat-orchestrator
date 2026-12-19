@@ -48588,3 +48588,263 @@ async def test_ordinary_worksheet_quoted_names_preserve_reference_checks(referen
         dsa=_ordinary_worksheet_dsa(response), memory_store=FakeMemoryStore(), local_only=False,
     )
     assert result == {"status": "denied", "reason_code": "source_denied", "items": []}
+
+@pytest.mark.parametrize(("question", "summary"), [
+    ("What's on my Tuesday routine?",
+     "Tuesday routine: recurring task to polish the brass telescope."),
+    ("Check your long-term memories. What recurring task do I have every Tuesday?",
+     "Tuesday routine: recurring task to polish the brass telescope."),
+    ("What is my Friday schedule?", "Friday schedule: sort the paper lanterns."),
+    ("What is my work preference?", "Work preference: quiet planning before meetings."),
+])
+@pytest.mark.asyncio
+async def test_promoted_memory_lookup_reaches_private_chat(tmp_path, question, summary):
+    rules, models = _write_default_route_files(tmp_path)
+    memory = FakeMemoryStore()
+    searches = []
+    async def search(**kwargs):
+        searches.append(kwargs)
+        return {"memories": [{
+            "memory_id": "00000000-0000-4000-8000-000000000001",
+            "owner_id": "owner", "summary": summary,
+            "memory_type": "procedural", "source_refs": [
+                {"ref_type": "github_issue", "ref_id": "fixture/1", "support_kind": "direct"}],
+            "confidence": 0.9, "status": "active", "promotion_state": "promoted",
+            "freshness_state": "active", "expires_at": None,
+            "updated_at": "2026-12-01T00:00:00Z",
+            "policy_metadata": {"memory_domains": ["personal"], "sensitivity": "low"},
+        }]}
+    memory.search_promoted_memories = search
+    async def select_recall(**kwargs):
+        return {"decisions": [
+            {"candidate_id": item["candidate_id"], "decision": "implicit_only",
+             "mention_strategy": "implicit", "prompt_eligible": False}
+            for item in kwargs["candidates"]
+        ]}
+    memory.select_recall = select_recall
+    llm = FakeLiteLLM(content=summary)
+    result = await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[
+            {"role": "user", "content": question}]),
+        memory_store=memory, runtime=FakeRuntime(), litellm=llm,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="promoted-recall",
+    )
+    assert len(searches) == 1
+    assert summary.lower() in json.dumps(llm.calls[0]["messages"]).lower()
+    assert searches[0]["owner_id"] == "owner" and searches[0]["query"] == question
+    assert len(llm.calls) == 1
+    assert memory.added_messages[-1]["content"] == result["answer"]
+
+
+def _promoted_fixture(**changes):
+    return {
+        "memory_id": "00000000-0000-4000-8000-000000000001", "owner_id": "owner",
+        "summary": "Tuesday routine: polish the brass telescope.", "memory_type": "procedural",
+        "source_refs": [{"ref_type": "github_issue", "ref_id": "fixture/1",
+                         "support_kind": "direct"}], "confidence": 0.9,
+        "status": "active", "promotion_state": "promoted", "freshness_state": "active",
+        "expires_at": None, "updated_at": "2026-01-01T00:00:00Z",
+        "policy_metadata": {"memory_domains": ["personal"], "sensitivity": "low"}, **changes,
+    }
+
+
+@pytest.mark.parametrize("changes", [
+    {"owner_id": "other"}, {"status": "forgotten"}, {"promotion_state": "candidate"},
+    {"freshness_state": "stale"}, {"expires_at": "2000-01-01T00:00:00Z"},
+    {"policy_metadata": None}, {"policy_metadata": {"memory_domains": ["personal"],
+                                                    "sensitivity": []}},
+    {"policy_metadata": {"memory_domains": [], "sensitivity": "low"}},
+    {"policy_metadata": {"memory_domains": ["personal"], "sensitivity": "restricted"}},
+    {"policy_metadata": {"memory_domains": ["personal"], "sensitivity": "low",
+                         "relationship_ids": ["other"]}},
+    {"summary": "Tuesday market report"}, {"source_refs": []}, {"confidence": float("nan")},
+])
+def test_promoted_memory_rejects_unverifiable_or_irrelevant_records(changes):
+    result = orchestrate_service._promoted_memory_candidates(
+        {"memories": [_promoted_fixture(**changes)]}, owner_id="owner",
+        query="What's on my Tuesday routine?", policy=None, allowed_domains=None,
+        blocked_domains=None, existing_ids=set(), now=datetime.now(UTC),
+    )
+    assert result == []
+
+
+def test_promoted_memory_respects_domain_policy_and_deduplicates():
+    item = _promoted_fixture()
+    kwargs = dict(owner_id="owner", query="Tuesday routine", policy=None,
+                  allowed_domains=["personal"], blocked_domains=[], now=datetime.now(UTC))
+    existing = set()
+    results = orchestrate_service._promoted_memory_candidates(
+        {"memories": [item, item]}, existing_ids=existing, **kwargs,
+    )
+    assert len(results) == 1
+    assert results[0]["source_refs"] == item["source_refs"]
+    assert not orchestrate_service._promoted_memory_candidates(
+        {"memories": [item]}, existing_ids=set(), **{**kwargs, "blocked_domains": ["personal"]},
+    )
+    assert not orchestrate_service._promoted_memory_candidates(
+        {"memories": [item]}, existing_ids=set(), **{**kwargs, "query": "unrelated expression"},
+    )
+
+
+@pytest.mark.parametrize("case", ["shared", "surface_denied", "unknown", "conversation_scope",
+                                  "client_scope", "disabled", "local_only", "hygiene"])
+@pytest.mark.asyncio
+async def test_promoted_memory_lookup_not_issued_on_denied_turn(tmp_path, case):
+    rules, models = _write_default_route_files(tmp_path)
+    memory = FakeMemoryStore()
+    calls = []
+    async def search(**kwargs):
+        calls.append(kwargs)
+        return {"memories": [_promoted_fixture()]}
+    memory.search_promoted_memories = search
+    payload = _base_payload(surface="telegram", messages=[
+        {"role": "user", "content": "What is my Tuesday routine?"}])
+    if case == "shared":
+        payload["surface_context"] = {"surface_category": "car_voice_possible_passenger"}
+    if case == "unknown":
+        payload["surface"] = "unknown"
+    if case == "surface_denied":
+        memory.permission_response = await memory.get_presence_surface_permission(
+            owner_id="owner", surface="telegram")
+        memory.permission_response["conversation_context_allowed"] = False
+    if case in {"conversation_scope", "client_scope"}:
+        payload["retrieval"] = {"scope": case.removesuffix("_scope")}
+    if case == "disabled":
+        payload["retrieval"] = {"enabled": False}
+    if case == "local_only":
+        payload["sensitivity"] = "local_only"
+    llm = FakeLiteLLM(content="No saved context.")
+    async def run():
+        return await orchestrate_chat(
+            payload=payload, memory_store=memory, runtime=FakeRuntime(), litellm=llm,
+            rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+            request_id="denied-recall", memory_hygiene_enabled=case == "hygiene",
+        )
+    if case == "local_only":
+        with pytest.raises(RuntimeError, match="no local model available"):
+            await run()
+    else:
+        await run()
+    assert not calls
+    assert "brass telescope" not in json.dumps(llm.calls)
+
+
+@pytest.mark.parametrize("result", [
+    {"memories": []},
+    {"memories": [_promoted_fixture(policy_metadata=None)]},
+    {"memories": [_promoted_fixture(policy_metadata={"memory_domains": ["personal"],
+                                                    "sensitivity": []})]},
+    {"memories": [_promoted_fixture(owner_id="another-owner")]},
+    {"memories": [_promoted_fixture(summary="Tuesday market report")]},
+])
+@pytest.mark.asyncio
+async def test_promoted_memory_unusable_result_does_not_reach_provider(tmp_path, result):
+    rules, models = _write_default_route_files(tmp_path)
+    memory = FakeMemoryStore()
+    calls = []
+    async def search(**kwargs):
+        calls.append(kwargs)
+        return result
+    memory.search_promoted_memories = search
+    llm = FakeLiteLLM(content="I don't have that saved.")
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[
+            {"role": "user", "content": "What is my Tuesday routine?"}]),
+        memory_store=memory, runtime=FakeRuntime(), litellm=llm,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="unusable-recall",
+    )
+    assert len(calls) == 1 and len(llm.calls) == 1
+    assert "telescope" not in json.dumps(llm.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_promoted_memory_fallback_does_not_search_again(tmp_path, conflict):
+    rules, models = _route_files_with_fallback(tmp_path)
+    memory = FakeMemoryStore()
+    calls = []
+    async def search(**kwargs):
+        calls.append(kwargs)
+        return {"memories": [_promoted_fixture()]}
+    async def select_recall(**kwargs):
+        candidate_id = kwargs["candidates"][0]["candidate_id"]
+        decisions = [{"candidate_id": candidate_id, "decision": "suppress",
+                      "mention_strategy": "none", "prompt_eligible": False}]
+        if conflict:
+            decisions.append({"candidate_id": candidate_id, "decision": "mention",
+                              "mention_strategy": "light_callback", "prompt_eligible": True})
+        return {"decisions": decisions}
+    memory.search_promoted_memories, memory.select_recall = search, select_recall
+    llm = FakeLiteLLM(fail_first=True, content="I don't have that saved.")
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[
+            {"role": "user", "content": "What is my Tuesday routine?"}]),
+        memory_store=memory, runtime=FakeRuntime(), litellm=llm,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="fallback-recall",
+    )
+    assert len(calls) == 1 and len(llm.calls) == 2
+    assert "brass telescope" not in json.dumps(llm.calls)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("private response"), TimeoutError()])
+@pytest.mark.asyncio
+async def test_promoted_memory_unavailable_preserves_chat(tmp_path, failure, caplog):
+    rules, models = _write_default_route_files(tmp_path)
+    memory = FakeMemoryStore()
+    async def search(**kwargs):
+        raise failure
+    memory.search_promoted_memories = search
+    llm = FakeLiteLLM(content="I don't have that saved.")
+    result = await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[
+            {"role": "user", "content": "What is my Tuesday routine?"}]),
+        memory_store=memory, runtime=FakeRuntime(), litellm=llm,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="unavailable-recall",
+    )
+    assert result["answer"] == "I don't have that saved."
+    assert len(llm.calls) == 1 and memory.added_messages[-1]["content"] == result["answer"]
+    assert "private response" not in caplog.text
+
+
+def test_promoted_memory_applies_mandatory_relationship_and_domain_policy():
+    policy = {"allowed_memory_domains": ["personal"], "blocked_memory_domains": [],
+              "relationship_scope_projection": {"applied": True,
+                  "entity_ids": ["entity-1"], "relationship_ids": ["relation-1"],
+                  "relationship_scopes": ["private"]}}
+    metadata = {"memory_domains": ["personal"], "sensitivity": "low",
+                "entity_ids": ["entity-1"], "relationship_ids": ["relation-1"],
+                "relationship_scopes": ["private"]}
+    kwargs = dict(owner_id="owner", query="Tuesday routine", policy=policy,
+                  allowed_domains=None, blocked_domains=None, now=datetime.now(UTC))
+    assert len(orchestrate_service._promoted_memory_candidates(
+        {"memories": [_promoted_fixture(policy_metadata=metadata)]}, existing_ids=set(), **kwargs,
+    )) == 1
+    metadata["relationship_ids"] = ["other"]
+    assert not orchestrate_service._promoted_memory_candidates(
+        {"memories": [_promoted_fixture(policy_metadata=metadata)]}, existing_ids=set(), **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_promoted_memory_restraint_suppression_prevents_search(tmp_path):
+    rules, models = _write_default_route_files(tmp_path)
+    memory = RestrainedRecallMemoryStore()
+    calls = []
+    async def search(**kwargs):
+        calls.append(kwargs)
+        return {"memories": [_promoted_fixture()]}
+    memory.search_promoted_memories = search
+    llm = FakeLiteLLM(content="No saved context.")
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[
+            {"role": "user", "content": "What is my Tuesday routine?"}]),
+        memory_store=memory, runtime=BoundRecallRestraintRuntime(suppressed=True), litellm=llm,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        interaction_governance_enabled=True, restraint_enabled=True, request_id="restrained-recall",
+    )
+    assert calls == []
+    assert "brass telescope" not in json.dumps(llm.calls)

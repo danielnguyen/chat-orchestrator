@@ -1081,3 +1081,21 @@ conversation, request a read and then ask an indirect question about a detail
 omitted from its first answer; repeat with an unrelated tool and a failed read.
 Check that historical results are distinguished from fresh reads and failures
 from successful evidence. Old conversations cannot recover discarded receipts.
+
+## Promoted memory search
+
+Private ordinary chat can query the authenticated BMS body-based search once per
+turn and pass classified, relevant results through recall selection. The search
+runs only when surface permission and existing retrieval and personalization
+boundaries allow it. It withholds cross-conversation search under a conversation
+or client scope, a containment lock, or active memory hygiene; the latter cannot
+currently evaluate these search records. Search is lexical and may miss
+paraphrases. A failed or older BMS search leaves normal chat available.
+
+The focused fixtures in `tests/test_memory_store_client.py` and
+`tests/test_orchestrate_flow.py` exercise the POST contract and a future classified
+response, including an empty result matching BMS PR #87 at `e024370`. They do not
+prove a real bridge promotion is classified: that companion head withholds all
+matches. Positive integration against the updated BMS and owner-run private
+Telegram acceptance remain pending. No live user data or paid provider is needed
+for the local tests.
