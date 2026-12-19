@@ -4182,6 +4182,25 @@ def _promoted_memory_candidates(
         return []
     if len(response["memories"]) > 10:
         return []
+    records_by_id: dict[str, str | None] = {}
+    conflicted_ids: set[str] = set()
+    for item in response["memories"]:
+        if not isinstance(item, dict) or not isinstance(item.get("memory_id"), str):
+            continue
+        try:
+            identity = str(UUID(item["memory_id"]))
+        except (ValueError, AttributeError):
+            continue
+        try:
+            record = json.dumps(item, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        except (TypeError, ValueError):
+            record = None
+        if identity in records_by_id and (
+            record is None or records_by_id[identity] is None or records_by_id[identity] != record
+        ):
+            conflicted_ids.add(identity)
+        else:
+            records_by_id[identity] = record
     stop = {"what", "when", "where", "which", "with", "your", "have", "every",
             "check", "long", "term", "memory", "memories", "about", "please"}
     def terms(text: str) -> set[str]:
@@ -4199,8 +4218,14 @@ def _promoted_memory_candidates(
         } or item.get("owner_id") != owner_id:
             continue
         memory_id, summary = item.get("memory_id"), item.get("summary")
+        try:
+            identity = str(UUID(memory_id)) if isinstance(memory_id, str) else None
+        except (ValueError, AttributeError):
+            continue
         if (not isinstance(memory_id, str) or not memory_id or len(memory_id) > 160
-                or memory_id in existing_ids or not isinstance(summary, str)
+                or identity != memory_id or identity in conflicted_ids
+                or records_by_id.get(identity) is None or memory_id in existing_ids
+                or not isinstance(summary, str)
                 or not summary.strip() or len(summary) > 4000
                 or not _bounded_contract_text(item.get("memory_type"), max_length=64)
                 or not query_terms.issubset(terms(summary[:700]))

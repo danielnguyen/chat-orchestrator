@@ -48848,3 +48848,37 @@ async def test_promoted_memory_restraint_suppression_prevents_search(tmp_path):
     )
     assert calls == []
     assert "brass telescope" not in json.dumps(llm.calls)
+
+
+@pytest.mark.parametrize("changes", [
+    {"owner_id": "other"}, {"status": "forgotten"}, {"freshness_state": "stale"},
+    {"policy_metadata": {"memory_domains": ["work"], "sensitivity": "restricted"}},
+])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.asyncio
+async def test_promoted_conflicting_identity_never_reaches_provider(tmp_path, changes, reverse):
+    rules, models = _write_default_route_files(tmp_path)
+    memory = FakeMemoryStore()
+    good = _promoted_fixture()
+    rows = [good, _promoted_fixture(**changes)]
+    if reverse:
+        rows.reverse()
+    async def search(**kwargs):
+        return {"memories": rows}
+    async def select_recall(**kwargs):
+        return {"decisions": [
+            {"candidate_id": item["candidate_id"], "decision": "implicit_only",
+             "mention_strategy": "implicit", "prompt_eligible": False}
+            for item in kwargs["candidates"]
+        ]}
+    memory.search_promoted_memories = search
+    memory.select_recall = select_recall
+    llm = FakeLiteLLM(content="No saved context.")
+    await orchestrate_chat(
+        payload=_base_payload(surface="telegram", messages=[
+            {"role": "user", "content": "What is my Tuesday routine?"}]),
+        memory_store=memory, runtime=FakeRuntime(), litellm=llm,
+        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+        request_id="conflicting-recall",
+    )
+    assert "polish the brass telescope" not in json.dumps(llm.calls)
