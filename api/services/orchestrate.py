@@ -171,6 +171,7 @@ from services.jellyfin_action_connector import (
 from services.mcp_actions import MCPActions
 from services.memory_hygiene import apply_memory_hygiene, disabled_memory_hygiene_trace
 from services.memory_recall_composition import (
+    admit_verified_saves,
     build_recall_candidates,
     compose_memory_recall_context,
 )
@@ -12170,6 +12171,23 @@ async def orchestrate_chat(
             "recall_status": "not_requested",
             "episode_status": "not_requested",
         }
+        retrieval_bundle = admit_verified_saves(
+            retrieval_bundle, request_id=request_id, conversation_id=conversation_id,
+            owner_id=payload["owner_id"], permitted=bool(
+                recall_personalization_allowed
+                and not suppression_reason and not dependency_failure_reason
+                and surface_permission["surface_permission_status"] == "configured"
+                and surface_permission["conversation_context_allowed"] is True
+                and resolve_privacy_surface(effective_payload) in {
+                    "telegram_private", "voice_private", "desktop_private", "mobile_private",
+                }
+                and (retrieval_boundary.retrieval or {}).get("scope") == "owner"
+                and not persona_containment_enabled
+                and mandatory_policy.containment_policy is None
+                and retrieval_boundary.allowed_memory_domains is None
+                and not retrieval_boundary.blocked_memory_domains
+            ),
+        )
         recall_candidates = build_recall_candidates(retrieval_bundle)
         if not recall_personalization_allowed:
             memory_recall_dependency_trace["recall_status"] = "personalization_withheld"
