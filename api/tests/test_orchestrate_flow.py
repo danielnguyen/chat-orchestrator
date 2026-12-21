@@ -41250,7 +41250,7 @@ async def test_selector_resume_preserves_omitted_id_normal_continuation(tmp_path
         policy="resume_previous_thread",
         runtime=runtime,
         memory=memory,
-        payload=_base_payload(conversation_id=None),
+        payload=_base_payload(conversation_id=None, retrieval={"scope": "owner"}),
     )
     assert out["conversation_id"] == "conv-1" and out["answer"] == "hello"
     assert len(provider.calls) == len(runtime.timing_calls) == 1
@@ -41259,6 +41259,7 @@ async def test_selector_resume_preserves_omitted_id_normal_continuation(tmp_path
     assert trace["runtime_timing"]["result"]["reason_codes"][0] == "continuation_resume"
     assert trace["return_resume_context"] == {"status": "not_requested"}
     assert trace["turn_state"]["return_after_gap"]["status"] == status
+    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "conversation"
     assert not memory.create_conversation_calls
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [
         out["answer"]
@@ -44884,8 +44885,9 @@ class ExactAnswerRuntime(ReturnRuntime):
 
     async def start_turn(self, **kwargs):
         response = await super().start_turn(**kwargs)
-        response["event"]["event_payload_json"]["return_after_gap"][
-            "prior_continuation_state"] = self.prior_state
+        response["event"]["event_payload_json"]["return_after_gap"].update(
+            prior_continuation_state=self.prior_state, elapsed_seconds=self.gap,
+        )
         if self.gap < 300:
             response["event"]["event_payload_json"]["return_after_gap"].update(
                 status="below_threshold", threshold_met=False, elapsed_seconds=self.gap,
@@ -44919,7 +44921,7 @@ class ExactAnswerMemory(ReturnMemoryStore):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("gap,prior_state", [
-    (gap, state) for gap in (0, 60, 299, 300, 301)
+    (gap, state) for gap in (0, 60, 299, 300, 301, 14400)
     for state in ("none", "deferred_expansion") if gap < 300 or state == "deferred_expansion"
 ])
 @pytest.mark.parametrize("fallback", [False, True])
@@ -44929,17 +44931,46 @@ async def test_exact_answer_continuation_uses_retained_source(
 ):
     runtime = ExactAnswerRuntime(gap, prior_state)
     provider = FakeLiteLLM(fail_first=fallback)
+    memory = ExactAnswerMemory()
+    retrieve = memory.retrieve_bundle
+    evaluate_restraint = runtime.evaluate_restraint
+
+    async def retained_context(**kwargs):
+        assert kwargs["retrieval"]["scope"] == "conversation"
+        assert not getattr(runtime, "timing_calls", [])
+        result = await retrieve(**kwargs)
+        # Even an over-returned save must not enter a conversation-only continuation.
+        result["bundle"]["verified_saves"] = [{
+            "memory_id": "00000000-0000-4000-8000-000000000099", "owner_id": "owner",
+            "memory_type": "core", "summary": "FOREIGN-SAVED-PRISM-CANARY",
+            "version_digest": "a" * 64, "matched_by": ["keyword"], "semantic_score": None,
+            "source_refs": [{"ref_type": "message", "ref_id": "another-thread",
+                             "support_kind": "explicit_user_request"}],
+        }]
+        return result
+
+    async def personalization_allowed(**kwargs):
+        result = await evaluate_restraint(**kwargs)
+        result["result"]["personalization_suppressed"] = False
+        return result
+
+    memory.retrieve_bundle = retained_context
+    runtime.evaluate_restraint = personalization_allowed
     out, runtime, provider, memory = await _run_timing_turn(
-        tmp_path, runtime=runtime, memory=ExactAnswerMemory(), provider=provider,
+        tmp_path, runtime=runtime, memory=memory, provider=provider,
         policy="resume_previous_thread" if gap >= 300 else "answer_now",
         configured_fallback=fallback,
-        payload=_base_payload(conversation_id="conv-1", surface=surface, messages=[{
+        payload=_base_payload(
+            conversation_id="conv-1", surface=surface, retrieval={"scope": "owner"}, messages=[{
             "role": "user", "content": "Tell me more.",
         }], surface_context={"spoken_output": True}),
     )
     assert out["answer"] == "hello"
     assert len(provider.calls) == (2 if fallback else 1)
+    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "conversation"
     assert all("backup procedure" in str(call["messages"]) for call in provider.calls)
+    assert all("FOREIGN-SAVED-PRISM-CANARY" not in str(call["messages"])
+               for call in provider.calls)
     assert len(runtime.turn_start_calls) == len(runtime.turn_complete_calls) == 1
     assert runtime.turn_start_calls[0]["surface"] == surface
     assert memory.permission_calls == [{"owner_id": "owner", "surface": surface}]
@@ -44965,11 +44996,14 @@ async def test_exact_answer_continuation_uses_retained_source(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["missing", "older", "owner", "conversation", "ref",
-                                  "noncanonical", "empty", "association", "unavailable",
-                                  "retrieval", "malformed", "budget", "restraint_binding"])
-async def test_exact_answer_unavailable_clarifies_before_provider(tmp_path, fault):
-    runtime = ExactAnswerRuntime()
+@pytest.mark.parametrize("gap,fault", [
+    (gap, fault) for gap in (0, 14400) for fault in (
+        "missing", "older", "owner", "conversation", "ref", "noncanonical", "empty",
+        "association", "unavailable", "retrieval", "malformed", "budget", "restraint_binding",
+    ) if gap == 0 or fault != "restraint_binding"  # Binding gates the immediate refinement.
+])
+async def test_exact_answer_unavailable_clarifies_before_provider(tmp_path, fault, gap):
+    runtime = ExactAnswerRuntime(gap, "deferred_expansion" if gap >= 300 else "none")
     if fault in {"association", "unavailable"}:
         start = runtime.start_turn
 
@@ -45018,6 +45052,7 @@ async def test_exact_answer_unavailable_clarifies_before_provider(tmp_path, faul
 
     out, runtime, provider, memory = await _run_timing_turn(
         tmp_path, runtime=runtime, memory=MissingExactMemory(),
+        policy="resume_previous_thread" if gap >= 300 else "answer_now",
         payload=_base_payload(conversation_id="conv-1", messages=[{
             "role": "user", "content": "Tell me more.",
         }]),
@@ -48588,3 +48623,82 @@ async def test_ordinary_worksheet_quoted_names_preserve_reference_checks(referen
         dsa=_ordinary_worksheet_dsa(response), memory_store=FakeMemoryStore(), local_only=False,
     )
     assert result == {"status": "denied", "reason_code": "source_denied", "items": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [299, 300, 301, 14400])
+@pytest.mark.parametrize("profile_scope", ["owner", "conversation", "client", None])
+@pytest.mark.parametrize("explicit_scope", [None, "conversation", "client"])
+async def test_ordinary_return_preserves_effective_scope_on_bms_wire(
+    tmp_path, gap, profile_scope, explicit_scope,
+):
+    """Admitted time is CR-owned; CO must preserve the resolved request at dispatch."""
+    from clients.memory_store import MemoryStoreClient
+
+    class OrdinaryRuntime(ReturnRuntime):
+        async def start_turn(self, **kwargs):
+            response = await super().start_turn(**kwargs)
+            response["event"]["event_payload_json"]["return_after_gap"].update(
+                elapsed_seconds=gap, prior_continuation_state="none",
+                status="eligible" if gap >= 300 else "below_threshold",
+                threshold_met=gap >= 300,
+                reason_code="return_gap_elapsed" if gap >= 300 else "return_gap_below_threshold",
+            )
+            return response
+
+        async def evaluate_presence(self, **kwargs):
+            if gap < 300:
+                return await FakeRuntime.evaluate_presence(self, **kwargs)
+            return await super().evaluate_presence(**kwargs)
+
+    class ProfileMemory(ReturnMemoryStore):
+        async def resolve_profile(self, **kwargs):
+            profile = await super().resolve_profile(**kwargs)
+            profile["retrieval_policy"] = (
+                {"scope": profile_scope, "k": 5, "min_score": 0.3} if profile_scope else {}
+            )
+            return profile
+
+    memory, runtime, wire = ProfileMemory(), OrdinaryRuntime(), []
+    retrieve = memory.retrieve_bundle
+
+    async def bms(request):
+        assert request.url.path == "/v2/conversations/conv-1/retrieve"
+        body = json.loads(request.content)
+        wire.append(body)
+        assert not getattr(runtime, "timing_calls", [])
+        response = await retrieve(
+            request_id=body["request_id"], conversation_id="conv-1", owner_id=body["owner_id"],
+            retrieval=body["retrieval"], query=body["query"],
+        )
+        return httpx.Response(200, json=response)
+
+    client = MemoryStoreClient("http://bms.test", "fixture-key")
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(bms))
+    await client.open()
+    memory.retrieve_bundle = client.retrieve_bundle
+    payload = _base_payload(conversation_id="conv-1", messages=[{
+        "role": "user", "content": "When does the prism inspection start?",
+    }])
+    payload.pop("retrieval", None)
+    if explicit_scope:
+        payload["retrieval"] = {"scope": explicit_scope, "k": 2}
+    try:
+        out, runtime, provider, memory = await _run_timing_turn(
+            tmp_path, runtime=runtime, memory=memory, payload=payload,
+        )
+    finally:
+        await client.close()
+    assert out["status"] == "ok"
+    assert len(wire) == len(runtime.timing_calls) == len(provider.calls) == 1
+    assert wire[0]["mode"] == "augmented"
+    expected = ({"scope": explicit_scope, "k": 2} if explicit_scope else {
+        "scope": profile_scope, "k": 5, "min_score": 0.3, "time_window": "all",
+        "retrieval_mode": "balanced",
+    } if profile_scope else None)
+    assert wire[0]["retrieval"] == expected
+    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
+    assert trace["turn_state"]["return_after_gap"]["elapsed_seconds"] == gap
+    assert trace["return_resume_context"] == {"status": "not_requested"}
+    assert trace["runtime_timing"]["result"]["timing_policy"] == "answer_now"
+    assert ("Do not automatically recap" in str(provider.calls[0]["messages"])) == (gap >= 300)
