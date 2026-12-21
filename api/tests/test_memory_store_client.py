@@ -743,3 +743,69 @@ async def test_list_delivered_suggestions_contract(service):
     assert calls[0].url.path == "/v1/proactive/suggestions"
     assert dict(calls[0].url.params) == {"owner_id": "owner", "delivery_status": "delivered"}
     assert calls[0].headers["X-API-Key"] == "test-key"
+
+@pytest.mark.asyncio
+async def test_promoted_memory_search_posts_private_body(service):
+    client, responses, calls = service
+    responses.append({"memories": []})
+    assert await client.search_promoted_memories(
+        request_id="r", owner_id="owner", query="Tuesday routine", limit=5,
+    ) == {"memories": []}
+    assert calls[0].method == "POST"
+    assert calls[0].url.path == "/v1/internal/memory/search"
+    assert not calls[0].url.query
+    assert json.loads(calls[0].content) == {
+        "owner_id": "owner", "query": "Tuesday routine", "limit": 5,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    httpx.Response(404), httpx.Response(405), httpx.Response(422), httpx.Response(503),
+    httpx.Response(200, content=b"not json"),
+    httpx.Response(200, content=b"x" * 65537),
+    httpx.Response(200, json={"memories": [None] * 11}),
+])
+async def test_promoted_memory_search_fails_closed_without_query_leak(service, response):
+    client, responses, calls = service
+    responses.append(response)
+    with pytest.raises(RuntimeError, match="memory_search_unavailable") as error:
+        await client.search_promoted_memories(
+            request_id="r", owner_id="owner", query="PRIVATE_SENTINEL", limit=5,
+        )
+    assert "PRIVATE_SENTINEL" not in str(error.value)
+    assert len(calls) == 1 and calls[0].method == "POST" and not calls[0].url.query
+
+
+@pytest.mark.asyncio
+async def test_promoted_memory_search_timeout_is_sanitized():
+    async def handler(request):
+        raise httpx.ReadTimeout("PRIVATE_SENTINEL", request=request)
+    client = MemoryStoreClient("http://memory", "test-key")
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    await client.open()
+    try:
+        with pytest.raises(RuntimeError, match="memory_search_unavailable") as error:
+            await client.search_promoted_memories(
+                request_id="r", owner_id="owner", query="PRIVATE_SENTINEL", limit=5,
+            )
+        assert "PRIVATE_SENTINEL" not in str(error.value)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("members", [
+    '"sensitivity":"restricted","sensitivity":"low"',
+    '"sensitivity":"low","sensitivity":"restricted"',
+])
+async def test_promoted_search_rejects_duplicate_nested_policy_members(service, members, caplog):
+    client, responses, calls = service
+    body = ('{"memories":[{"policy_metadata":{' + members + '}}]}').encode()
+    responses.append(httpx.Response(200, content=body))
+    with pytest.raises(RuntimeError, match="memory_search_unavailable") as exc:
+        await client.search_promoted_memories(
+            request_id="r", owner_id="owner", query="PRIVATE_SENTINEL", limit=5,
+        )
+    assert "PRIVATE_SENTINEL" not in str(exc.value) + caplog.text
+    assert len(calls) == 1

@@ -211,7 +211,7 @@ def _decision_by_id(response: dict[str, Any] | None) -> dict[str, dict[str, Any]
             continue
         candidate_id = _clean_text(item.get("candidate_id"), limit=160)
         strategy = item.get("mention_strategy")
-        if candidate_id and strategy in SAFE_STRATEGIES:
+        if candidate_id and isinstance(strategy, str) and strategy in SAFE_STRATEGIES:
             out[candidate_id] = item
     return out
 
