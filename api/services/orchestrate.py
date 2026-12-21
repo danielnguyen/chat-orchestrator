@@ -11381,7 +11381,12 @@ async def orchestrate_chat(
         local_only = sensitivity_local_only or profile_local_only
         cost_mode = routing_policy.get("cost_mode")
         latency_mode = routing_policy.get("latency_mode")
-        if ((turn_state_trace.get("return_after_gap") or {}).get("status") == "eligible"
+        return_snapshot = turn_state_trace.get("return_after_gap") or {}
+        # Scope continuations before retrieval; timing is evaluated only afterward.
+        # An elapsed gap alone must preserve the ordinary question's effective scope.
+        if (conversation_resolution_trace.get("outcome") == "resume"
+                or (return_snapshot.get("status") == "eligible"
+                    and return_snapshot.get("prior_continuation_state") == "deferred_expansion")
                 or "continuation_context_requested" in restraint_trace.get("reason_summary", [])):
             effective_payload["retrieval"] = {**(effective_payload.get("retrieval") or {}),
                                               "scope": "conversation"}
