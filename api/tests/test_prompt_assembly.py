@@ -2287,3 +2287,148 @@ def test_tool_evidence_invalid_records_do_not_replace_original_history(value):
     assert build_recent_history({"bundle": {"recent": [
         {"role": "assistant", "content": "Original.", "tool_evidence": value},
     ]}}) == [{"role": "assistant", "content": "Original."}]
+
+
+def _verified_save_bundle():
+    return {
+        "request_id": "rid-save", "conversation_id": "fresh-conversation",
+        "bundle": {"recent": [], "semantic": [], "artifact_refs": [], "verified_saves": [{
+            "memory_id": "00000000-0000-4000-8000-000000000001", "owner_id": "owner",
+            "memory_type": "core", "summary": "The session starts at 05:40.",
+            "source_refs": [{"ref_type": "github_issue", "ref_id": "synthetic#7",
+                             "support_kind": "explicit_user_request"}],
+            "version_digest": "a" * 64, "matched_by": ["keyword"], "semantic_score": None,
+        }]},
+    }
+
+
+def _admitted_save_bundle(bundle):
+    from services.memory_recall_composition import admit_verified_saves
+
+    return admit_verified_saves(bundle, request_id="rid-save", conversation_id="fresh-conversation",
+                                owner_id="owner", permitted=True)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("memory_id", None), ("memory_id", "not-a-uuid"), ("owner_id", None),
+    ("owner_id", "other-owner"), ("memory_type", None), ("summary", None),
+    ("summary", ""), ("summary", "x" * 4001), ("version_digest", None),
+    ("version_digest", "not-a-digest"), ("source_refs", None), ("source_refs", []),
+    ("source_refs", [{}]), ("matched_by", None), ("matched_by", []),
+    ("matched_by", ["unverified"]), ("matched_by", [["keyword"]]),
+    ("matched_by", ["keyword", "keyword"]), ("semantic_score", float("nan")),
+])
+@pytest.mark.parametrize("missing", [False, True])
+def test_verified_save_malformed_fields_preserve_history(key, value, missing):
+    from services.memory_recall_composition import build_recall_candidates
+
+    bundle = _verified_save_bundle()
+    history = {"role": "assistant", "content": "Ordinary unrelated history."}
+    bundle["bundle"]["recent"] = [history]
+    save = bundle["bundle"]["verified_saves"][0]
+    if missing:
+        save.pop(key)
+    else:
+        save[key] = value
+    admitted = _admitted_save_bundle(bundle)
+    # The v2 optional score defaults to null for a keyword-only hit.
+    valid = missing and key == "semantic_score"
+    assert len(build_recall_candidates(admitted)) == int(valid)
+    assert admitted["bundle"]["recent"] == [history]
+
+
+@pytest.mark.parametrize("score", [
+    None, float("nan"), float("inf"), True, "0.8", -2, 2, 10 ** 1000,
+])
+def test_verified_save_semantic_path_requires_finite_score(score):
+    bundle = _verified_save_bundle()
+    bundle["bundle"]["verified_saves"][0].update(matched_by=["semantic"], semantic_score=score)
+    assert _admitted_save_bundle(bundle)["bundle"]["verified_saves"] == []
+
+
+def test_verified_save_ranking_provenance_deduplication_selection_and_grounding():
+    from copy import deepcopy
+
+    from services.memory_recall_composition import build_recall_candidates
+
+    bundle = _verified_save_bundle()
+    save = bundle["bundle"]["verified_saves"][0]
+    second = deepcopy(save)
+    second.update(memory_id="00000000-0000-4000-8000-000000000002",
+                  summary="A competing session starts at 06:30.",
+                  matched_by=["semantic"], semantic_score=0.88)
+    third = deepcopy(second)
+    third.update(memory_id="00000000-0000-4000-8000-000000000003")
+    fourth = deepcopy(third)
+    fourth.update(memory_id="00000000-0000-4000-8000-000000000004")
+    bundle["bundle"]["verified_saves"] = [save, second, third, fourth]
+    bundle["bundle"]["semantic"] = [_memory_item(save["memory_id"], "duplicate save text")]
+    admitted = _admitted_save_bundle(bundle)
+    candidates = build_recall_candidates(admitted)
+    assert [c["candidate_id"] for c in candidates] == [
+        s["memory_id"] for s in [save, second, third]
+    ]
+    assert candidates[0]["source_refs"] == save["source_refs"]
+    assert candidates[0]["metadata"]["version_digest"] == save["version_digest"]
+    assert candidates[0]["metadata"]["matched_by"] == ["keyword"]
+    assert candidates[0]["relevance_score"] == 1.0
+    assert candidates[1]["relevance_score"] == 0.88
+    decisions = {"request_id": "rid-save", "owner_id": "owner", "decisions": [
+        _recall_decision(save["memory_id"], "explicit_callback"),
+        _recall_decision(second["memory_id"], "implicit", decision="implicit_only",
+                         prompt_eligible=False),
+        _recall_decision(third["memory_id"], "none", decision="suppress"),
+    ]}
+    out = compose_memory_recall_context(retrieval_bundle=admitted, recall_response=decisions,
+                                        episode_response=None)
+    assert out.explicit_callbacks == []
+    assert [s["memory_id"] for s in out.retrieval_bundle["bundle"]["verified_saves"]] == [
+        save["memory_id"], second["memory_id"],
+    ]
+    assert out.retrieval_bundle["bundle"]["semantic"] == []
+    assert out.brief_grounding["sources"][0]["id"] == save["memory_id"]
+    assert out.brief_grounding["sources"][0]["source_refs"][0]["ref_id"] == "synthetic#7"
+    assert "duplicate save text" not in str(out.prompt_messages)
+    assert "ambiguous alternatives" in out.prompt_messages[0]["content"]
+    duplicate = _verified_save_bundle()
+    duplicate["bundle"]["verified_saves"] *= 3
+    assert len(build_recall_candidates(_admitted_save_bundle(duplicate))) == 1
+
+
+@pytest.mark.parametrize("limit", [300, 4096])
+def test_verified_save_uses_existing_prompt_budget(limit):
+    from services.prompt_budget import PromptBudgetContract, ProviderAttempt
+
+    bundle = _admitted_save_bundle(_verified_save_bundle())
+    save = bundle["bundle"]["verified_saves"][0]
+    save["summary"] = "Private synthetic saved context. " * 100
+    composition = compose_memory_recall_context(
+        retrieval_bundle=bundle, recall_response={
+            "request_id": "rid-save", "owner_id": "owner",
+            "decisions": [_recall_decision(save["memory_id"], "implicit",
+                                           decision="implicit_only", prompt_eligible=False)],
+        }, episode_response=None,
+    )
+    contract = PromptBudgetContract(
+        attempts=[ProviderAttempt(model="test", provider="local", max_context_tokens=limit,
+                                  role="primary")], output_token_reserve=0, context_safety_margin=0,
+    )
+    def assemble():
+        return assemble_prompt(
+            profile={"prompt_overlay": "Keep this persona."},
+            retrieval_bundle=composition.retrieval_bundle,
+            memory_recall_messages=composition.prompt_messages,
+            memory_recall_trace=composition.trace,
+            current_messages=[{"role": "user", "content": "Current question."}],
+            prompt_budget_contract=contract,
+        )
+    if limit == 300:
+        from services.prompt_budget import PromptBudgetError
+        with pytest.raises(PromptBudgetError, match="required_prompt_content_exceeds_budget"):
+            assemble()
+        return
+    out = assemble()
+    text = "\n".join(message["content"] for message in out.messages)
+    assert "Private synthetic saved context." in text
+    assert "Keep this persona." in text and "Current question." in text
+    assert save["summary"] not in str(out.trace)
