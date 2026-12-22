@@ -11158,19 +11158,22 @@ async def orchestrate_chat(
             client_id=payload.get("client_id"),
         )
         effective_payload = apply_profile_to_request(profile, payload)
+        # Conversational reads share the validated no-row default on known surfaces.
+        # Presence, ambient listening and thread admission retain their own gates.
+        conversational_surface_allowed = (
+            resolve_privacy_surface(effective_payload) != "unknown_surface"
+            and (
+                surface_permission["surface_permission_status"] == "unconfigured"
+                or (surface_permission["surface_permission_status"] == "configured"
+                    and surface_permission["conversation_context_allowed"] is True)
+            )
+        )
         calibration_mode, calibration_source = _resolve_calibration(payload, profile)
         effective_payload["calibration_mode"] = calibration_mode
-        if conversation_resolution_trace.get("mode") == "compatibility_create_new" or (
-            conversation_resolution_trace.get("outcome") == "create_new" and any(
-                reason in conversation_resolution_trace.get("reason_codes", [])
-                for reason in (
-                    "surface_context_denied", "surface_permission_absent",
-                    "surface_permission_unavailable",
-                )
-            )
-        ):
-            # New requested help must not re-import the ineligible retained thread
-            # through an owner/client-scoped retrieval request.
+        if (conversation_resolution_trace.get("mode") == "compatibility_create_new"
+                or not conversational_surface_allowed):
+            # Thread participation governs continuation, not an authorized owner search.
+            # Restricted surfaces and compatibility fallback keep conversation scope.
             effective_payload["retrieval"] = {
                 **(effective_payload.get("retrieval") or {}), "scope": "conversation",
             }
@@ -11384,9 +11387,8 @@ async def orchestrate_chat(
         return_snapshot = turn_state_trace.get("return_after_gap") or {}
         # Scope continuations before retrieval; timing is evaluated only afterward.
         # An elapsed gap alone must preserve the ordinary question's effective scope.
-        if (conversation_resolution_trace.get("outcome") == "resume"
-                or (return_snapshot.get("status") == "eligible"
-                    and return_snapshot.get("prior_continuation_state") == "deferred_expansion")
+        if ((return_snapshot.get("status") == "eligible"
+             and return_snapshot.get("prior_continuation_state") == "deferred_expansion")
                 or "continuation_context_requested" in restraint_trace.get("reason_summary", [])):
             effective_payload["retrieval"] = {**(effective_payload.get("retrieval") or {}),
                                               "scope": "conversation"}
@@ -12176,16 +12178,6 @@ async def orchestrate_chat(
             "recall_status": "not_requested",
             "episode_status": "not_requested",
         }
-        # Conversational reads share the validated no-row default on known surfaces.
-        # Presence, ambient listening and thread admission retain their own gates.
-        conversational_surface_allowed = (
-            resolve_privacy_surface(effective_payload) != "unknown_surface"
-            and (
-                surface_permission["surface_permission_status"] == "unconfigured"
-                or (surface_permission["surface_permission_status"] == "configured"
-                    and surface_permission["conversation_context_allowed"] is True)
-            )
-        )
         retrieval_bundle = admit_verified_saves(
             retrieval_bundle, request_id=request_id, conversation_id=conversation_id,
             owner_id=payload["owner_id"], permitted=bool(
