@@ -12176,16 +12176,22 @@ async def orchestrate_chat(
             "recall_status": "not_requested",
             "episode_status": "not_requested",
         }
+        # Conversational reads share the validated no-row default on known surfaces.
+        # Presence, ambient listening and thread admission retain their own gates.
+        conversational_surface_allowed = (
+            resolve_privacy_surface(effective_payload) != "unknown_surface"
+            and (
+                surface_permission["surface_permission_status"] == "unconfigured"
+                or (surface_permission["surface_permission_status"] == "configured"
+                    and surface_permission["conversation_context_allowed"] is True)
+            )
+        )
         retrieval_bundle = admit_verified_saves(
             retrieval_bundle, request_id=request_id, conversation_id=conversation_id,
             owner_id=payload["owner_id"], permitted=bool(
                 recall_personalization_allowed
                 and not suppression_reason and not dependency_failure_reason
-                and surface_permission["surface_permission_status"] == "configured"
-                and surface_permission["conversation_context_allowed"] is True
-                and resolve_privacy_surface(effective_payload) in {
-                    "telegram_private", "voice_private", "desktop_private", "mobile_private",
-                }
+                and conversational_surface_allowed
                 and (retrieval_boundary.retrieval or {}).get("scope") == "owner"
                 and not persona_containment_enabled
                 and mandatory_policy.containment_policy is None
@@ -13957,13 +13963,7 @@ async def orchestrate_chat(
         read_tools = []
         read_sources = []
         read_evidence: list[dict[str, Any]] = []
-        # Only ordinary reads default to allowed for a validated absent BMS row.
-        # Presence, ambient listening and memory permissions keep their own gates.
         permission_status = surface_permission["surface_permission_status"]
-        read_permission_allowed = (
-            permission_status == "unconfigured"
-            or surface_permission["conversation_context_allowed"] is True
-        )
         read_unavailable_reason = next((reason for blocked, reason in (
             (not evidence_provider_allowed, "provider_not_called"),
             (evidence_provider_call, "evidence_route"),
@@ -13971,8 +13971,8 @@ async def orchestrate_chat(
             (pending_continuation is not None, "pending_continuation"),
             (read_max_inferences < 2, "inference_budget"),
             (permission_status == "unavailable", "surface_permission_unavailable"),
-            (not read_permission_allowed, "surface_context_denied"),
             (resolve_privacy_surface(effective_payload) == "unknown_surface", "unknown_surface"),
+            (not conversational_surface_allowed, "surface_context_denied"),
             (privacy_prompt_suppressed, "privacy_suppressed"),
             (bool(suppression_reason), "retrieval_suppressed"),
             (bool(dependency_failure_reason), "dependency_failure"),

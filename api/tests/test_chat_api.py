@@ -2943,17 +2943,31 @@ async def test_configured_main_chat_invalid_selection_is_provider_free(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile_name", ["data", "mavis"])
 @pytest.mark.parametrize("match", ["keyword", "semantic"])
-@pytest.mark.parametrize("gap", [None, 299, 300, 301, 14400])
-@pytest.mark.parametrize("scenario", [
-    "eligible", "older_bundle", "owner_mismatch", "request_mismatch", "conversation_mismatch",
-    "missing_request", "missing_conversation", "suppressed", "unavailable_selection",
-    "unbound_selection", "denied_surface", "unavailable_permission", "absent_permission",
-    "conversation_scope", "client_scope", "compatibility", "containment", "allowed_domains",
-    "blocked_domains", "personalization_suppressed", "unknown_surface", "fallback",
-    "unrelated", "missing_detail", "ambiguous", "instructions", "privacy_suppressed",
+@pytest.mark.parametrize("scenario,gap,surface,permission_case", [
+    (scenario, gap, "telegram", "default")
+    for gap in (None, 299, 300, 301, 14400)
+    for scenario in (
+        "eligible", "older_bundle", "owner_mismatch", "request_mismatch", "conversation_mismatch",
+        "missing_request", "missing_conversation", "suppressed", "unavailable_selection",
+        "unbound_selection", "denied_surface", "unavailable_permission", "absent_permission",
+        "conversation_scope", "client_scope", "compatibility", "containment", "allowed_domains",
+        "blocked_domains", "personalization_suppressed", "unknown_surface", "fallback",
+        "unrelated", "missing_detail", "ambiguous", "instructions", "privacy_suppressed",
+    )
+] + [
+    ("eligible", None, surface, permission)
+    for surface in (
+        "desktop_private", "mobile_private", "telegram_private", "voice_private",
+        "car_voice_possible_passenger", "glasses_public_or_semi_public", "notification_preview",
+        "g2", "car", "notification", "alexa", "unfamiliar-hologram",
+    )
+    for permission in (
+        "configured", "unconfigured", "denied", "malformed", "missing", "unavailable",
+        "wrong_owner", "wrong_surface", "invalid_unconfigured",
+    )
 ])
 async def test_verified_saves_reach_final_chat_request(
-    monkeypatch, tmp_path, caplog, profile_name, match, scenario, gap,
+    monkeypatch, tmp_path, caplog, profile_name, match, scenario, gap, surface, permission_case,
 ):
     import json
     from uuid import uuid4
@@ -3026,6 +3040,12 @@ async def test_verified_saves_reach_final_chat_request(
                                   for item in kwargs["candidates"]]}
 
     eligible = scenario in {"eligible", "fallback", "missing_detail", "ambiguous", "instructions"}
+    eligible = eligible or (scenario == "absent_permission" and gap is None)
+    if permission_case != "default":
+        eligible = (permission_case in {"configured", "unconfigured"}
+                    and surface != "unfamiliar-hologram")
+        models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                                   "    provider: cloud"))
     memory = Memory()
     memory.create_conversation_response["conversation_id"] = conversation_id
     controlled_answer = {
@@ -3083,6 +3103,34 @@ async def test_verified_saves_reach_final_chat_request(
             "conversation_context_allowed": False, "proactive_presence_allowed": False,
             "ambient_listening_allowed": False, "created_at": None, "updated_at": None,
         }
+    if permission_case != "default":
+        permission = {
+            "owner_id": "owner", "surface": surface, "configured": True,
+            "conversation_context_allowed": True, "proactive_presence_allowed": False,
+            "ambient_listening_allowed": False, "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }
+        if permission_case in {"unconfigured", "invalid_unconfigured"}:
+            permission.update(configured=False, conversation_context_allowed=False,
+                              created_at=None, updated_at=None)
+        if permission_case == "invalid_unconfigured":
+            permission["conversation_context_allowed"] = True
+        if permission_case == "denied":
+            permission["conversation_context_allowed"] = False
+        if permission_case == "malformed":
+            permission.pop("configured")
+        if permission_case == "wrong_owner":
+            permission["owner_id"] = "another-owner"
+        if permission_case == "wrong_surface":
+            permission["surface"] = "another-surface"
+        if permission_case == "unavailable":
+            memory.permission_error = RuntimeError("synthetic unavailable")
+        memory.permission_response = permission
+        if permission_case == "missing":
+            async def missing_permission(**kwargs):
+                memory.permission_calls = getattr(memory, "permission_calls", []) + [kwargs]
+                return None
+            memory.get_presence_surface_permission = missing_permission
     if scenario == "compatibility":
         runtime = None
     if scenario == "personalization_suppressed":
@@ -3146,6 +3194,21 @@ async def test_verified_saves_reach_final_chat_request(
                             "style_envelope": {"sentence_length": "short"}},
         "messages": [{"role": "user", "content": query}],
     }
+    if permission_case != "default":
+        payload["surface"] = surface
+        payload["surface_context"] = {}
+        if surface == "g2":
+            # g2-gateway src/routes/turn.ts, voice_transcribed ask.
+            payload["surface_context"] = {
+                "surface_type": "wearable_hud", "interaction_mode": "voice_mediated",
+                "spoken_output": False, "active_task_mode": True, "latency_preference": "low",
+                "verbosity_target": "short", "allows_expansion": False,
+                "output_format": "plain_text",
+                "style_envelope": {"directness": "high", "warmth": "medium",
+                                   "playfulness_budget": "none", "sentence_length": "short",
+                                   "technical_density": "low", "formality_range": "casual",
+                                   "repetition_sensitivity": "high"},
+            }
     if gap is not None:
         payload["conversation_id"] = conversation_id
     if scenario in {"conversation_scope", "client_scope"}:
@@ -3182,6 +3245,20 @@ async def test_verified_saves_reach_final_chat_request(
         return
     if scenario != "compatibility":
         assert response.json()["conversation_id"] == conversation_id
+    assert memory.permission_calls == [{"owner_id": "owner", "surface": payload["surface"]}]
+    if permission_case != "default":
+        exposure = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"][
+            "ordinary_read_exposure"
+        ]
+        expected_tools = (["search_personal_sources", "read_personal_worksheet",
+                           "read_recent_notifications"] if eligible else [])
+        assert exposure["offered_names"] == expected_tools
+        assert exposure["offered_count"] == len(expected_tools)
+        assert [tool["function"]["name"] for tool in provider.calls[0].get("tools", [])] == (
+            expected_tools
+        )
+        candidates = getattr(memory, "recall_calls", [])
+        assert bool(candidates) is eligible
     assert len(memory.retrieve_calls) == 1
     assert len(provider.calls) == (2 if scenario == "fallback" else 1)
     if eligible:
