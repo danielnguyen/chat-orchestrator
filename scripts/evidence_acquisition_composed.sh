@@ -774,7 +774,7 @@ assert_advisory_trace() {
     and .retrieval.prompt_assembly.capabilities.dispatch_completed == false
     and .retrieval.prompt_assembly.capabilities.follow_up.call_count == 0
     and .retrieval.prompt_assembly.capabilities.action_summary.attempted == false
-    and .retrieval.prompt_assembly.memory_episode_recall_composition.final_callback_applied == false
+    and (.retrieval.prompt_assembly | has("memory_episode_recall_composition") | not)
     and .retrieval.prompt_assembly.claim_capture.enabled == false
     and .prompt.evidence_acquisition.response_digest == $response_digest
   ' <<<"$trace" >/dev/null
