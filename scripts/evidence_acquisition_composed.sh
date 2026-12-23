@@ -6309,21 +6309,49 @@ except (AssertionError, KeyError, TypeError, ValueError, RuntimeError):
 
   provider_post "/fixture/reset" '{}'
   reset_dsa_audit
-  response="$(run_history_current_turn "$owner" "$client" "$conversation_id" "What supported that?")"
+  question="What supported that?"
+  response="$(run_history_current_turn "$owner" "$client" "$conversation_id" "$question")"
   request_id="$(jq -er '.request_id' <<<"$response")"
   trace="$(fetch_trace "$request_id")"
   calls="$(fetch_provider_calls "$request_id")"
+  diagnostics="$(runtime_diagnostics_from_trace "$trace")"
   audit="$(fetch_dsa_audit)"
   assert_jq "history.h7.later_targets_compound" "$trace" '
     .prompt.history_followup.bms_call_count == 1
-    and .prompt.history_followup.bms_resolution_status == "no_record"
-    and .prompt.history_followup.bms_reason_code == "direct_record_absent_lineage_absent"
+    and .prompt.history_followup.bms_resolution_status == null
+    and .prompt.history_followup.bms_reason_code == null
+    and .prompt.history_followup.resolved_record_kind == null
     and .prompt.history_followup.resolution_source == "none"
     and .prompt.history_followup.lineage_dereference_count == 0
     and .prompt.history_followup.lineage_result == "absent"
-    and .prompt.history_followup.answer_provider_call_count == 0
+    and .prompt.history_followup.render_status == null
+    and (.model_calls | length) == 1
+    and (.retrieval.prompt_assembly.ordinary_reads.call_count // 0) == 0
+    and (.retrieval.prompt_assembly.capabilities.executor_call_count // 0) == 0
   '
-  jq -e '([.calls[] | select(.kind == "chat")] | length) == 0' <<<"$calls" >/dev/null
+  assert_jq "history.h7.ordinary_provider" "$calls" '
+    [.calls[] | select(.kind == "chat")] as $answers
+    | ($answers | length) == 1
+    and any($answers[0].normalized_messages[];
+      .role == "user" and .content == $question)
+    and any($answers[0].normalized_messages[].content; contains($compound))
+    and all($answers[0].normalized_messages[].content;
+      (contains($root) or contains("history_root_lineage")
+       or contains("root_assistant_message_id")) | not)
+  ' --arg question "$question" --arg compound "$answer" --arg root "$root_message_id"
+  assert_jq "history.h7.ordinary_answer" "$response" '
+    .status == "ok" and .selected_model != "not_called"
+    and .claim_id == null and .claim_record_status == null
+  '
+  assert_persisted_answer_matches "$conversation_id" "$request_id" "$(jq -er '.answer' <<<"$response")"
+  assert_request_persistence_counts "$conversation_id" "$request_id" 0
+  assert_history_trace_privacy "$trace" "$question" "$HISTORY_ORIGINAL_ANSWER"
+  test "$(psql_exec -At -c "
+    SELECT metadata ? 'history_root_lineage' FROM messages
+    WHERE conversation_id = '$conversation_id' AND role = 'assistant'
+      AND metadata->>'request_id' = '$request_id';
+  ")" = "f"
+  assert_evidence_runtime_events "$diagnostics" "$request_id" 0 0 0 0
   assert_dsa_operation_counts "$audit" 0 0 0
   case "$(jq -c . <<<"$response")$(jq -c '.prompt.history_followup' <<<"$trace")" in
     *"$root_message_id"*|*history-root-lineage*)
