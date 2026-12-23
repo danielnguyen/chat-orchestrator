@@ -40767,7 +40767,7 @@ async def test_runtime_presence_common_seam_persists_exact_enforced_help(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("calibration_mode", ["strict", "moderate", "exploratory"])
-async def test_permission_create_new_cannot_reimport_retained_owner_context(
+async def test_permission_create_new_preserves_authorized_owner_search(
     tmp_path, calibration_mode,
 ):
     memory, runtime = FakeMemoryStore(), FakeRuntime()
@@ -40788,13 +40788,6 @@ async def test_permission_create_new_cannot_reimport_retained_owner_context(
             "policy_version": "continuation-selection.v1",
         },
     }
-    raw_retrieve = memory.retrieve_bundle
-
-    async def scoped_retrieve(**kwargs):
-        assert kwargs["retrieval"]["scope"] == "conversation"
-        return await raw_retrieve(**kwargs)
-
-    memory.retrieve_bundle = scoped_retrieve
     result, runtime, provider, memory = await _run_timing_turn(
         tmp_path, memory=memory, runtime=runtime,
         payload=_base_payload(
@@ -40805,7 +40798,7 @@ async def test_permission_create_new_cannot_reimport_retained_owner_context(
     )
     assert result["status"] == "ok"
     assert len(memory.permission_calls) == len(runtime.continuation_selection_calls) == 1
-    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "conversation"
+    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "owner"
     assert len(provider.calls) == 1
 
 
@@ -41259,7 +41252,7 @@ async def test_selector_resume_preserves_omitted_id_normal_continuation(tmp_path
     assert trace["runtime_timing"]["result"]["reason_codes"][0] == "continuation_resume"
     assert trace["return_resume_context"] == {"status": "not_requested"}
     assert trace["turn_state"]["return_after_gap"]["status"] == status
-    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "conversation"
+    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "owner"
     assert not memory.create_conversation_calls
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [
         out["answer"]

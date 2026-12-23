@@ -1064,20 +1064,64 @@ Full composed functional CI and independent exact-head OpenHands review remain
 required. These fixtures prove selection and protocol behavior, not live Qwen
 quality or tool use; those remain pending owner rollout and acceptance.
 
-## Historical tool evidence
+## Recall simplification (#312)
 
-Run `pytest api/tests/test_mcp_discovery.py api/tests/test_prompt_assembly.py`
-for generic two-turn retention, an independently initialized provider, unfamiliar
-inventory and observatory tools, all fixed ordinary read tools, failures,
-truncation, scope rejection, containment and memory-hygiene checks. These fixtures
-inspect durable persistence and actual provider-bound messages; provider responses
-are scripted and do not establish live model quality. Source canaries must remain
-out of traces and logs. Full API, prompt-budget, replay, naming, composed checks
-and independent review remain required.
+The bounded correction from `be8b3e7` aligns the five superseded scope assertions
+with owner-authorized search and shares one continuation-context decision across
+scope selection and retrieval failure handling. Selecting a chat, switching a
+recognized device, or an elapsed gap alone does not narrow the effective profile
+or request scope. Explicit/deferred continuation, canonical writes, admission,
+containment, domains and surface restrictions retain their existing boundaries.
 
-The matching BMS change adds only an optional recent-message projection from
-existing metadata. Deploy both reviewed changes before live acceptance. In one
-conversation, request a read and then ask an indirect question about a detail
-omitted from its first answer; repeat with an unrelated tool and a failed read.
-Check that historical results are distinguished from fresh reads and failures
-from successful evidence. Old conversations cannot recover discarded receipts.
+Ordinary read results now remain in the current provider exchange. CO persists
+the actual user/assistant conversation and existing source references, without
+copying tool bodies or excerpts into assistant-message metadata. Recent-history
+assembly ignores legacy `tool_evidence`; no stored history is migrated or erased.
+Speaker attribution, current-turn protocol results, explicit acquisition records,
+action receipts and explicit-save authorization remain separate contracts.
+
+The automatic broad-retrieval replacement is **blocked and not implemented**.
+At BMS `54a6a15215520922f77ad77f6fe592cb79985f4c`:
+
+- `api/main.py:get_conversation_messages` returns an exact owner-selected transcript.
+  `api/storage/postgres.py:get_conversation_messages` explicitly bypasses automatic
+  provider-disclosure policy. `api/models.py:ConversationMessage` returns content
+  and speaker attribution but no policy metadata for enforcing containment or
+  memory-domain restrictions in CO.
+- `api/services/retrieval.py:build_retrieval_response_payload` still calls
+  `build_retrieval_bundle` in raw mode. That path embeds/searches the query through
+  `retrieve_ranked_messages`; raw is not a search-free current-chat read.
+
+The smallest missing capability is a bounded, owner/current-chat canonical read
+that preserves automatic provider-disclosure controls and speaker attribution
+without semantic retrieval. Replacing v2 with the unrestricted transcript would
+bypass a required boundary. BMS changes are outside this assignment. Until that
+contract exists, CO retains its existing single automatic v2 retrieval and recall
+selection; no second competing model-directed memory path was added. Casual-turn
+zero-search behavior, model-directed search for explicit recall requests, and
+explicit-save visibility under that design remain unverified and undelivered.
+
+The existing two-turn MCP fixture uses a synthetic issue with a unique detail
+omitted from the answer. It checks that the first provider sees the result, the
+summary survives into the next prompt, the omitted detail does not, source
+references remain available, and there is no second external lookup. Hygiene on/off,
+legacy/caller metadata, speaker attribution, prompt budgets and fixed-tool success
+and failure cases retain coverage. Removed retention-only combinations covered
+encoder truncation, six scope variants and six mandatory-copy variants; body
+metadata is now ignored universally, while existing mandatory-result, owner/thread,
+malformed-input and action suites continue to enforce their distinct boundaries.
+These are scripted protocol fixtures, not live-model or deployed-service evidence.
+
+Read shared AGENTS/WORKFLOW/AUTHORITY/ENGINEERING/OpenHands guidance at
+`ai-engineering` `deaf72203ea66fff7781adf39f6bb87cff0a17bd`, target AGENTS/validation,
+CO #248/#263/#268/#308/#310/#312, PR #313 and its exact-head review, and the BMS
+files above. The original five scope failures were reproduced before adjusting
+expectations; exact commands, final line counts and results are recorded on the PR.
+Full API, replay, prompt-budget, naming, composed functional CI and independent
+exact-head review remain required. Owner deployment and live acceptance are separate.
+
+For the renewed MVP assignment, implicit recall is outside acceptance. Equivalent
+explicit questions across Data and Mavis still require the same authorized facts
+and attribution, with no profile-specific re-verification. This comparison under
+the new search design is blocked with the replacement above; existing automatic
+recall fixtures do not establish the requested model-directed behavior.
