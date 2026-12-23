@@ -9363,9 +9363,11 @@ jq -e '
 jq -e '
   (.calls | map(select(.kind == "chat")) | length) == 2
   and (.calls | map(select(.kind == "chat")) | last | .has_current_memory_evidence == true)
-  and (.calls | map(select(.kind == "chat")) | all(.has_historical_memory_context == true))
+  and (.calls | map(select(.kind == "chat")) | first | .has_historical_memory_context == false)
+  and (.calls | map(select(.kind == "chat")) | last | .has_historical_memory_context == true)
   and (.calls | map(select(.kind == "chat")) | all(.has_forbidden_beta_in_current == false))
-  and (.calls | map(select(.kind == "chat")) | all(.has_beta_marker == true))
+  and (.calls | map(select(.kind == "chat")) | first | .has_beta_marker == false)
+  and (.calls | map(select(.kind == "chat")) | last | .has_beta_marker == true)
 ' <<<"$provider_calls" >/dev/null
 
 # Scenario B: only stale evidence remains uncertain/historical.
