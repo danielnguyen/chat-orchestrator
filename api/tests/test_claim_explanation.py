@@ -2758,12 +2758,7 @@ async def test_disabled_configuration_does_not_intercept_or_query_storage():
 async def test_immediate_prior_assistant_is_required_without_backward_scan(messages):
     memory_store = _MemoryStore()
     outcome = await _resolve(memory_store, messages=messages)
-    assert outcome.answer == (
-        "I can’t safely identify which earlier statement you mean from the supplied "
-        "conversation context. I did not perform a new verification."
-    )
-    assert outcome.trace["reason_code"] == "prior_assistant_unavailable"
-    assert memory_store.calls == []
+    assert outcome.handled is False and outcome.answer is None
 
 
 @pytest.mark.asyncio
@@ -3386,8 +3381,7 @@ async def test_no_records_and_unavailable_storage_use_honest_provider_free_fallb
     unavailable = await _resolve(
         _MemoryStore(error=RuntimeError("PRIVATE-DEPENDENCY-EXCEPTION"))
     )
-    assert no_record.trace["reason_code"] == "no_claim_records"
-    assert "don’t have a retained evidence record" in no_record.answer
+    assert no_record.handled is False and no_record.answer is None
     assert unavailable.trace["reason_code"] == "claim_records_unavailable"
     assert "couldn’t access the retained evidence record" in unavailable.answer
     assert "PRIVATE-DEPENDENCY-EXCEPTION" not in repr(unavailable)
@@ -3408,8 +3402,7 @@ async def test_newest_group_is_ambiguous_and_older_groups_are_never_selected():
     )
     older_match = _record(claim_id="claim-old", assistant_message_id="assistant-old")
     mismatch = await _resolve(_MemoryStore([newest_other, older_match]))
-    assert mismatch.trace["reason_code"] == "no_record_for_latest_response"
-    assert mismatch.trace["matched_record_count"] == 0
+    assert mismatch.handled is False and mismatch.answer is None
 
 
 @pytest.mark.asyncio
@@ -3567,10 +3560,7 @@ async def test_quoted_anchor_requires_case_punctuation_and_full_anchor(quoted_ta
         _MemoryStore([record]),
         messages=_quoted_messages(anchor=quoted_target),
     )
-    assert outcome.status == "degraded"
-    assert outcome.trace["reason_code"] == "quoted_claim_record_not_found"
-    assert outcome.trace["matched_record_count"] == 0
-    assert "did not perform a new verification" in outcome.answer
+    assert outcome.handled is False and outcome.answer is None
 
 
 @pytest.mark.asyncio
@@ -3684,7 +3674,7 @@ async def test_quoted_target_dependency_failure_and_private_no_match_are_bounded
         messages=_quoted_messages(anchor=private_target),
     )
     serialized = repr((no_match.answer, no_match.trace))
-    assert no_match.trace["reason_code"] == "quoted_claim_record_not_found"
+    assert no_match.handled is False
     assert private_target not in serialized
     assert private_record_anchor not in serialized
 
@@ -4593,7 +4583,7 @@ async def test_immediate_no_acquisition_record_is_accepted_without_provider_repl
 
 
 @pytest.mark.asyncio
-async def test_immediate_no_record_blocks_explicit_verification():
+async def test_immediate_no_record_leaves_ordinary_reads_available():
     store = _ImmediateMemoryStore(
         _immediate_response(
             record=None,
@@ -4614,16 +4604,13 @@ async def test_immediate_no_record_blocks_explicit_verification():
         surface="vscode",
     )
 
-    assert outcome.status == "degraded"
-    assert outcome.new_verification_requested is False
-    assert "did not perform a new verification" in outcome.answer
+    assert outcome.handled is False and outcome.new_verification_requested is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "reason"),
     [
-        ("no_record", "direct_record_absent_lineage_absent"),
         ("ambiguous", "direct_support_record_ambiguous"),
         ("invalid", "direct_support_record_invalid"),
         ("unavailable", "history_store_unavailable"),

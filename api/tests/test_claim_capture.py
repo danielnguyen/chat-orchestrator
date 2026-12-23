@@ -21,17 +21,6 @@ from services.claim_capture import (
 from settings import Settings
 
 
-def _source(*, freshness_state: str = "active", ref_id: str = "derived-text-1"):
-    return {
-        "owner_id": "owner",
-        "artifact_id": "artifact-1",
-        "file_path": "notes/current.txt",
-        "snippet": "PRIVATE-SOURCE-CONTENT",
-        "source_ref": {"ref_type": "derived_text", "ref_id": ref_id},
-        "freshness_state": freshness_state,
-    }
-
-
 def _settings(**overrides):
     values = {
         "ORCH_API_KEY": "key",
@@ -86,37 +75,22 @@ def test_general_evidence_reasoning_presentation_requires_complete_dependencies(
     assert configured.general_evidence_reasoning_presentation_enabled is True
 
 
-def _public_source(*, ref_id: str = "derived-text-1"):
-    return {
-        "artifact_id": "artifact-1",
-        "file_path": "notes/current.txt",
-        "snippet": "PRIVATE-SOURCE-CONTENT",
-        "source_ref": {"ref_type": "derived_text", "ref_id": ref_id},
-    }
-
-
 def _prepare(**overrides):
     values = {
         "enabled": True,
         "compound_verification_requested": False,
-        "trusted_governed_claim": None,
+        "trusted_governed_claim": TrustedGovernedClaim(
+            "The retained evidence supports the requested conclusion.", "external:record-1"
+        ),
         "runtime_available": True,
         "runtime_session_id": "runtime-session-1",
         "runtime_turn_id": "runtime-turn-1",
-        "answer": "The retained file reports that the setting is active.",
         "is_brief": False,
         "pending_action_present": False,
         "capability_requested": False,
         "capability_executed": False,
-        "callback_applied": False,
         "privacy_suppressed": False,
-        "retained_artifacts": [_source()],
-        "public_sources": [_public_source()],
-        "trace_references": [
-            {"ref_type": "derived_text", "ref_id": "derived-text-1"}
-        ],
         "owner_id": "owner",
-        "conversation_id": "conversation-1",
     }
     values.update(overrides)
     return prepare_claim_capture(**values)
@@ -515,51 +489,11 @@ async def _calibrate(state, runtime):
     )
 
 
-def test_single_sentence_and_one_retained_file_source_are_eligible():
-    state = _prepare(answer="  The retained file reports that the setting is active.  ")
-
-    assert state.trace == {
-        "enabled": True,
-        "eligibility_status": "eligible",
-        "calibration_status": "not_attempted",
-        "persistence_status": "not_attempted",
-        "reason_code": "single_claim_single_file_source",
-        "runtime_call_count": 0,
-        "storage_call_count": 0,
-        "evidence_count": 1,
-        "claim_id": None,
-        "claim_anchor_digest": None,
-        "acquisition_manifest_status": "not_applicable",
-        "acquisition_manifest_linked": False,
-    }
-    assert state.candidate.claim_anchor == "The retained file reports that the setting is active."
-    assert state.candidate.evidence_reference == {
-        "ref_type": "derived_text",
-        "ref_id": "derived-text-1",
-        "owner_id": "owner",
-        "conversation_id": "conversation-1",
-        "support_kind": "direct",
-        "authority": "user_report",
-        "freshness_state": "active",
-    }
-
-
-@pytest.mark.parametrize(
-    ("freshness", "expected"),
-    [
-        ("active", "active"),
-        ("stale", "stale"),
-        ("superseded", "superseded"),
-        ("corrected", "corrected"),
-        ("unknown_freshness", "unknown_freshness"),
-        ("not_applicable", "not_applicable"),
-        ("unsupported", "unknown_freshness"),
-        (None, "unknown_freshness"),
-    ],
-)
-def test_file_source_freshness_is_mapped_conservatively(freshness, expected):
-    state = _prepare(retained_artifacts=[_source(freshness_state=freshness)])
-    assert state.candidate.evidence_reference["freshness_state"] == expected
+def test_ordinary_file_answer_does_not_create_a_claim():
+    state = _prepare(trusted_governed_claim=None)
+    assert state.candidate is None
+    assert state.trace["reason_code"] == "not_governed_response"
+    assert state.trace["runtime_call_count"] == state.trace["storage_call_count"] == 0
 
 
 @pytest.mark.parametrize(
@@ -573,11 +507,6 @@ def test_file_source_freshness_is_mapped_conservatively(freshness, expected):
         ({"pending_action_present": True}, "action_response"),
         ({"capability_requested": True}, "action_response"),
         ({"capability_executed": True}, "action_response"),
-        ({"callback_applied": True}, "callback_response"),
-        ({"retained_artifacts": []}, "no_retained_file_source"),
-        ({"public_sources": []}, "no_retained_file_source"),
-        ({"retained_artifacts": [_source(), _source(ref_id="derived-text-2")]},
-         "multiple_retained_file_sources"),
     ],
 )
 def test_unsupported_response_paths_skip_capture(overrides, reason):
@@ -618,10 +547,6 @@ def test_trusted_governed_external_claim_uses_only_validated_reference():
             claim_anchor="The retained evidence supports the requested conclusion.",
             source_ref="external:record-1",
         ),
-        answer="PRIVATE PROVIDER JSON MUST NOT BECOME THE CLAIM ANCHOR",
-        retained_artifacts=[],
-        public_sources=[],
-        trace_references=[],
     )
 
     assert state.candidate is not None
@@ -678,76 +603,6 @@ def test_trusted_governed_claim_preserves_fail_closed_precedence(overrides, reas
     assert state.trace["reason_code"] == reason
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "First sentence. Second sentence.",
-        "# Heading",
-        "- list item",
-        "```text\nvalue\n```",
-        "First paragraph.\n\nSecond paragraph.",
-        "Is this active?",
-    ],
-)
-def test_ambiguous_or_structured_answers_skip_capture(answer):
-    state = _prepare(answer=answer)
-    assert state.candidate is None
-    assert state.trace["eligibility_status"] == "ineligible"
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "The file states that the setting is active.",
-        "The retained file reports that the setting is active.",
-        "According to this document, the setting is active.",
-        "the maintenance record lists the service as healthy.",
-    ],
-)
-def test_explicit_file_source_attribution_is_eligible(answer):
-    state = _prepare(answer=answer)
-    assert state.candidate is not None
-    assert state.candidate.claim_anchor == answer
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "The blue logo looks better.",
-        "This poem feels melancholy.",
-        "I think the setting is active.",
-        "The setting is probably active.",
-        "Thanks.",
-        "Wow!",
-        "That was hilarious.",
-        "The file is beautiful.",
-        "The file might be correct.",
-        "The file reports that the setting is active!",
-        "The very recently retained maintenance file reports that the setting is active.",
-    ],
-)
-def test_unattributed_or_nonfactual_sentence_is_ineligible(answer):
-    state = _prepare(answer=answer)
-    assert state.candidate is None
-    assert state.trace["reason_code"] == "factual_source_attribution_unavailable"
-
-
-def test_source_must_match_public_source_and_normal_trace_reference():
-    assert _prepare(public_sources=[_public_source(ref_id="other")]).candidate is None
-    assert _prepare(trace_references=[]).candidate is None
-    assert _prepare(retained_artifacts=[_source(ref_id="opaque")]).candidate is None
-
-
-def test_unretained_bundle_identity_is_not_selected_over_the_retained_source():
-    state = _prepare(
-        trace_references=[
-            {"ref_type": "derived_text", "ref_id": "unretained-derived-text"},
-            {"ref_type": "derived_text", "ref_id": "derived-text-1"},
-        ]
-    )
-    assert state.candidate.evidence_reference["ref_id"] == "derived-text-1"
-
-
 @pytest.mark.asyncio
 async def test_calibration_forwards_only_bounded_scope_anchor_and_evidence():
     state = _prepare()
@@ -763,7 +618,7 @@ async def test_calibration_forwards_only_bounded_scope_anchor_and_evidence():
         "surface": "vscode",
         "runtime_session_id": "runtime-session-1",
         "runtime_turn_id": "runtime-turn-1",
-        "claim_anchor": "The retained file reports that the setting is active.",
+        "claim_anchor": "The retained evidence supports the requested conclusion.",
         "evidence_references": [state.candidate.evidence_reference],
     }
     assert calibrated.trace["calibration_status"] == "completed"
@@ -914,20 +769,20 @@ async def test_bounded_response_rejects_digest_of_claim_paragraph_only():
 @pytest.mark.parametrize(
     ("final_answer", "manifest_answer"),
     [
-        (None, "The retained file reports that the setting is active."),
+        (None, "The retained evidence supports the requested conclusion."),
         ({"content": "not-a-string"}, "not-a-string"),
         ("", "not-empty"),
         (
-            "The retained file reports  that the setting is active.\n\n"
+            "The retained evidence supports  the requested conclusion.\n\n"
             "This reflects only the targeted sources checked.",
-            "The retained file reports that the setting is active.\n\n"
+            "The retained evidence supports the requested conclusion.\n\n"
             "This reflects only the targeted sources checked.",
         ),
         (
             "This answer is limited.\n\n"
-            "The retained file reports that the setting is active.",
+            "The retained evidence supports the requested conclusion.",
             "This answer is limited.\n\n"
-            "The retained file reports that the setting is active.",
+            "The retained evidence supports the requested conclusion.",
         ),
         (
             "The retained file includes the claim that the setting is active.",
@@ -938,16 +793,16 @@ async def test_bounded_response_rejects_digest_of_claim_paragraph_only():
             "The retained file indicates that the setting is active.",
         ),
         (
-            "# Result\n\nThe retained file reports that the setting is active.",
-            "# Result\n\nThe retained file reports that the setting is active.",
+            "# Result\n\nThe retained evidence supports the requested conclusion.",
+            "# Result\n\nThe retained evidence supports the requested conclusion.",
         ),
         (
-            "- Summary\n\nThe retained file reports that the setting is active.",
-            "- Summary\n\nThe retained file reports that the setting is active.",
+            "- Summary\n\nThe retained evidence supports the requested conclusion.",
+            "- Summary\n\nThe retained evidence supports the requested conclusion.",
         ),
         (
-            "\n\nThe retained file reports that the setting is active.",
-            "\n\nThe retained file reports that the setting is active.",
+            "\n\nThe retained evidence supports the requested conclusion.",
+            "\n\nThe retained evidence supports the requested conclusion.",
         ),
     ],
 )

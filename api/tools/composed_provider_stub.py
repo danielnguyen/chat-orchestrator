@@ -576,6 +576,7 @@ async def chat_completions(
           and latest_user_text.strip() in {
               "What is the current plan?",
               "What does the retained file report about the setting?",
+              "Could you revisit that file and explain what backs your answer?",
               "Bring in project context from memory. What is the saved milestone token?",
           }
           and not any(message["role"] == "tool" for message in normalized_messages)):

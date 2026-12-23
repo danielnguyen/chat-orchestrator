@@ -188,6 +188,13 @@ Positive records are created through the normal CO and BMS lifecycle. SQL reads 
 used only to confirm durability; the two fail-closed history cases corrupt an
 already-valid retained trace after that lifecycle has completed.
 
+Ordinary file answers do not create claim records, even when claim capture is enabled.
+The existing composed file-read case checks on-demand search, source attribution,
+canonical answer persistence, a differently worded follow-up and an unavailable source,
+with zero ordinary calibration or claim writes. Support questions without a retained
+record continue through the conversation and authorized read loop. History alone is not
+a fresh source check. Governed claim support and acquisition history remain separate.
+
 The formatted general-reasoning presentation proof additionally verifies that
 newly executable ready plans reach the existing general reasoner and Cognitive
 Runtime claim-support evaluator, without task-specific answer providers, tools,

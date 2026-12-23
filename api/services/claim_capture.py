@@ -11,37 +11,6 @@ _IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"
 _IDENTIFIER_RE = re.compile(_IDENTIFIER_PATTERN)
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _PARAGRAPH_SEPARATOR = re.compile(r"\r?\n[ \t]*\r?\n")
-_SUPPORTED_FILE_REFERENCE_TYPES = {"artifact", "derived_text"}
-_SUPPORTED_REFERENCE_TYPES = {
-    "message",
-    "derived_text",
-    "artifact",
-    "external_source",
-    "world_state_claim",
-    "tool_output",
-    "integration_event",
-}
-_FRESHNESS_STATES = {
-    "active",
-    "stale",
-    "superseded",
-    "corrected",
-    "unknown_freshness",
-    "not_applicable",
-}
-_FILE_SOURCE_NOUN = r"(?:file|document|report|record|notice|entry|table|log|source)"
-_EVIDENTIAL_VERB = r"(?:states|reports|lists|shows|indicates|records|documents|confirms)"
-_SOURCE_MODIFIER = r"[A-Za-z][A-Za-z0-9-]{0,31}"
-_SOURCE_SUBJECT_ATTRIBUTION = re.compile(
-    rf"^(?:the|this)\s+(?:{_SOURCE_MODIFIER}\s+){{0,3}}"
-    rf"{_FILE_SOURCE_NOUN}\s+{_EVIDENTIAL_VERB}\s+.+\.$",
-    re.IGNORECASE,
-)
-_ACCORDING_TO_ATTRIBUTION = re.compile(
-    rf"^according\s+to\s+(?:the|this)\s+(?:{_SOURCE_MODIFIER}\s+){{0,3}}"
-    rf"{_FILE_SOURCE_NOUN},\s+.+\.$",
-    re.IGNORECASE,
-)
 _TRUSTED_GOVERNED_CLAIM_ANCHORS = {
     "The retained evidence supports the requested conclusion.",
     "The retained evidence does not support the requested conclusion.",
@@ -273,43 +242,6 @@ def _valid_identifier(value: Any) -> bool:
     )
 
 
-def _normalized_claim_anchor(answer: Any) -> tuple[str | None, str | None]:
-    if not isinstance(answer, str) or not answer.strip():
-        return None, "empty_answer"
-    if len(" ".join(answer.split())) > 500:
-        return None, "claim_anchor_too_long"
-    if "```" in answer or "\n" in answer:
-        return None, "structured_answer"
-    stripped = answer.strip()
-    if re.match(r"^(?:#{1,6}\s|[-*+]\s|\d+[.)]\s)", stripped):
-        return None, "structured_answer"
-    normalized = " ".join(stripped.split())
-    if normalized.endswith("?"):
-        return None, "question_answer"
-    sentence_marks = re.findall(r"[.!?](?=\s|$)", normalized)
-    if len(sentence_marks) != 1 or normalized[-1:] not in {".", "!"}:
-        return None, "multi_sentence_answer"
-    if not (
-        _SOURCE_SUBJECT_ATTRIBUTION.fullmatch(normalized)
-        or _ACCORDING_TO_ATTRIBUTION.fullmatch(normalized)
-    ):
-        return None, "factual_source_attribution_unavailable"
-    return normalized, None
-
-
-def _source_identity(source: Any) -> tuple[str, str] | None:
-    if not isinstance(source, dict):
-        return None
-    source_ref = source.get("source_ref")
-    if not isinstance(source_ref, dict):
-        return None
-    ref_type = source_ref.get("ref_type")
-    ref_id = source_ref.get("ref_id")
-    if ref_type not in _SUPPORTED_FILE_REFERENCE_TYPES or not _valid_identifier(ref_id):
-        return None
-    return ref_type, ref_id
-
-
 def governed_external_reference_id(source_ref: str) -> str:
     if _valid_identifier(source_ref):
         return source_ref
@@ -325,18 +257,12 @@ def prepare_claim_capture(
     runtime_available: bool,
     runtime_session_id: Any,
     runtime_turn_id: Any,
-    answer: Any,
     is_brief: bool,
     pending_action_present: bool,
     capability_requested: bool,
     capability_executed: bool,
-    callback_applied: bool,
     privacy_suppressed: bool,
-    retained_artifacts: Any,
-    public_sources: Any,
-    trace_references: Any,
     owner_id: Any,
-    conversation_id: Any,
 ) -> ClaimCaptureState:
     if not enabled:
         return _ineligible(enabled=False, reason_code="disabled")
@@ -355,92 +281,35 @@ def prepare_claim_capture(
         return _ineligible(enabled=True, reason_code="brief_response")
     if pending_action_present or capability_requested or capability_executed:
         return _ineligible(enabled=True, reason_code="action_response")
-    if callback_applied:
-        return _ineligible(enabled=True, reason_code="callback_response")
-    if trusted_governed_claim is not None:
-        claim_anchor = trusted_governed_claim.claim_anchor
-        if claim_anchor not in _TRUSTED_GOVERNED_CLAIM_ANCHORS:
-            return _ineligible(
-                enabled=True,
-                reason_code="trusted_governed_claim_invalid",
-            )
-        if not trusted_governed_claim.source_ref or not _valid_identifier(owner_id):
-            return _ineligible(
-                enabled=True,
-                reason_code="source_identity_unavailable",
-            )
-        evidence_reference = {
-            "ref_type": "external_source",
-            "ref_id": governed_external_reference_id(
-                trusted_governed_claim.source_ref
-            ),
-            "owner_id": owner_id,
-            "conversation_id": None,
-            "support_kind": "direct",
-            "authority": "trusted_integration",
-            "freshness_state": "unknown_freshness",
-        }
-        return ClaimCaptureState(
-            trace=_trace(
-                enabled=True,
-                eligibility_status="eligible",
-                reason_code="single_claim_single_external_source",
-                evidence_count=1,
-            ),
-            candidate=ClaimCaptureCandidate(
-                claim_anchor=claim_anchor,
-                evidence_reference=evidence_reference,
-            ),
+    if trusted_governed_claim is None:
+        return _ineligible(enabled=True, reason_code="not_governed_response")
+    claim_anchor = trusted_governed_claim.claim_anchor
+    if claim_anchor not in _TRUSTED_GOVERNED_CLAIM_ANCHORS:
+        return _ineligible(
+            enabled=True,
+            reason_code="trusted_governed_claim_invalid",
         )
-    claim_anchor, answer_reason = _normalized_claim_anchor(answer)
-    if answer_reason is not None or claim_anchor is None:
-        return _ineligible(enabled=True, reason_code=answer_reason or "empty_answer")
-    if not isinstance(retained_artifacts, list) or not retained_artifacts:
-        return _ineligible(enabled=True, reason_code="no_retained_file_source")
-    if len(retained_artifacts) != 1:
-        return _ineligible(enabled=True, reason_code="multiple_retained_file_sources")
-    if not isinstance(public_sources, list) or not public_sources:
-        return _ineligible(enabled=True, reason_code="no_retained_file_source")
-    if len(public_sources) != 1:
-        return _ineligible(enabled=True, reason_code="multiple_retained_file_sources")
-    retained = retained_artifacts[0]
-    public = public_sources[0]
-    retained_identity = _source_identity(retained)
-    public_identity = _source_identity(public)
-    if retained_identity is None or public_identity != retained_identity:
-        return _ineligible(enabled=True, reason_code="source_identity_unavailable")
-    if not isinstance(retained, dict) or retained.get("artifact_id") != public.get("artifact_id"):
-        return _ineligible(enabled=True, reason_code="source_identity_unavailable")
-    if retained.get("owner_id") != owner_id:
-        return _ineligible(enabled=True, reason_code="source_identity_unavailable")
-    if not _valid_identifier(owner_id) or not _valid_identifier(conversation_id):
-        return _ineligible(enabled=True, reason_code="source_identity_unavailable")
-    trace_identities = {
-        (reference.get("ref_type"), reference.get("ref_id"))
-        for reference in trace_references
-        if isinstance(reference, dict)
-        and reference.get("ref_type") in _SUPPORTED_REFERENCE_TYPES
-        and _valid_identifier(reference.get("ref_id"))
-    } if isinstance(trace_references, list) else set()
-    if retained_identity not in trace_identities:
-        return _ineligible(enabled=True, reason_code="source_identity_unavailable")
-    freshness = retained.get("freshness_state")
-    if freshness not in _FRESHNESS_STATES:
-        freshness = "unknown_freshness"
+    if not trusted_governed_claim.source_ref or not _valid_identifier(owner_id):
+        return _ineligible(
+            enabled=True,
+            reason_code="source_identity_unavailable",
+        )
     evidence_reference = {
-        "ref_type": retained_identity[0],
-        "ref_id": retained_identity[1],
+        "ref_type": "external_source",
+        "ref_id": governed_external_reference_id(
+            trusted_governed_claim.source_ref
+        ),
         "owner_id": owner_id,
-        "conversation_id": conversation_id,
+        "conversation_id": None,
         "support_kind": "direct",
-        "authority": "user_report",
-        "freshness_state": freshness,
+        "authority": "trusted_integration",
+        "freshness_state": "unknown_freshness",
     }
     return ClaimCaptureState(
         trace=_trace(
             enabled=True,
             eligibility_status="eligible",
-            reason_code="single_claim_single_file_source",
+            reason_code="single_claim_single_external_source",
             evidence_count=1,
         ),
         candidate=ClaimCaptureCandidate(

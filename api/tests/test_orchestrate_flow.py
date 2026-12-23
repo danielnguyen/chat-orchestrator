@@ -27601,228 +27601,6 @@ async def _run_acquisition_explanation_follow_up(
     return result, provider, dsa, prior_counts
 
 
-async def _capture_two_explanation_claims(tmp_path):
-    memory_store = ClaimExplanationMemoryStore()
-    runtime = FakeRuntime()
-    first_litellm = FakeLiteLLM(
-        content="The retained file reports that the setting is active."
-    )
-    first, _, _, _ = await _run_claim_capture_chat(
-        tmp_path,
-        memory_store=memory_store,
-        runtime=runtime,
-        litellm=first_litellm,
-        request_id="request-first-quoted-claim",
-    )
-    memory_store.listed_records[0]["claim_id"] = "claim-setting-active"
-    memory_store.listed_records[0]["freshness_summary"] = "stale"
-    memory_store.listed_records[0]["validated_evidence_references"][0][
-        "freshness_state"
-    ] = "stale"
-    memory_store.listed_records[0]["limitation_codes"].append("stale_evidence")
-
-    second_litellm = FakeLiteLLM(
-        content="The retained file reports that the service is healthy."
-    )
-    second, _, _, _ = await _run_claim_capture_chat(
-        tmp_path,
-        memory_store=memory_store,
-        runtime=runtime,
-        litellm=second_litellm,
-        request_id="request-second-quoted-claim",
-    )
-    memory_store.listed_records[0]["claim_id"] = "claim-service-healthy"
-    memory_store.listed_records[0]["assistant_message_id"] = (
-        "00000000-0000-4000-8000-000000000003"
-    )
-    return first, second, memory_store, runtime
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_captures_one_sentence_with_one_retained_file_source(tmp_path):
-    result, memory_store, runtime, litellm = await _run_claim_capture_chat(tmp_path)
-
-    assert result["answer"] == "The retained file reports that the setting is active."
-    assert len(litellm.calls) == 1
-    assert len(runtime.claim_calibration_calls) == 1
-    assert len([item for item in memory_store.added_messages if item["role"] == "assistant"]) == 1
-    assert len(memory_store.trace_calls) == 2
-    assert len(memory_store.claim_record_calls) == 1
-    assert memory_store.events[-4:] == ["message:assistant", "trace:1", "claim_record", "trace:2"]
-
-    calibration_call = runtime.claim_calibration_calls[0]
-    assert calibration_call["request_id"] == result["request_id"]
-    assert calibration_call["owner_id"] == "owner"
-    assert calibration_call["conversation_id"] == "conv-1"
-    assert calibration_call["surface"] == "vscode"
-    assert calibration_call["runtime_session_id"] == "rtsession_1"
-    assert calibration_call["runtime_turn_id"] == "rtturn_1"
-    assert calibration_call["claim_anchor"] == result["answer"]
-    assert calibration_call["evidence_references"] == [
-        {
-            "ref_type": "derived_text",
-            "ref_id": "derived-text-1",
-            "owner_id": "owner",
-            "conversation_id": "conv-1",
-            "support_kind": "direct",
-            "authority": "user_report",
-            "freshness_state": "active",
-        }
-    ]
-    serialized_call = json.dumps(calibration_call)
-    assert "PRIVATE-SIGNATURE-SENTINEL" not in serialized_call
-    assert "PRIVATE-OBJECT-URI-SENTINEL" not in serialized_call
-    assert "def entrypoint" not in serialized_call
-
-    initial_trace = memory_store.trace_calls[0]["payload"]
-    final_trace = memory_store.trace_calls[1]["payload"]
-    assert initial_trace["prompt"]["claim_capture"]["persistence_status"] == "pending"
-    assert final_trace["prompt"]["claim_capture"] == {
-        "enabled": True,
-        "eligibility_status": "eligible",
-        "calibration_status": "completed",
-        "persistence_status": "persisted",
-        "reason_code": "single_claim_single_file_source",
-        "runtime_call_count": 1,
-        "storage_call_count": 1,
-        "evidence_count": 1,
-        "claim_id": "claim-capture-1",
-        "claim_anchor_digest": runtime.claim_calibration_calls[0]
-        and memory_store.claim_record_calls[0]["payload"]["calibration_result"][
-            "claim_anchor_digest"
-        ],
-        "acquisition_manifest_status": "not_applicable",
-        "acquisition_manifest_linked": False,
-    }
-    assert {("derived_text", "derived-text-1")} <= {
-        (item["ref_type"], item["ref_id"]) for item in initial_trace["references"]
-    }
-    record_payload = memory_store.claim_record_calls[0]["payload"]
-    assistant_write = next(
-        item for item in memory_store.added_messages if item["role"] == "assistant"
-    )
-    assert record_payload["assistant_message_id"] == "00000000-0000-4000-8000-000000000002"
-    assert record_payload["request_id"] == assistant_write["metadata"]["request_id"]
-    assert record_payload["calibration_result"]["claim_id"] == "claim-capture-1"
-    assert record_payload["calibration_result"]["claim_anchor"] == result["answer"]
-    assert record_payload["calibration_result"]["validated_evidence_references"] == (
-        calibration_call["evidence_references"]
-    )
-    assert "claim_capture" not in result
-
-
-@pytest.mark.asyncio
-async def test_not_applicable_evidence_history_preserves_ordinary_claim_persistence(
-    tmp_path,
-):
-    rules, models = _write_router_files(tmp_path)
-    request_id = "request-not-applicable-claim-capture"
-    question = "Is the setting active?"
-    runtime = FakeRuntime(evidence_shape_response=_not_applicable_shape_response)
-    memory_store = ClaimCaptureMemoryStore()
-    dsa = FakeDSA()
-    litellm = FakeLiteLLM(
-        content="The retained file reports that the setting is active."
-    )
-
-    result = await orchestrate_chat(
-        payload=_base_payload(
-            messages=[{"role": "user", "content": question}], external_context_enabled=True,
-        ),
-        memory_store=memory_store,
-        litellm=litellm,
-        runtime=runtime,
-        dsa=dsa,
-        dsa_enabled=True,
-        evidence_acquisition_enabled=True,
-        interaction_governance_enabled=True,
-        rules_path=str(rules),
-        model_registry_path=str(models),
-        allow_manual_override=True,
-        claim_record_capture_enabled=True,
-        request_id=request_id,
-    )
-
-    assert result["answer"] == (
-        "The retained file reports that the setting is active."
-    )
-    assert len(result["sources"]) == 1
-    assert result["sources"][0]["source_ref"] == {
-        "ref_type": "derived_text",
-        "ref_id": "derived-text-1",
-    }
-    assert len(litellm.calls) == 1
-    provider_prompt = json.dumps(litellm.calls[0]["messages"], sort_keys=True)
-    assert "Evidence advisory guidance:" not in provider_prompt
-    assert "Governed evidence response contract:" not in provider_prompt
-
-    assert len(runtime.evidence_shape_calls) == 1
-    assert runtime.evidence_plan_calls == []
-    assert runtime.evidence_sufficiency_calls == []
-    assert runtime.evidence_next_step_calls == []
-    assert dsa.list_calls == [{}]
-    assert dsa.calls == []
-    assert dsa.fetch_calls == []
-    assert dsa.context_calls == []
-
-    assert len(runtime.claim_calibration_calls) == 1
-    assert runtime.claim_calibration_calls[0]["evidence_references"] == [
-        {
-            "ref_type": "derived_text",
-            "ref_id": "derived-text-1",
-            "owner_id": "owner",
-            "conversation_id": "conv-1",
-            "support_kind": "direct",
-            "authority": "user_report",
-            "freshness_state": "active",
-        }
-    ]
-    assert len(memory_store.claim_record_calls) == 1
-    claim_payload = memory_store.claim_record_calls[0]["payload"]
-    assert claim_payload["request_id"] == request_id
-    assert claim_payload["owner_id"] == "owner"
-    assert claim_payload["conversation_id"] == "conv-1"
-    assert claim_payload["assistant_message_id"] == (
-        "00000000-0000-4000-8000-000000000002"
-    )
-    assert claim_payload["calibration_result"][
-        "validated_evidence_references"
-    ] == runtime.claim_calibration_calls[0]["evidence_references"]
-    assert "acquisition_manifest_id" not in claim_payload
-
-    initial_trace = memory_store.trace_calls[0]["payload"]
-    final_trace = memory_store.trace_calls[-1]["payload"]
-    manifest = initial_trace["prompt"]["evidence_acquisition"]
-    assert manifest["status"] == "not_applicable"
-    assert manifest["shape"]["derivation_status"] == "not_applicable"
-    assert manifest["shape"]["task_shape"] is None
-    assert manifest["plan"]["plan_status"] == "not_compiled"
-    assert manifest["sufficiency"]["status"] == "not_evaluated"
-    assert manifest["next_steps"]["selections"] == []
-    assert manifest["acquisition"]["dsa_outcome"] == "not_called"
-    assert initial_trace["dsa"]["called"] is True
-    assert initial_trace["retrieval"]["prompt_assembly"][
-        "evidence_provider_mode"
-    ]["mode"] == "ordinary"
-    assert final_trace["prompt"]["evidence_acquisition"] == manifest
-    assert final_trace["prompt"]["claim_capture"] == {
-        "enabled": True,
-        "eligibility_status": "eligible",
-        "calibration_status": "completed",
-        "persistence_status": "persisted",
-        "reason_code": "single_claim_single_file_source",
-        "runtime_call_count": 1,
-        "storage_call_count": 1,
-        "evidence_count": 1,
-        "claim_id": "claim-capture-1",
-        "claim_anchor_digest": claim_payload["calibration_result"][
-            "claim_anchor_digest"
-        ],
-        "acquisition_manifest_status": "not_applicable",
-        "acquisition_manifest_linked": False,
-    }
-
-
 @pytest.mark.asyncio
 async def test_governed_evidence_claim_links_bound_manifest_without_copying_acquisition(
     tmp_path,
@@ -28147,10 +27925,12 @@ async def test_limited_evidence_answer_captures_pre_boundary_claim_and_full_resp
 
 
 @pytest.mark.asyncio
-async def test_orchestrate_disabled_capture_preserves_single_trace_and_no_extra_calls(tmp_path):
+async def test_orchestrate_ordinary_file_answer_preserves_single_trace_without_claim_calls(
+    tmp_path,
+):
     result, memory_store, runtime, litellm = await _run_claim_capture_chat(
         tmp_path,
-        enabled=False,
+        enabled=True,
     )
     assert result["status"] == "ok"
     assert len(litellm.calls) == 1
@@ -28159,136 +27939,7 @@ async def test_orchestrate_disabled_capture_preserves_single_trace_and_no_extra_
     assert len(memory_store.trace_calls) == 1
     assert memory_store.trace_calls[0]["payload"]["prompt"]["claim_capture"][
         "reason_code"
-    ] == "disabled"
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_ambiguous_answer_skips_runtime_and_storage_calls(tmp_path):
-    litellm = FakeLiteLLM(content="The first fact is recorded. The second fact is recorded.")
-    result, memory_store, runtime, litellm = await _run_claim_capture_chat(
-        tmp_path,
-        litellm=litellm,
-    )
-    assert result["status"] == "ok"
-    assert len(litellm.calls) == 1
-    assert runtime.claim_calibration_calls == []
-    assert memory_store.claim_record_calls == []
-    assert len(memory_store.trace_calls) == 1
-    assert memory_store.trace_calls[0]["payload"]["prompt"]["claim_capture"][
-        "reason_code"
-    ] == "multi_sentence_answer"
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_subjective_sentence_with_file_source_skips_capture(tmp_path):
-    litellm = FakeLiteLLM(content="The blue logo looks better.")
-    result, memory_store, runtime, litellm = await _run_claim_capture_chat(
-        tmp_path,
-        litellm=litellm,
-    )
-    assert result["answer"] == "The blue logo looks better."
-    assert len(litellm.calls) == 1
-    assert runtime.claim_calibration_calls == []
-    assert memory_store.claim_record_calls == []
-    assert len(
-        [message for message in memory_store.added_messages if message["role"] == "assistant"]
-    ) == 1
-    assert len(memory_store.trace_calls) == 1
-    assert memory_store.trace_calls[0]["payload"]["prompt"]["claim_capture"][
-        "reason_code"
-    ] == "factual_source_attribution_unavailable"
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_calibration_failure_is_nonfatal_and_skips_claim_storage(tmp_path):
-    runtime = FakeRuntime(claim_calibration_error=RuntimeError("PRIVATE-RUNTIME-ERROR"))
-    result, memory_store, runtime, _ = await _run_claim_capture_chat(
-        tmp_path,
-        runtime=runtime,
-    )
-    assert result["status"] == "ok"
-    assert len(runtime.claim_calibration_calls) == 1
-    assert memory_store.claim_record_calls == []
-    assert len(memory_store.trace_calls) == 1
-    capture = memory_store.trace_calls[0]["payload"]["prompt"]["claim_capture"]
-    assert capture["reason_code"] == "calibration_unavailable"
-    assert "PRIVATE-RUNTIME-ERROR" not in json.dumps(capture)
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_malformed_message_ack_skips_claim_storage(tmp_path):
-    memory_store = ClaimCaptureMemoryStore(malformed_assistant_ack=True)
-    with pytest.raises(RuntimeError, match="assistant_message_acknowledgement_invalid"):
-        await _run_claim_capture_chat(tmp_path, memory_store=memory_store)
-    assert memory_store.work["state"] == "failed"
-    assert memory_store.work["failure_code"] == "dependency_unavailable"
-    assert memory_store.claim_record_calls == []
-    assert len(memory_store.trace_calls) == 1
-    assert memory_store.trace_calls[0]["payload"]["prompt"]["claim_capture"][
-        "reason_code"
-    ] == "assistant_message_ack_invalid"
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_claim_storage_failure_is_nonfatal_and_traced_once(tmp_path):
-    memory_store = ClaimCaptureMemoryStore(
-        claim_record_error=RuntimeError("PRIVATE-STORAGE-ERROR")
-    )
-    result, memory_store, _, litellm = await _run_claim_capture_chat(
-        tmp_path,
-        memory_store=memory_store,
-    )
-    assert result["status"] == "ok"
-    assert len(litellm.calls) == 1
-    assert len(memory_store.claim_record_calls) == 1
-    assert len(memory_store.trace_calls) == 2
-    capture = memory_store.trace_calls[-1]["payload"]["prompt"]["claim_capture"]
-    assert capture["persistence_status"] == "failed"
-    assert capture["reason_code"] == "claim_record_persistence_failed"
-    assert "PRIVATE-STORAGE-ERROR" not in json.dumps(capture)
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_final_trace_update_failure_does_not_repeat_capture(tmp_path):
-    memory_store = ClaimCaptureMemoryStore(
-        final_trace_error=RuntimeError("PRIVATE-TRACE-ERROR")
-    )
-    result, memory_store, runtime, litellm = await _run_claim_capture_chat(
-        tmp_path,
-        memory_store=memory_store,
-    )
-    assert result["status"] == "ok"
-    assert len(litellm.calls) == 1
-    assert len(runtime.claim_calibration_calls) == 1
-    assert len(memory_store.claim_record_calls) == 1
-    assert len(memory_store.trace_calls) == 2
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_provider_fallback_still_calibrates_and_persists_once(tmp_path):
-    rules, models = _route_files_with_fallback(tmp_path)
-    memory_store = ClaimCaptureMemoryStore()
-    runtime = FakeRuntime()
-    litellm = FakeLiteLLM(
-        fail_first=True,
-        content="The retained file reports that the setting is active.",
-    )
-    result = await orchestrate_chat(
-        payload=_base_payload(),
-        memory_store=memory_store,
-        litellm=litellm,
-        runtime=runtime,
-        rules_path=str(rules),
-        model_registry_path=str(models),
-        allow_manual_override=True,
-        claim_record_capture_enabled=True,
-        request_id="request-claim-fallback",
-    )
-    assert result["status"] == "degraded"
-    assert len(litellm.calls) == 2
-    assert len(runtime.claim_calibration_calls) == 1
-    assert len(memory_store.claim_record_calls) == 1
-    assert len(memory_store.trace_calls) == 2
+    ] == "not_governed_response"
 
 
 @pytest.mark.asyncio
@@ -29141,372 +28792,9 @@ async def test_orchestrate_compound_without_governed_path_is_unavailable(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_orchestrate_two_turn_claim_explanation_is_record_backed_and_provider_free(
-    tmp_path,
-):
-    memory_store = ClaimExplanationMemoryStore()
-    runtime = FakeRuntime()
-    litellm = FakeLiteLLM(content="The retained file reports that the setting is active.")
-    first, _, _, _ = await _run_claim_capture_chat(
-        tmp_path,
-        memory_store=memory_store,
-        runtime=runtime,
-        litellm=litellm,
-        request_id="request-first-claim",
-    )
-    assert first["status"] == "ok"
-    assert len(litellm.calls) == 1
-    assert len(memory_store.retrieve_calls) == 1
-    assert len(runtime.claim_calibration_calls) == 1
-    assert len(memory_store.claim_record_calls) == 1
-
-    rules, models = _write_router_files(tmp_path)
-    dsa = FakeDSA()
-    second = await orchestrate_chat(
-        payload=_base_payload(
-            conversation_id="conv-1",
-            messages=[
-                {"role": "assistant", "content": first["answer"]},
-                {"role": "user", "content": "How are you sure?"},
-            ],
-        ),
-        memory_store=memory_store,
-        litellm=litellm,
-        runtime=runtime,
-        rules_path=str(rules),
-        model_registry_path=str(models),
-        allow_manual_override=True,
-        claim_record_capture_enabled=True,
-        dsa=dsa,
-        dsa_enabled=True,
-        request_id="request-claim-explanation",
-    )
-
-    assert second["request_id"] == "request-claim-explanation"
-    assert second["selected_model"] == "not_called"
-    assert second["status"] == "ok"
-    assert second["sources"] == []
-    assert second["answer"].startswith(
-        "That earlier answer was supported by one retained file excerpt."
-    )
-    assert "directly supported the answer" in second["answer"]
-    assert "saved support details do not include a safe source name" in second["answer"]
-    assert second["answer"].endswith(
-        "I didn’t run another search or verification for this explanation."
-    )
-    assert len(litellm.calls) == 1
-    assert len(memory_store.retrieve_calls) == 1
-    assert len(runtime.claim_calibration_calls) == 1
-    assert len(memory_store.claim_record_calls) == 1
-    assert dsa.calls == []
-    assert memory_store.claim_record_list_calls == [
-        {"owner_id": "owner", "conversation_id": "conv-1", "limit": 20}
-    ]
-    assert len(memory_store.trace_calls) == 3
-    assert len(
-        [message for message in memory_store.added_messages if message["role"] == "assistant"]
-    ) == 2
-    follow_up_trace = memory_store.trace_calls[-1]["payload"]
-    assert follow_up_trace["prompt"]["claim_explanation"]["reason_code"] == (
-        "latest_claim_record_resolved"
-    )
-    assert follow_up_trace["prompt"]["claim_explanation"]["target_mode"] == (
-        "immediate_previous"
-    )
-    assert follow_up_trace["retrieval"]["status"] == "not_requested"
-    assert follow_up_trace["model_call"]["status"] == "not_called"
-    assert follow_up_trace["model_calls"] == []
-    assert follow_up_trace["references"] == []
-    assert "derived-text-1" not in json.dumps(follow_up_trace)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("association_status", ["available", "unavailable"])
-async def test_claim_explanation_trace_omits_prior_id_without_mutating_runtime_state(
-    tmp_path, monkeypatch, association_status,
-):
-    class AcknowledgedMemory(ClaimExplanationMemoryStore):
-        async def add_message(self, **kwargs):
-            result = await super().add_message(**kwargs)
-            if kwargs["role"] == "assistant":
-                count = sum(m["role"] == "assistant" for m in self.added_messages)
-                result["message_id"] = f"00000000-0000-4000-8000-{count + 1:012d}"
-            return result
-
-    memory, runtime = AcknowledgedMemory(), FakeRuntime()
-    original_turn = "rtturn_0123456789abcdef"
-    runtime.turn_response["runtime_session"]["runtime_session_id"] = "rtsession_0123456789abcdef"
-    runtime.turn_response["runtime_turn"]["runtime_turn_id"] = original_turn
-    first, _, _, provider = await _run_claim_capture_chat(
-        tmp_path, memory_store=memory, runtime=runtime, request_id="claim-original",
-    )
-    original_id = memory.listed_records[0]["assistant_message_id"]
-    malicious_summary = "PRIVATE-STORED-SUMMARY must not be presented or traced"
-    memory.listed_records[0]["user_safe_summary"] = malicious_summary
-    runtime.turn_response["runtime_turn"]["runtime_turn_id"] = "rtturn_abcdef0123456789"
-    start = runtime.start_turn
-
-    async def admitted(**kwargs):
-        response = await start(**kwargs)
-        response["event"]["event_payload_json"].update(
-            return_after_gap=_return_admission_snapshot(
-                status="below_threshold", threshold_met=False, elapsed_seconds=0,
-                prior_terminal_turn_id=original_turn, prior_continuation_state=None,
-                reason_code="return_gap_below_threshold",
-            ),
-            prior_assistant_message={"status": association_status, "assistant_message_id": (
-                original_id if association_status == "available" else None
-            )},
-        )
-        return response
-
-    runtime.start_turn = admitted
-    complete = orchestrate_service._complete_runtime_turn
-    internal_states = []
-
-    async def record_completion(**kwargs):
-        internal_states.append(kwargs["turn_state_trace"])
-        await complete(**kwargs)
-
-    monkeypatch.setattr(orchestrate_service, "_complete_runtime_turn", record_completion)
-    rules, models = _write_router_files(tmp_path)
-    dsa = FakeDSA()
-    result = await orchestrate_chat(
-        payload=_base_payload(conversation_id="conv-1", messages=[
-            {"role": "assistant", "content": first["answer"]},
-            {"role": "user", "content": "How are you sure?"},
-        ]), memory_store=memory, runtime=runtime, litellm=provider, dsa=dsa, dsa_enabled=True,
-        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
-        claim_record_capture_enabled=True, request_id="claim-explanation-private-trace",
-    )
-    assert result["status"] == "ok" and result["selected_model"] == "not_called"
-    assert result["answer"].startswith(
-        "That earlier answer was supported by one retained file excerpt."
-    )
-    assert result["answer"].endswith(
-        "I didn’t run another search or verification for this explanation."
-    )
-    assert len(provider.calls) == len(memory.retrieve_calls) == 1
-    assert dsa.calls == []
-    assert len(runtime.turn_start_calls) == len(runtime.turn_complete_calls) == 2
-    assert runtime.turn_complete_calls[-1]["request_id"] == result["request_id"]
-    assert runtime.turn_complete_calls[-1]["assistant_message_id"] == (
-        "00000000-0000-4000-8000-000000000003"
-    )
-    trace = memory.trace_calls[-1]["payload"]
-    state = trace["prompt"]["turn_state"]
-    assert state["prior_assistant_message"] == {"status": association_status}
-    assert state["assistant_message_association"] == "confirmed"
-    assert len(internal_states) == 1
-    internal = internal_states[0]
-    assert internal["prior_assistant_message"] == {
-        "status": association_status,
-        "assistant_message_id": original_id if association_status == "available" else None,
-    }
-    assert state == {**internal, "prior_assistant_message": {"status": association_status}}
-    assert state is not internal
-    assert state["prior_assistant_message"] is not internal["prior_assistant_message"]
-    for forbidden in (original_id, first["answer"], malicious_summary, "derived-text-1"):
-        assert forbidden not in json.dumps((result, trace), sort_keys=True)
-    assistants = [m for m in memory.added_messages if m["role"] == "assistant"]
-    assert len(assistants) == 2 and assistants[-1]["content"] == result["answer"]
-    assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("history_enabled", [False, True])
-async def test_orchestrate_three_turn_quoted_older_claim_is_provider_free(
-    tmp_path, history_enabled
-):
-    first, second, memory_store, runtime = await _capture_two_explanation_claims(
-        tmp_path
-    )
-    assert memory_store.listed_records[0]["claim_anchor"] == second["answer"]
-    assert memory_store.listed_records[1]["claim_anchor"] == first["answer"]
-
-    prior_counts = {
-        "retrieve": len(memory_store.retrieve_calls),
-        "calibration": len(runtime.claim_calibration_calls),
-        "claim_create": len(memory_store.claim_record_calls),
-        "assistant": len(
-            [
-                item
-                for item in memory_store.added_messages
-                if item["role"] == "assistant"
-            ]
-        ),
-        "trace": len(memory_store.trace_calls),
-    }
-    rules, models = _write_router_files(tmp_path)
-    provider = FailingLiteLLM()
-    dsa = FakeDSA()
-    follow_up = await orchestrate_chat(
-        payload=_base_payload(
-            conversation_id="conv-1",
-            messages=[
-                {"role": "assistant", "content": first["answer"]},
-                {"role": "user", "content": "What about the service?"},
-                {"role": "assistant", "content": second["answer"]},
-                {
-                    "role": "user",
-                    "content": f'What supports the statement "{first["answer"]}"?',
-                },
-            ],
-        ),
-        memory_store=memory_store,
-        litellm=provider,
-        runtime=runtime,
-        rules_path=str(rules),
-        model_registry_path=str(models),
-        allow_manual_override=True,
-        claim_record_capture_enabled=True,
-        history_followup_enabled=history_enabled,
-        dsa=dsa,
-        dsa_enabled=True,
-        request_id="request-quoted-older-claim",
-    )
-
-    assert follow_up["status"] == "ok"
-    assert follow_up["selected_model"] == "not_called"
-    assert "directly supported the answer" in follow_up["answer"]
-    assert "It was marked stale" in follow_up["answer"]
-    assert "The retained evidence was marked stale." in follow_up["answer"]
-    assert first["answer"] not in follow_up["answer"]
-    assert provider.calls == []
-    assert dsa.calls == []
-    assert len(memory_store.retrieve_calls) == prior_counts["retrieve"]
-    assert len(runtime.claim_calibration_calls) == prior_counts["calibration"]
-    assert len(memory_store.claim_record_calls) == prior_counts["claim_create"]
-    assert len(memory_store.claim_record_list_calls) == 1
-    assert len(
-        [item for item in memory_store.added_messages if item["role"] == "assistant"]
-    ) == prior_counts["assistant"] + 1
-    assert len(memory_store.trace_calls) == prior_counts["trace"] + 1
-    trace = memory_store.trace_calls[-1]["payload"]
-    explanation = trace["prompt"]["claim_explanation"]
-    assert explanation["target_mode"] == "quoted_anchor"
-    assert explanation["reason_code"] == "quoted_claim_record_resolved"
-    assert explanation["storage_call_count"] == 1
-    assert explanation["provider_call_count"] == 0
-    assert explanation["record_count"] == 2
-    assert explanation["matched_record_count"] == 1
-    assert trace["retrieval"]["status"] == "not_requested"
-    assert trace["model_call"]["status"] == "not_called"
-    assert first["answer"] not in json.dumps(trace)
-    assert "derived-text-1" not in json.dumps(trace)
-
-
-@pytest.mark.asyncio
-async def test_orchestrate_generic_follow_up_still_resolves_only_latest_claim(tmp_path):
-    first, second, memory_store, runtime = await _capture_two_explanation_claims(
-        tmp_path
-    )
-    rules, models = _write_router_files(tmp_path)
-    result = await orchestrate_chat(
-        payload=_base_payload(
-            conversation_id="conv-1",
-            messages=[
-                {"role": "assistant", "content": first["answer"]},
-                {"role": "user", "content": "What about the service?"},
-                {"role": "assistant", "content": second["answer"]},
-                {"role": "user", "content": "How are you sure?"},
-            ],
-        ),
-        memory_store=memory_store,
-        litellm=FailingLiteLLM(),
-        runtime=runtime,
-        rules_path=str(rules),
-        model_registry_path=str(models),
-        allow_manual_override=True,
-        claim_record_capture_enabled=True,
-        request_id="request-latest-after-two-claims",
-    )
-    assert result["status"] == "ok"
-    assert "directly supported the answer" in result["answer"]
-    assert "directly supported the answer" in result["answer"]
-    explanation = memory_store.trace_calls[-1]["payload"]["prompt"][
-        "claim_explanation"
-    ]
-    assert explanation["target_mode"] == "immediate_previous"
-    assert explanation["claim_id"] == "claim-service-healthy"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ambiguous", [False, True])
-@pytest.mark.parametrize("exact_refs", [False, True])
-async def test_orchestrate_quoted_missing_or_ambiguous_claim_is_provider_free(
-    tmp_path,
-    ambiguous,
-    exact_refs,
-):
-    first, second, memory_store, runtime = await _capture_two_explanation_claims(
-        tmp_path
-    )
-    target = "The retained file reports that an older value is enabled."
-    expected_reason = "quoted_claim_record_not_found"
-    if ambiguous:
-        target = first["answer"]
-        duplicate = copy.deepcopy(memory_store.listed_records[1])
-        duplicate["claim_id"] = "claim-setting-active-duplicate"
-        duplicate["assistant_message_id"] = "assistant-setting-active-duplicate"
-        memory_store.listed_records.append(duplicate)
-        expected_reason = "ambiguous_quoted_claim"
-
-    rules, models = _write_router_files(tmp_path)
-    provider = FailingLiteLLM()
-    dsa = FakeDSA(fetch_responses=[_exact_fetch_response()])
-    result = await orchestrate_chat(
-        payload=_base_payload(
-            conversation_id="conv-1",
-            **({"external_context": _exact_external_context()} if exact_refs else {}),
-            messages=[
-                {"role": "assistant", "content": second["answer"]},
-                {
-                    "role": "user",
-                    "content": f'What supports the statement "{target}"?',
-                },
-            ],
-        ),
-        memory_store=memory_store,
-        litellm=provider,
-        runtime=runtime,
-        rules_path=str(rules),
-        model_registry_path=str(models),
-        allow_manual_override=True,
-        claim_record_capture_enabled=True,
-        history_followup_enabled=True,
-        evidence_acquisition_enabled=True,
-        dsa=dsa,
-        dsa_enabled=True,
-        request_id=f"request-quoted-fallback-{ambiguous}",
-    )
-    assert result["status"] == "degraded"
-    assert result["selected_model"] == "not_called"
-    assert provider.calls == []
-    assert dsa.list_calls == dsa.fetch_calls == dsa.calls == []
-    assert len(memory_store.claim_record_list_calls) == 1
-    trace = memory_store.trace_calls[-1]["payload"]
-    assert trace["prompt"]["claim_explanation"]["reason_code"] == expected_reason
-    assert target not in json.dumps(trace)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("memory_store", "messages", "reason"),
     [
-        (
-            ClaimExplanationMemoryStore(),
-            [{"role": "user", "content": "How are you sure?"}],
-            "prior_assistant_unavailable",
-        ),
-        (
-            ClaimExplanationMemoryStore(),
-            [
-                {"role": "assistant", "content": "A prior answer."},
-                {"role": "user", "content": "How are you sure?"},
-            ],
-            "no_claim_records",
-        ),
         (
             ClaimExplanationMemoryStore(
                 list_error=RuntimeError("PRIVATE-LOOKUP-EXCEPTION")
@@ -37465,7 +36753,6 @@ async def test_root_support_history_transports_same_original_lineage(tmp_path):
 @pytest.mark.parametrize(
     ("status", "reason", "match_count"),
     [
-        ("no_record", "direct_record_absent_lineage_absent", 0),
         ("invalid", "direct_support_record_invalid", 0),
         ("ambiguous", "direct_support_record_ambiguous", 2),
         ("unavailable", "history_store_unavailable", 0),
@@ -37900,7 +37187,7 @@ async def test_failed_history_policy_cannot_fall_through_to_another_history_look
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [
-    "unavailable", "timeout", "malformed", "no_record",
+    "unavailable", "timeout", "malformed",
     "owner_id", "conversation_id", "surface", "request_id",
     "support_owner", "support_conversation", "support_surface", "support_message",
 ])
@@ -37973,7 +37260,7 @@ async def test_failed_history_resolution_cannot_substitute_or_start_new_verifica
 @pytest.mark.parametrize("verify", [False, True])
 @pytest.mark.parametrize("failure", [
     "candidate_mismatch", "policy_unavailable", "policy_missing", "policy_malformed",
-    "history_unavailable", "history_malformed", "history_missing",
+    "history_unavailable", "history_malformed",
 ])
 async def test_failed_history_with_exact_refs_keeps_bounded_response(
     tmp_path, monkeypatch, failure, verify, exact_refs
@@ -38272,7 +37559,7 @@ async def test_feature_disabled_preserves_existing_history_behavior(tmp_path):
     rules, models = _write_history_route_files(tmp_path)
     memory_store = ImmediateHistoryMemoryStore()
     runtime = HistoryPolicyRuntime()
-    provider = FailingLiteLLM()
+    provider = FakeLiteLLM(content="I can review the conversation or recheck an available source.")
     result = await orchestrate_chat(
         payload=_first_party_chat_payload(
             "How are you sure?",
@@ -38290,10 +37577,10 @@ async def test_feature_disabled_preserves_existing_history_behavior(tmp_path):
         history_followup_enabled=False,
         request_id="request-disabled-history",
     )
-    assert result["answer"].startswith("I can’t safely identify which earlier statement")
+    assert result["answer"] == provider.content
     assert memory_store.immediate_history_calls == []
     assert len(runtime.interaction_governance_calls) == 1
-    assert provider.calls == []
+    assert len(provider.calls) == 1
     assert "history_followup" not in memory_store.trace_calls[-1]["payload"]["prompt"]
 
 
@@ -39079,7 +38366,7 @@ async def test_durable_work_synchronous_order_and_exact_completion(tmp_path):
     )
     assert memory.events == [
         "work:pending", "message:user", "work:running", "provider",
-        "message:assistant", "trace:1", "claim_record", "trace:2", "work:completed",
+        "message:assistant", "trace:1", "work:completed",
     ]
     assert [call[0] for call in memory.work_calls] == ["create", "running", "completed"]
     assert memory.work == {
@@ -39093,6 +38380,7 @@ async def test_durable_work_synchronous_order_and_exact_completion(tmp_path):
         "failure_code": None,
     }
     assert len(provider.calls) == 1
+    assert memory.claim_record_calls == []
     assert [m["role"] for m in memory.added_messages] == ["user", "assistant"]
     assert set(result) == {
         "request_id", "conversation_id", "profile_name", "selected_model",
@@ -39247,7 +38535,8 @@ async def test_durable_work_absent_without_current_user_turn(tmp_path):
 @pytest.mark.asyncio
 async def test_durable_work_claim_persistence_handling_precedes_completion(tmp_path):
     memory = DurableWorkMemoryStore(claim_record_error=RuntimeError("storage unavailable"))
-    result = await _run_durable_work_chat(tmp_path, memory, claim_record_capture_enabled=True)
+    memory.create_conversation_response = {"conversation_id": "conv-1"}
+    result, _, _, _, _ = await _run_evidence_claim_capture_chat(tmp_path, memory_store=memory)
     assert result["status"] == "ok"
     assert memory.events.index("claim_record") < memory.events.index("trace:2")
     assert memory.events[-1] == "work:completed"
@@ -39480,13 +38769,20 @@ async def test_response_finalization_joins_wait_for_required_predecessors(
         restraint_policy="answer_normally", retrieval_suppressed=False,
         personalization_suppressed=False, brevity_preferred=False,
     )
+    runtime.evidence_plan_response = _targeted_plan_response(
+        request_id="rid-timing-flow", question="Verify the maintenance record.",
+        eligible_source_ids=["vehicle_log_primary"],
+    )
     provider = FakeLiteLLM(fail_first=fallback,
-                          content="The retained file reports that the setting is active.")
+                          content=_evidence_candidate(
+                              ("vehicle_log_primary:record_1",
+                               "The maintenance record lists 2025-07-12.")
+                          ))
     events, entered, release = _observe_turn_joins(
         monkeypatch, runtime, provider, memory, held=held,
     )
     chain = ["restraint", "user", "work:running", "timing", "primary",
-             *(["fallback"] if fallback else []), "review_response", "apply_response_action",
+             *(["fallback"] if fallback else []),
              "calibration", "assistant", "completion:completed", "trace:1", "claim",
              "trace:2", "work:completed"]
     expected = [f"{step}:{event}" for step in chain for event in (
@@ -39496,6 +38792,12 @@ async def test_response_finalization_joins_wait_for_required_predecessors(
     task = asyncio.create_task(run_request(_run_timing_turn(
         tmp_path, runtime=runtime, provider=provider, memory=memory,
         configured_fallback=True, claim_record_capture_enabled=True,
+        evidence_acquisition_enabled=True,
+        dsa_enabled=True, dsa=FakeDSA(response=_governed_context_pack(
+            "Verify the maintenance record.")),
+        payload=_first_party_chat_payload(
+            "Verify the maintenance record.", conversation_id="conv-1",
+            external_context_enabled=True),
     )))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
@@ -39583,11 +38885,24 @@ async def test_post_response_join_failure_preserves_only_confirmed_provenance(
         return response
 
     monkeypatch.setattr(runtime, method, faulty)
-    provider = FakeLiteLLM(content="The retained file reports that the setting is active.")
+    runtime.evidence_plan_response = _targeted_plan_response(
+        request_id="rid-timing-flow", question="Verify the maintenance record.",
+        eligible_source_ids=["vehicle_log_primary"],
+    )
+    provider = FakeLiteLLM(content=_evidence_candidate(
+                              ("vehicle_log_primary:record_1",
+                               "The maintenance record lists 2025-07-12.")
+                          ))
     events, _, _ = _observe_turn_joins(monkeypatch, runtime, provider, memory)
     out, _, _, _ = await _run_timing_turn(
         tmp_path, runtime=runtime, provider=provider, memory=memory,
         claim_record_capture_enabled=True,
+        evidence_acquisition_enabled=True,
+        dsa_enabled=True, dsa=FakeDSA(response=_governed_context_pack(
+            "Verify the maintenance record.")),
+        payload=_first_party_chat_payload(
+            "Verify the maintenance record.", conversation_id="conv-1",
+            external_context_enabled=True),
     )
     assert out["status"] == "ok" and len(provider.calls) == 1
     assert memory.added_messages[-1]["content"] == out["answer"]
@@ -40465,7 +39780,7 @@ async def test_situated_surface_final_output_suppresses_aside_but_keeps_help(tmp
 
 
 @pytest.mark.asyncio
-async def test_situated_enforcement_follows_final_composition_and_precedes_claim_binding(
+async def test_situated_enforcement_follows_final_composition_and_precedes_persistence(
     tmp_path, monkeypatch,
 ):
     rules, models = _write_default_route_files(tmp_path)
@@ -40473,14 +39788,6 @@ async def test_situated_enforcement_follows_final_composition_and_precedes_claim
     runtime = FakeRuntime(situated_presence_response=_situated_runtime_response(
         commentary=False, humor=False, posture="direct",
     ))
-    observed = []
-    original_prepare = orchestrate_service.prepare_claim_capture
-
-    def prepare(**kwargs):
-        observed.append(kwargs["answer"])
-        return original_prepare(**kwargs)
-
-    monkeypatch.setattr(orchestrate_service, "prepare_claim_capture", prepare)
     monkeypatch.setattr(orchestrate_service, "enforce_final_answer",
                         lambda answer, state: "Haha. Check the backup first.")
     result = await orchestrate_chat(
@@ -40490,8 +39797,8 @@ async def test_situated_enforcement_follows_final_composition_and_precedes_claim
         interaction_governance_enabled=True, restraint_enabled=True,
         claim_record_capture_enabled=True, request_id="rid-social-composition",
     )
-    assert observed == ["Check the backup first."]
-    assert result["answer"] == observed[0] == memory.added_messages[-1]["content"]
+    assert result["answer"] == "Check the backup first." == memory.added_messages[-1]["content"]
+    assert runtime.claim_calibration_calls == memory.claim_record_calls == []
     trace = memory.trace_calls[-1]["payload"]
     assert trace["prompt"]["situated_presence_enforcement"]["action_taken"] == "filtered"
 
@@ -43607,9 +42914,9 @@ async def test_strict_context_history_response_skips_later_world_state(tmp_path,
     runtime = StrictWorldStateRuntime(world_failure=AssertionError("unnecessary world-state call"))
     out, runtime, provider, memory = await _run_world_state_turn(
         tmp_path, runtime=runtime, policy=policy, strict_relationship_retrieval_enabled=True,
-        claim_record_capture_enabled=True,
+        claim_record_capture_enabled=True, evidence_acquisition_enabled=True,
         payload=_base_payload(conversation_id="conv-1", surface="dev", messages=[
-            {"role": "user", "content": "How are you sure?"},
+            {"role": "user", "content": "What did you check?"},
         ]),
     )
     assert out["selected_model"] == "not_called" and provider.calls == []
