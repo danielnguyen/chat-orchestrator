@@ -1080,48 +1080,70 @@ assembly ignores legacy `tool_evidence`; no stored history is migrated or erased
 Speaker attribution, current-turn protocol results, explicit acquisition records,
 action receipts and explicit-save authorization remain separate contracts.
 
-The automatic broad-retrieval replacement is **blocked and not implemented**.
-At BMS `54a6a15215520922f77ad77f6fe592cb79985f4c`:
+Automatic context now uses BMS v2 `mode=recent_only` with conversation scope.
+BMS change 97, merged at `f674aed06fe3aa6651191e88106c37ebfa4340d6`, supplies
+bounded current-chat turns with speaker attribution and the existing mandatory
+policy. This mode performs no embedding, ranked search, verified-save discovery
+or artifact lookup. CO rejects unsupported, unavailable, mismatched or searched
+responses; it never substitutes augmented retrieval or an unrestricted transcript.
+Deploy that BMS contract before deploying this CO change.
 
-- `api/main.py:get_conversation_messages` returns an exact owner-selected transcript.
-  `api/storage/postgres.py:get_conversation_messages` explicitly bypasses automatic
-  provider-disclosure policy. `api/models.py:ConversationMessage` returns content
-  and speaker attribution but no policy metadata for enforcing containment or
-  memory-domain restrictions in CO.
-- `api/services/retrieval.py:build_retrieval_response_payload` still calls
-  `build_retrieval_bundle` in raw mode. That path embeds/searches the query through
-  `retrieve_ranked_messages`; raw is not a search-free current-chat read.
+The existing bounded ordinary-read loop offers `search_memory` to supported
+models on authorized conversational surfaces. The model supplies only a query.
+CO supplies owner, conversation, effective request/profile scope and mandatory
+policy from trusted state. A requested search uses one augmented BMS call for
+prior messages and verified saves together, without resuming another task.
+Recent-only scope does not narrow this separately authorized search. Unknown,
+denied and invalid permissions stay restricted. Containment can narrow search
+to the current conversation; other ordinary tools remain unavailable under that
+mandatory policy. Local-only turns do not offer this remote search because its
+contract cannot carry an inference-provider restriction. Unsupported models get
+an availability notice. Search failure is distinct from a successful empty result.
 
-The smallest missing capability is a bounded, owner/current-chat canonical read
-that preserves automatic provider-disclosure controls and speaker attribution
-without semantic retrieval. Replacing v2 with the unrestricted transcript would
-bypass a required boundary. BMS changes are outside this assignment. Until that
-contract exists, CO retains its existing single automatic v2 retrieval and recall
-selection; no second competing model-directed memory path was added. Casual-turn
-zero-search behavior, model-directed search for explicit recall requests, and
-explicit-save visibility under that design remain unverified and undelivered.
+Automatic recall preselection, episode callbacks, callback answer prefixes and
+their prompt layer are removed. Their duplicate personalization decisions and
+unused client endpoints are removed too. Explicit reads retain retrieval/privacy
+suppression and all existing ordinary-read authorization and budget controls.
+Optional personalization suppression does not forbid an authorized explicit read.
+Source references remain in the normal read protocol and trace; raw search/tool
+bodies are not added to persisted conversation metadata or automatic history.
 
-The existing two-turn MCP fixture uses a synthetic issue with a unique detail
-omitted from the answer. It checks that the first provider sees the result, the
-summary survives into the next prompt, the omitted detail does not, source
-references remain available, and there is no second external lookup. Hygiene on/off,
-legacy/caller metadata, speaker attribution, prompt budgets and fixed-tool success
-and failure cases retain coverage. Removed retention-only combinations covered
-encoder truncation, six scope variants and six mandatory-copy variants; body
-metadata is now ignored universally, while existing mandatory-result, owner/thread,
-malformed-input and action suites continue to enforce their distinct boundaries.
-These are scripted protocol fixtures, not live-model or deployed-service evidence.
+The existing HTTP fixtures compare unfamiliar explicit questions across Data and
+Mavis, with identical authorized earlier-chat evidence and verified saves. They
+check provider inputs, one recent-only call plus one requested search, source
+attribution, narrower scope, no match, unavailable search and denied access.
+The first prompt contains only immediate history; casual turns and ordinary
+follow-ups make no broad lookup. These scripted responses prove CO protocol and
+policy behavior, not live-model recall quality or deployed-service acceptance.
 
-Read shared AGENTS/WORKFLOW/AUTHORITY/ENGINEERING/OpenHands guidance at
-`ai-engineering` `deaf72203ea66fff7781adf39f6bb87cff0a17bd`, target AGENTS/validation,
-CO #248/#263/#268/#308/#310/#312, pull request 313 and its exact-head review, and BMS
-files above. The original five scope failures were reproduced before adjusting
-expectations; exact commands, final line counts and results are recorded on the PR.
-Full API, replay, prompt-budget, naming, composed functional CI and independent
-exact-head review remain required. Owner deployment and live acceptance are separate.
+The existing external-source fixture uses a synthetic issue with a unique detail
+omitted from the answer. The summary survives into the next prompt and is found
+by an explicit search from a fresh G2 chat; the omitted detail is absent until a
+separately authorized verified-save fixture supplies it. That fixture does not
+execute a save. Existing explicit-save/action success and failure suites remain
+the evidence for write authorization and truthful failure handling. No historical
+data is migrated or erased.
 
-For the renewed MVP assignment, implicit recall is outside acceptance. Equivalent
-explicit questions across Data and Mavis still require the same authorized facts
-and attribution, with no profile-specific re-verification. This comparison under
-the new search design is blocked with the replacement above; existing automatic
-recall fixtures do not establish the requested model-directed behavior.
+Obsolete selector/episode composition and callback-only restraint tests are
+removed. Recent-history, restraint/suppression, owner/thread binding, malformed
+permissions, containment, action persistence, fallback, prompt budgets and save
+validation retain their distinct coverage. Repeated surface/profile combinations
+are reduced while every recognized category, aliases, both allowed states and
+distinct negative outcomes remain covered. Existing replay and composed fixtures
+now request search through scripted provider tool calls. Synthetic budget cases
+account for the mandatory availability notice without raising production limits.
+Async MCP fixtures now declare their asyncio marker so composed API tests execute
+them rather than skip them.
+
+Read shared AGENTS/WORKFLOW/AUTHORITY/ENGINEERING/ChatGPT/OpenHands guidance at
+`ai-engineering` `deaf72203ea66fff7781adf39f6bb87cff0a17bd`, current main CO AGENTS
+including change 314, CO #248/#263/#268/#308/#310/#312, the December 22 clarification,
+pull request 313 and its reviews, and the merged BMS API/models/retrieval contract.
+Exact commands, line counts, revisions and outcomes are recorded on the pull
+request. Full API, replay, prompt-budget, naming, fresh composed functional CI
+against merged BMS and independent exact-head native review are required.
+Report-only latency is recorded separately. Owner deployment and end-to-end
+CCP live acceptance remain separate; no live inference is part of these checks.
+Implicit recall is outside MVP acceptance. Data and Mavis may use different voices
+but must preserve the same facts, decisions and attribution for equivalent explicit
+requests; a profile switch does not require separate verification.

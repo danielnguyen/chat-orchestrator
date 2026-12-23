@@ -8,7 +8,7 @@ BMS="$ROOT/../basic-memory-store"
 CR="${COMPOSED_CR_SOURCE:-$ROOT/../cognitive-runtime}"
 DSA="$ROOT/../data-source-aggregator"
 COMPOSE="$ROOT/docker-compose.composed-smoke.yml"
-BMS_COMMIT="f7d0f77ba572b13f10f38b563469bef367964a35"
+BMS_COMMIT="f674aed06fe3aa6651191e88106c37ebfa4340d6"
 CR_COMMIT="c97d5994e25caf5028e772797078624d0291ffdd"
 DSA_COMMIT="342b731d8c239dad78ec77bfd6ace41916c20704"
 CO_COMMIT="636ac64084584aef395e066c86415e230a57630d"
@@ -883,7 +883,7 @@ run_distinct_client_owner_memory_scenario() {
   trace_b="$(fetch_trace "$request_b")"
   provider_b="$(fetch_provider_calls "$request_b")"
   retrieval_after="$(bms_retrieval_access_count "$conversation_b")"
-  [ "$((retrieval_after - retrieval_before))" = "1" ] || distinct_client_memory_fail "client-B-single-BMS-retrieval"
+  [ "$((retrieval_after - retrieval_before))" = "2" ] || distinct_client_memory_fail "client-B-history-and-single-search"
   jq -e \
     --arg request "$request_b" \
     --arg owner "$owner" \
@@ -905,16 +905,22 @@ run_distinct_client_owner_memory_scenario() {
       and .retrieval.prompt_assembly.persona_containment.retrieval_scope_used == "owner"
       and .retrieval.prompt_assembly.retrieval_dispatch.bms_retrieval_call_issued == true
       and .retrieval.prompt_assembly.retrieval_dispatch.bms_retrieval_call_suppressed == false
-      and ([.retrieval.bundle.semantic[]? | select(.message_id == $source)] | length) == 1
+      and .retrieval.prompt_assembly.retrieval_dispatch.mode == "recent_only"
+      and .retrieval.prompt_assembly.retrieval_dispatch.retrieval_scope == "conversation"
+      and .retrieval.prompt_assembly.memory_search.mode == "augmented"
+      and .retrieval.prompt_assembly.memory_search.scope == "owner"
+      and .retrieval.prompt_assembly.memory_search.result_counts.semantic >= 1
+      and ([.retrieval.bundle.semantic[]? | select(.message_id == $source)] | length) == 0
       and ([.references[]? | select(.ref_type == "message" and .ref_id == $source)] | length) == 1
       and .fallback.triggered == false
     ' <<<"$trace_b" >/dev/null || distinct_client_memory_fail "client-B-authorized-retrieval"
   jq -e '
-      ([.calls[] | select(.kind == "chat")] | length) == 1
+      ([.calls[] | select(.kind == "chat")] | length) == 2
       and ([.calls[] | select(.kind == "chat")] | all(.status == "ok"))
     ' <<<"$provider_b" >/dev/null || distinct_client_memory_fail "client-B-provider-call"
   jq -e '
-      ([.calls[] | select(.kind == "chat")] | all(.sentinel_presence.canonical == true))
+      ([.calls[] | select(.kind == "chat")] | first | .sentinel_presence.canonical == false)
+      and ([.calls[] | select(.kind == "chat")] | last | .sentinel_presence.canonical == true)
       and ([.calls[] | select(.kind == "chat")] | all(.sentinel_presence.blocked_decoy == false))
       and ([.calls[] | select(.kind == "chat")] | all(.sentinel_presence.private_decoy == false))
     ' <<<"$provider_b" >/dev/null || distinct_client_memory_fail "client-B-provider-sentinels"
@@ -1661,17 +1667,17 @@ run_wave2e_retrieval_scenario() {
   esac
   jq -e --arg request_id "$request_id" '
     .request_id == $request_id
-    and .retrieval.bundle.doctrine_summary.diagnostics_status == "included"
-    and .retrieval.bundle.doctrine_summary.contract_version == "raw-retrieval-debug.v1"
-    and .retrieval.bundle.doctrine_summary.mode == "augmented"
-    and .retrieval.bundle.doctrine_summary.status == "ok"
-    and .retrieval.bundle.doctrine_summary.canonical_used == true
-    and (.retrieval.bundle.doctrine_summary.fallback_to_raw | type == "boolean")
-    and (.retrieval.bundle.doctrine_summary.reason_codes | type == "array")
-    and ((.retrieval.bundle.doctrine_summary.provenance_summary.source_missing_count // 0) >= 1)
-    and (.retrieval.bundle.doctrine_summary | has("comparison") | not)
-    and (.retrieval.bundle.doctrine_summary | has("raw_result_ids") | not)
-    and (.retrieval.bundle.doctrine_summary | has("augmented_result_ids") | not)
+    and .retrieval.prompt_assembly.memory_search.doctrine_summary.diagnostics_status == "included"
+    and .retrieval.prompt_assembly.memory_search.doctrine_summary.contract_version == "raw-retrieval-debug.v1"
+    and .retrieval.prompt_assembly.memory_search.doctrine_summary.mode == "augmented"
+    and .retrieval.prompt_assembly.memory_search.doctrine_summary.status == "ok"
+    and .retrieval.prompt_assembly.memory_search.doctrine_summary.canonical_used == true
+    and (.retrieval.prompt_assembly.memory_search.doctrine_summary.fallback_to_raw | type == "boolean")
+    and (.retrieval.prompt_assembly.memory_search.doctrine_summary.reason_codes | type == "array")
+    and ((.retrieval.prompt_assembly.memory_search.doctrine_summary.provenance_summary.source_missing_count // 0) >= 1)
+    and (.retrieval.prompt_assembly.memory_search.doctrine_summary | has("comparison") | not)
+    and (.retrieval.prompt_assembly.memory_search.doctrine_summary | has("raw_result_ids") | not)
+    and (.retrieval.prompt_assembly.memory_search.doctrine_summary | has("augmented_result_ids") | not)
   ' <<<"$trace" >/dev/null
 jq -e '
     (.answer | contains("PRIVATE-WAVE2E-DIAGNOSTIC-SENTINEL") | not)
@@ -5704,8 +5710,8 @@ run_strict_relationship_case() {
     records="$(strict_information_records "$scope" "$authority" "$persona" "$proposal" relationship true \
       "$(jq -er .created_at <<<"$bms_record")")"
     jq -c --argjson ids "$expected_ids" --argjson relationships "$expected_relationships" --arg persona "$persona" '{
-      check:"relationship_consumer",semantic_count:(.retrieval.bundle.semantic|length),expected_count:($ids|length),
-      semantic_equal:(([.retrieval.bundle.semantic[].message_id]|sort)==$ids),
+      check:"relationship_consumer",recent_count:(.retrieval.bundle.recent|length),expected_count:($ids|length),
+      recent_equal:(([.retrieval.bundle.recent[].message_id]|sort)==$ids),
       persona_equal:(.retrieval.prompt_assembly.runtime_identity.active_persona_id==$persona),
       strict_contract:(.retrieval.prompt_assembly.relationship_context.selection_contract=="strict_turn"),
       relationships_equal:((.retrieval.prompt_assembly.relationship_context.relationship_edges_used|sort)==$relationships),
@@ -5718,7 +5724,8 @@ run_strict_relationship_case() {
       reasons:.retrieval.reason_codes,provenance:.retrieval.provenance_summary,
       validation:.retrieval.validation}' <<<"$bms_record"
     jq -e --argjson ids "$expected_ids" --argjson relationships "$expected_relationships" --arg persona "$persona" '
-      ([.retrieval.bundle.semantic[].message_id]|sort)==$ids
+      ([.retrieval.bundle.recent[].message_id]|sort)==$ids
+      and (.retrieval.bundle.semantic|length)==0
       and .retrieval.prompt_assembly.runtime_identity.active_persona_id==$persona
       and .retrieval.prompt_assembly.relationship_context.selection_contract=="strict_turn"
       and .retrieval.prompt_assembly.relationship_context.persona_selection_ref==.retrieval.prompt_assembly.turn_state.relationship_authority.selection_ref
@@ -9354,8 +9361,8 @@ jq -e '
   and .retrieval.prompt_assembly.memory_hygiene.truth_selection.historical_or_parked_context_count >= 1
 ' <<<"$trace" >/dev/null
 jq -e '
-  (.calls | map(select(.kind == "chat")) | length) == 1
-  and (.calls | map(select(.kind == "chat")) | all(.has_current_memory_evidence == true))
+  (.calls | map(select(.kind == "chat")) | length) == 2
+  and (.calls | map(select(.kind == "chat")) | last | .has_current_memory_evidence == true)
   and (.calls | map(select(.kind == "chat")) | all(.has_historical_memory_context == true))
   and (.calls | map(select(.kind == "chat")) | all(.has_forbidden_beta_in_current == false))
   and (.calls | map(select(.kind == "chat")) | all(.has_beta_marker == true))
@@ -9379,7 +9386,7 @@ jq -e '
   and .retrieval.prompt_assembly.memory_hygiene.truth_selection.provider_visible_current_count == 0
 ' <<<"$trace" >/dev/null
 jq -e '
-  (.calls | map(select(.kind == "chat")) | length) == 1
+  (.calls | map(select(.kind == "chat")) | length) == 2
   and (.calls | map(select(.kind == "chat")) | all(.has_current_memory_evidence == false))
   and (.calls | map(select(.kind == "chat")) | all(.has_historical_memory_context == true))
 ' <<<"$provider_calls" >/dev/null
@@ -9400,11 +9407,11 @@ assert_common_trace "$trace" "$request_id"
 assert_persisted_answer_matches "$conversation_id" "$request_id" "$answer"
 assert_runtime_memory_hygiene_count "$trace" "$request_id" 1
   jq -e '
-  (.retrieval.bundle.doctrine_summary.provenance_summary.source_missing_count // 0) >= 1
-  and (.retrieval.bundle.doctrine_summary.provenance_summary.derivative_omissions_by_reason.missing_derivative_source_record // 0) >= 1
+  (.retrieval.prompt_assembly.memory_search.doctrine_summary.provenance_summary.source_missing_count // 0) >= 1
+  and (.retrieval.prompt_assembly.memory_search.doctrine_summary.provenance_summary.derivative_omissions_by_reason.missing_derivative_source_record // 0) >= 1
 ' <<<"$trace" >/dev/null
 jq -e '
-  (.calls | map(select(.kind == "chat")) | length) == 1
+  (.calls | map(select(.kind == "chat")) | length) == 2
   and (.calls | map(select(.kind == "chat")) | all(.has_beta_marker == false))
 ' <<<"$provider_calls" >/dev/null
 
@@ -9431,7 +9438,7 @@ jq -e '
   and .fallback.triggered == true
 ' <<<"$trace" >/dev/null
 jq -e '
-  (.calls | map(select(.kind == "chat")) | length) == 2
+  (.calls | map(select(.kind == "chat")) | length) == 3
   and (.calls | map(select(.kind == "chat")) | .[0].status == "failed")
   and (.calls | map(select(.kind == "chat")) | .[1].status == "ok")
   and ((.calls | map(select(.kind == "chat")) | .[0].prompt_fingerprint) == (.calls | map(select(.kind == "chat")) | .[1].prompt_fingerprint))
@@ -9468,8 +9475,8 @@ jq -e '
   and .retrieval.prompt_assembly.memory_hygiene.truth_selection.no_safe_current_evidence == false
 ' <<<"$trace" >/dev/null
 jq -e '
-  (.calls | map(select(.kind == "chat")) | length) == 1
-  and (.calls | map(select(.kind == "chat")) | all(.has_current_memory_evidence == true))
+  (.calls | map(select(.kind == "chat")) | length) == 2
+  and (.calls | map(select(.kind == "chat")) | last | .has_current_memory_evidence == true)
   and (.calls | map(select(.kind == "chat")) | all(.has_beta_marker == false))
   and (.calls | map(select(.kind == "chat")) | all(.has_forbidden_beta_in_current == false))
 ' <<<"$provider_calls" >/dev/null

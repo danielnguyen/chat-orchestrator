@@ -490,8 +490,26 @@ async def chat_completions(
         if message["role"] == "system"
         and "Current memory evidence:" in message["content"]
     ]
+    memory_results = []
+    for message in normalized_messages:
+        if message["role"] == "tool":
+            try:
+                memory_results.extend(json.loads(message["content"]).get("items", []))
+            except (ValueError, AttributeError):
+                pass
+    current_memory_messages.extend(
+        item["text"] for item in memory_results if isinstance(item, dict)
+        and item.get("freshness_state") in {"active", "corrected", "corrected_replacement"}
+        and isinstance(item.get("text"), str)
+    )
     has_current = bool(current_memory_messages)
-    has_historical = "Historical or unverified memory context:" in prompt_text
+    has_historical = any(marker in prompt_text for marker in (
+        "Historical or unverified memory context:", "[historical/parked context]",
+        "[stale or unverified context]",
+    )) or any(
+        isinstance(item, dict) and item.get("freshness_state") in {"stale", "parked", "dormant"}
+        for item in memory_results
+    )
     beta_in_current = any("Beta" in content for content in current_memory_messages)
     beta_anywhere = "Beta" in prompt_text
     wave2e_private_sentinel = "PRIVATE-WAVE2E-DIAGNOSTIC-SENTINEL" in prompt_text
@@ -554,6 +572,18 @@ async def chat_completions(
             answer = ""
         _fixture_event("read_fixture_consumed", request_id=request_id, call_ref=call_ref,
                        proposal_count=len(tool_calls))
+    elif ("search_memory" in tool_names
+          and latest_user_text.strip() in {
+              "What is the current plan?",
+              "What does the retained file report about the setting?",
+              "Bring in project context from memory. What is the saved milestone token?",
+          }
+          and not any(message["role"] == "tool" for message in normalized_messages)):
+        # Scripted proposals for the existing recall fixtures, not a runtime router.
+        tool_calls = [{"id": "memory_fixture", "type": "function", "function": {
+            "name": "search_memory", "arguments": json.dumps({"query": latest_user_text}),
+        }}]
+        answer, answer_source = "", "memory_search_fixture"
     elif scene_answer is not None:
         answer = scene_answer
         answer_source = "scene_policy"

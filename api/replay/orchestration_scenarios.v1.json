@@ -1149,7 +1149,7 @@
                     }
                 ],
                 "provider_message_counts": [
-                    2
+                    3
                 ]
             }
         },
@@ -1199,6 +1199,7 @@
                 "provider_role_sequences": [
                     [
                         "system",
+                        "system",
                         "assistant",
                         "user"
                     ]
@@ -1210,7 +1211,7 @@
             "category": "prompt_budget_wave2d",
             "retrieval": "wave2d_historical_current",
             "model_limits": {
-                "gpt-4o-mini": 180
+                "gpt-4o-mini": 230
             },
             "expected": {
                 "outcome": {
@@ -1258,7 +1259,7 @@
             "category": "prompt_budget_wave2d",
             "retrieval": "wave2d_current_tie",
             "model_limits": {
-                "gpt-4o-mini": 180
+                "gpt-4o-mini": 230
             },
             "expected": {
                 "outcome": {
@@ -1314,7 +1315,7 @@
                 ]
             },
             "model_limits": {
-                "gpt-4o-mini": 180
+                "gpt-4o-mini": 230
             },
             "expected": {
                 "outcome": {
@@ -1543,19 +1544,21 @@
                 },
                 "provider_attempt_count": 2,
                 "provider_fingerprints": [
-                    "299b71bb5c0d9a305472059110e0e543144925c6eedd2cbb35c129dfcf26d68e",
-                    "299b71bb5c0d9a305472059110e0e543144925c6eedd2cbb35c129dfcf26d68e"
+                    "7e182f8886b05878cb00efa2b110743dee4ec0d986a8fb463a8b10a5de345d2b",
+                    "7e182f8886b05878cb00efa2b110743dee4ec0d986a8fb463a8b10a5de345d2b"
                 ],
                 "provider_message_counts": [
-                    2,
-                    2
+                    3,
+                    3
                 ],
                 "provider_role_sequences": [
                     [
                         "system",
+                        "system",
                         "user"
                     ],
                     [
+                        "system",
                         "system",
                         "user"
                     ]
@@ -1721,7 +1724,7 @@
                     }
                 },
                 "provider_attempt_count": 2,
-                "provider_tool_names": [["runtime_world_state_read", "read_recent_notifications"], []],
+                "provider_tool_names": [["runtime_world_state_read", "search_memory", "read_recent_notifications"], []],
                 "runtime_terminal_status": "completed"
             }
         },
@@ -1764,7 +1767,7 @@
                 },
                 "provider_attempt_count": 2,
                 "provider_tool_names": [
-                    ["draft_local_message", "runtime_world_state_read", "read_recent_notifications"],
+                    ["draft_local_message", "runtime_world_state_read", "search_memory", "read_recent_notifications"],
                     []
                 ],
                 "runtime_terminal_status": "completed"

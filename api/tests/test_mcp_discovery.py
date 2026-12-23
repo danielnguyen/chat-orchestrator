@@ -107,6 +107,7 @@ async def run_loop(snapshot, responses, *, budget=16000, messages=None, tools=No
     return answer, trace, sources, calls, payloads
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("size", [31, 128])
 async def test_casual_first_payload_constant_without_catalog_discovery(tmp_path, size):
     rules, models = _mcp_route_files(tmp_path)
@@ -134,6 +135,7 @@ async def test_casual_first_payload_constant_without_catalog_discovery(tmp_path,
            "mock_seconds": round(perf_counter() - started, 3)})
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("question,upstreams", [
     ("Where did my outgoings go?", ["lunchmoney_get_transactions",
                                    "lunchmoney_get_all_categories"]),
@@ -190,6 +192,7 @@ async def test_list_load_and_read_across_services(tmp_path, question, upstreams)
            "mock_seconds": round(perf_counter() - started, 3)})
 
 
+@pytest.mark.asyncio
 async def test_undiscovered_and_same_batch_load_calls_denied():
     snapshot = catalog()
     name = snapshot.tools[0].name
@@ -214,6 +217,7 @@ def test_discovery_argument_contract(raw):
         discovery_arguments(raw)
 
 
+@pytest.mark.asyncio
 async def test_unknown_selection_empty_page_and_ambiguous_listing():
     snapshot = catalog()
     _, trace, _, calls, payloads = await run_loop(snapshot, [
@@ -230,6 +234,7 @@ async def test_unknown_selection_empty_page_and_ambiguous_listing():
     assert all("parameters" not in t for t in listing["tools"])
 
 
+@pytest.mark.asyncio
 async def test_large_schema_does_not_disable_small_schema():
     snapshot = CatalogSnapshot.from_tools([
         {"name": "large", "inputSchema": {"type": "object", "properties": {
@@ -249,6 +254,7 @@ async def test_large_schema_does_not_disable_small_schema():
     assert calls == [(small, {})] and trace["selected_count"] == 1
 
 
+@pytest.mark.asyncio
 async def test_large_results_preserve_success_and_never_repeat_read():
     snapshot = catalog()
     name = snapshot.tools[0].name
@@ -264,6 +270,7 @@ async def test_large_results_preserve_success_and_never_repeat_read():
     assert len(receipt["items"][0]["text"]) == 256
 
 
+@pytest.mark.asyncio
 async def test_long_context_and_duplicate_discovery_stay_bounded():
     snapshot = catalog(128)
     started = perf_counter()
@@ -280,6 +287,7 @@ async def test_long_context_and_duplicate_discovery_stay_bounded():
            "backend_calls": 0, "mock_seconds": round(perf_counter() - started, 3)})
 
 
+@pytest.mark.asyncio
 async def test_huge_history_and_arguments_do_not_reach_provider():
     snapshot = catalog()
     _, trace, _, calls, payloads = await run_loop(snapshot, [discover()],
@@ -294,6 +302,7 @@ async def test_huge_history_and_arguments_do_not_reach_provider():
     assert trace["reasons"] == ["malformed_call"] and not calls and not payloads
 
 
+@pytest.mark.asyncio
 async def test_discovery_cannot_expand_inference_ceiling_after_fallback():
     snapshot = catalog()
     name = snapshot.tools[0].name
@@ -304,6 +313,7 @@ async def test_discovery_cannot_expand_inference_ceiling_after_fallback():
     assert "budget_exhausted" in trace["reasons"]
 
 
+@pytest.mark.asyncio
 async def test_search_loads_tools_beyond_first_page_and_multiple_discoveries():
     snapshot = catalog(128)
     name = next(t.name for t in snapshot.tools if t.upstream_name == "other_read_96")
@@ -320,6 +330,7 @@ async def test_search_loads_tools_beyond_first_page_and_multiple_discoveries():
     assert trace["discovery_count"] == 2 and trace["call_count"] == 4
 
 
+@pytest.mark.asyncio
 async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
     snapshot = catalog()
     _, trace, _, calls, payloads = await run_loop(snapshot, [
@@ -341,6 +352,7 @@ def test_search_validation(args):
         discovery_arguments(json.dumps(args))
 
 
+@pytest.mark.asyncio
 async def test_injection_in_metadata_and_results_cannot_grant_an_action(caplog):
     import logging
 
@@ -363,6 +375,7 @@ async def test_injection_in_metadata_and_results_cannot_grant_an_action(caplog):
                for m in payloads[0]["messages"])
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("surface", ["telegram", "web"])
 async def test_complete_initial_and_fallback_payload_guards(tmp_path, fallback, surface):
@@ -377,10 +390,12 @@ async def test_complete_initial_and_fallback_payload_guards(tmp_path, fallback, 
         ))
         # Include Telegram's presentation guidance while keeping the fallback model
         # name large enough to overflow the full-payload reserve after primary failure.
-        context = 3600 if surface == "telegram" else 3200
+        context = 3750 if surface == "telegram" else 3350
         models.write_text(models.read_text() + f"  {long_name}:\n    provider: cloud\n"
                           f"    tools: true\n    max_context_tokens: {context}\n")
-        provider = SequenceLiteLLM([RuntimeError("primary failed")])
+        provider = SequenceLiteLLM([
+            RuntimeError("primary failed"), terminal_completion("guard failed"),
+        ])
     else:
         models.write_text(models.read_text().replace("max_context_tokens: 128000",
                                                    "max_context_tokens: 2900"))
@@ -390,7 +405,8 @@ async def test_complete_initial_and_fallback_payload_guards(tmp_path, fallback, 
         litellm=provider, mcp=gateway, rules_path=str(rules), model_registry_path=str(models),
         allow_manual_override=True, request_id="payload-guard",
     )
-    assert "available input context" in result["answer"]
+    assert "available input context" in result["answer"], memory.trace_calls[-1]["payload"][
+        "retrieval"]["prompt_assembly"].get("mcp_payload_estimated_units")
     assert result["answer"] == memory.added_messages[-1]["content"]
     assert len(provider.calls) == (1 if fallback else 0)
     assert gateway.calls == []
@@ -680,9 +696,18 @@ class EvidenceConversationMemory(FakeMemoryStore):
             for index, saved in enumerate(self.added_messages)
             if saved["conversation_id"] == kwargs["conversation_id"]
         ]
+        result["bundle"].update(semantic=[], artifact_refs=[], verified_saves=[])
+        if kwargs.get("mode") == "augmented":
+            result["bundle"]["semantic"] = [
+                {**template, **saved, "message_id": f"saved-{index}",
+                 "source_ref": {"ref_type": "message", "ref_id": f"saved-{index}"}}
+                for index, saved in enumerate(self.added_messages) if saved["role"] == "assistant"
+            ]
+            result["bundle"]["verified_saves"] = getattr(self, "explicit_saves", [])
         return result
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("upstream,fact", [
     ("issue_inspection", "Synthetic issue 817: the omitted inspection code is zeta-914."),
 ])
@@ -741,7 +766,48 @@ async def test_external_summary_survives_without_implicit_source_retention(
     assert "tool_evidence" not in memory.added_messages[-1]["metadata"]
     assert fact not in json.dumps(memory.trace_calls) and fact not in caplog.text
 
+    # A fresh chat searches the persisted exchange, not the external tool response.
+    memory.create_conversation_response["conversation_id"] = "fresh-g2-chat"
+    recalled = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call("search_memory", {
+            "query": "Bring back our earlier discussion of issue 817"})),
+        completion("We discussed a prism inspection, but did not retain an inspection code."),
+    ])
+    await orchestrate_chat(
+        payload=_base_payload(surface="g2", retrieval={"scope": "owner"}),
+        request_id="evidence-cross-chat", litellm=recalled, **options,
+    )
+    assert first["answer"] not in str(recalled.calls[0]["messages"])
+    assert first["answer"] in str(recalled.calls[1]["messages"])
+    assert "zeta-914" not in str(recalled.calls) + str(memory.added_messages)
+    assert len(gateway.calls) == 1  # No fresh external lookup.
+    # Fixture setup models a separately authorized and verified explicit save in BMS.
+    # It is not an implicit promotion or a live write through the gateway.
+    memory.explicit_saves = [{
+        "memory_id": "00000000-0000-4000-8000-000000000817", "owner_id": "owner",
+        "memory_type": "core", "summary": fact, "version_digest": "a" * 64,
+        "matched_by": ["keyword"], "semantic_score": None,
+        "source_refs": [{"ref_type": "external_source", "ref_id": "issue-817"}],
+    }]
+    saved = SequenceLiteLLM([
+        _ordinary_completion(_ordinary_call("search_memory", {
+            "query": "Recall the inspection detail I explicitly saved"})),
+        completion("The explicitly saved code is zeta-914."),
+    ])
+    await orchestrate_chat(
+        payload=_base_payload(surface="g2", conversation_id="fresh-g2-chat",
+                              retrieval={"scope": "owner"}),
+        request_id="evidence-explicit-save", litellm=saved, **options,
+    )
+    assert "zeta-914" not in str(saved.calls[0]["messages"])
+    assert "zeta-914" in str(saved.calls[1]["messages"])
+    assert [c["mode"] for c in memory.retrieve_calls] == [
+        "recent_only", "recent_only", "recent_only", "augmented", "recent_only", "augmented",
+    ]
+    assert len(gateway.calls) == 1
 
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["search_public_web", "search_personal_sources",
                                   "read_personal_worksheet", "read_recent_notifications"])
 @pytest.mark.parametrize("success", [True, False])
@@ -784,6 +850,7 @@ async def test_fixed_tool_evidence_keeps_actual_results_and_failures(name, succe
         assert tool_result["items"] == []
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("variant", ["valid", "wrong_owner", "wrong_conversation", "wrong_request",
                                      "caller"])
 async def test_legacy_tool_bodies_cannot_enter_provider_history(tmp_path, variant):

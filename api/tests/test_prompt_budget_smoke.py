@@ -410,7 +410,7 @@ async def test_smoke_smaller_fallback_context_reuses_primary_prompt(tmp_path):
 
 @pytest.mark.asyncio
 async def test_smoke_dropped_artifact_is_not_provider_visible_or_public_source(tmp_path):
-    rules, models = _write_router(tmp_path, primary_limit=55)
+    rules, models = _write_router(tmp_path, primary_limit=110)
     memory = BudgetMemoryStore(
         retrieval_bundle={
             "recent": [],

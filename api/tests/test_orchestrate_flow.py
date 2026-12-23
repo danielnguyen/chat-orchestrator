@@ -166,6 +166,8 @@ def _http_status_error(status_code: int) -> httpx.HTTPStatusError:
 
 
 class FakeMemoryStore:
+    # Pre-admitted evidence for downstream policy/audit tests, not a BMS wire emulator.
+    # Wire tests below enforce recent_only separately through MemoryStoreClient.
     async def get_presence_surface_permission(self, *, owner_id, surface):
         self.permission_calls = getattr(self, "permission_calls", [])
         self.permission_calls.append({"owner_id": owner_id, "surface": surface})
@@ -318,7 +320,7 @@ class FakeMemoryStore:
 
     async def retrieve_bundle(self, **kwargs):
         self.retrieve_calls.append(kwargs)
-        return {
+        result = {
             "request_id": kwargs["request_id"],
             "conversation_id": kwargs["conversation_id"],
             "bundle": {
@@ -420,6 +422,10 @@ class FakeMemoryStore:
                 "observed_metadata": {"has_code_like_content": False},
             },
         }
+
+        result["bundle"].setdefault("retrieval_debug", {})["retrieval_contract_mode"] = kwargs.get(
+            "mode", "augmented")
+        return result
 
     async def resolve_profile(self, **kwargs):
         self.profile_calls.append(kwargs)
@@ -2610,49 +2616,6 @@ class MemoryRecallPrivacyMemoryStore(FakeMemoryStore):
             },
         }
 
-    async def select_recall(self, **kwargs):
-        return {
-            "request_id": kwargs["request_id"],
-            "owner_id": kwargs["owner_id"],
-            "decision_count": 1,
-            "decisions": [
-                {
-                    "candidate_id": "private-memory-recall",
-                    "candidate_type": "memory_item",
-                    "decision": "mention",
-                    "mention_strategy": "light_callback",
-                    "prompt_eligible": True,
-                    "reason": {"rule_id": "light_callback_allowed"},
-                }
-            ],
-        }
-
-    async def retrieve_episode_callbacks(self, **kwargs):
-        return {
-            "request_id": kwargs["request_id"],
-            "owner_id": kwargs["owner_id"],
-            "decision_count": 1,
-            "decisions": [
-                {
-                    "episode_id": "private-episode-recall",
-                    "decision": "include",
-                    "callback_strategy": "explicit_callback",
-                    "callback_score": 0.95,
-                    "prompt_eligible": True,
-                    "reasons": ["useful_continuity"],
-                    "episode": {
-                        "episode_id": "private-episode-recall",
-                        "title": "Private episode",
-                        "summary": self.episode_text,
-                        "episode_type": "successful_mitigation",
-                        "source_refs": [
-                            {"ref_type": "message", "ref_id": "private-episode-recall-message"}
-                        ],
-                    },
-                }
-            ],
-        }
-
 
 def _write_router_files(tmp_path):
     rules = tmp_path / "rules.yaml"
@@ -4547,6 +4510,7 @@ async def test_orchestrate_chat_happy_path(tmp_path):
     assert len(memory_store.retrieve_calls) == 1
     trace_payload = memory_store.trace_calls[0]["payload"]
     assert trace_payload["retrieval"]["prompt_assembly"]["included_layers"] == [
+        "profile_overlay",
         "retrieval_augmentation",
         "recent_history",
         "current_messages",
@@ -7656,7 +7620,8 @@ async def test_orchestrate_includes_runtime_overlay_and_trace(tmp_path):
     assert runtime.call_order.index("relationship_context") < runtime.call_order.index(
         "runtime_overlay"
     )
-    contents = [msg["content"] for msg in litellm.calls[0]["messages"]]
+    contents = [msg["content"] for msg in litellm.calls[0]["messages"]
+                if not msg["content"].startswith("\nPast-chat and saved-fact search") ]
     assert all("Conversational calibration" not in content for content in contents)
     assert contents[0] == (
         "Runtime identity: persona=technical_architect; surface=dev; "
@@ -7677,6 +7642,7 @@ async def test_orchestrate_includes_runtime_overlay_and_trace(tmp_path):
     assert "preserve flow" not in contents[0]
     prompt_trace = memory_store.trace_calls[0]["payload"]["retrieval"]["prompt_assembly"]
     assert prompt_trace["included_layers"] == [
+        "profile_overlay",
         "runtime_identity",
         "world_state",
         "relationship_context",
@@ -8423,7 +8389,8 @@ async def test_orchestrate_relationship_context_layer_order_when_all_relevant_la
     )
 
     prompt_trace = memory_store.trace_calls[0]["payload"]["retrieval"]["prompt_assembly"]
-    assert prompt_trace["included_layers"][:8] == [
+    assert prompt_trace["included_layers"][:9] == [
+        "profile_overlay",
         "companion_policy",
         "runtime_identity",
         "world_state",
@@ -10873,7 +10840,7 @@ async def test_orchestrate_interaction_governance_injects_tactical_prompt_guidan
     assert out["status"] == "ok"
     prompt_messages = litellm.calls[0]["messages"]
     assert all("Conversational calibration" not in m["content"] for m in prompt_messages)
-    assert prompt_messages[0]["content"] == (
+    assert prompt_messages[1]["content"] == (
         "Interaction guidance:\n"
         "- Adopt a tactical response posture.\n"
         "- Prefer direct operational help and next concrete steps.\n"
@@ -11610,11 +11577,13 @@ async def test_orchestrate_includes_companion_policy_and_trace(tmp_path):
     )
 
     assert runtime.companion_calls[0]["requested_scene"] == "unknown_scene"
-    contents = [msg["content"] for msg in litellm.calls[0]["messages"]]
+    contents = [msg["content"] for msg in litellm.calls[0]["messages"]
+                if not msg["content"].startswith("\nPast-chat and saved-fact search") ]
     assert all("Conversational calibration" not in content for content in contents)
     assert contents[:3] == ["contract text", "profile companion text", "scene text"]
     prompt_trace = memory_store.trace_calls[0]["payload"]["retrieval"]["prompt_assembly"]
     assert prompt_trace["included_layers"] == [
+        "profile_overlay",
         "companion_policy",
         "runtime_identity",
         "retrieval_augmentation",
@@ -11965,7 +11934,7 @@ async def test_orchestrate_brief_mode_includes_external_context_grounding(tmp_pa
     trace_payload = memory_store.trace_calls[0]["payload"]
     brief = trace_payload["model_call"]["brief"]
     grounding = brief["grounding"]
-    assert grounding["source_count"] >= 3
+    assert grounding["source_count"] == 1
     assert grounding["uncertainty_count"] == 1
     assert grounding["omission_count"] == 1
     external_sources = [
@@ -27029,9 +26998,7 @@ async def test_advisory_evidence_mode_with_client_opt_in_is_bounded_and_useful(
     assert prompt_trace["capabilities"]["executor_call_count"] == 0
     assert prompt_trace["capabilities"]["dispatch_completed"] is False
     assert prompt_trace["capabilities"]["action_summary"]["attempted"] is False
-    assert prompt_trace["memory_episode_recall_composition"][
-        "final_callback_applied"
-    ] is False
+    assert "memory_episode_recall_composition" not in prompt_trace
     assert prompt_trace["claim_capture"]["enabled"] is False
     assert manifest["acquisition"]["source_references_retained"] == []
     assert manifest["next_steps"]["selections"][-1][
@@ -35343,24 +35310,8 @@ async def test_orchestrate_privacy_suppresses_recall_prompt_layer_and_fallback(t
 
     trace_payload = memory_store.trace_calls[0]["payload"]
     prompt_trace = trace_payload["retrieval"]["prompt_assembly"]
-    memory_recall_trace = prompt_trace["memory_episode_recall_composition"]
-    assert memory_recall_trace["privacy_suppressed"] is True
-    assert memory_recall_trace["provider_context_included"] is False
-    assert memory_recall_trace["recall"]["decision_count"] == 1
-    assert memory_recall_trace["episodes"]["prompt_eligible_count"] == 1
-    assert memory_recall_trace["final_callback_applied"] is False
-    memory_recall_layer = next(
-        layer
-        for layer in prompt_trace["layers"]
-        if layer["name"] == "memory_episode_recall_composition"
-    )
-    assert memory_recall_layer["included"] is False
-    assert memory_recall_layer["metadata"]["privacy_suppressed"] is True
-    assert "provider_fallback_context" in prompt_trace
-    assert prompt_trace["provider_fallback_context"]["same_sanitized_messages_reused"] is True
-    serialized_trace = json.dumps(trace_payload, sort_keys=True)
-    assert MemoryRecallPrivacyMemoryStore.memory_text not in serialized_trace
-    assert MemoryRecallPrivacyMemoryStore.episode_text not in serialized_trace
+    assert "memory_episode_recall_composition" not in prompt_trace
+
 
 
 def _privacy_error_bundle(request_id="rid-privacy-error"):
@@ -36321,7 +36272,7 @@ async def test_orchestrate_prompt_budget_dropped_artifact_is_absent_from_sources
         encoding="utf-8",
     )
     models.write_text(
-        "models:\n" "  gpt-4o-mini:\n" "    provider: cloud\n" "    max_context_tokens: 35\n",
+        "models:\n" "  gpt-4o-mini:\n" "    provider: cloud\n" "    max_context_tokens: 65\n",
         encoding="utf-8",
     )
     memory_store = FakeMemoryStore()
@@ -39337,8 +39288,12 @@ async def test_durable_work_transition_response_mismatch_is_not_retried(tmp_path
 
 async def _run_timing_turn(tmp_path, *, policy="answer_now", error=None, payload=None,
                            runtime=None, provider=None, memory=None, configured_fallback=False,
+                           tool_models=False,
                            **options):
     rules, models = _write_default_route_files(tmp_path)
+    if tool_models:
+        models.write_text(models.read_text().replace("    provider: cloud", "    tools: true\n"
+                                                   "    provider: cloud"))
     if configured_fallback:
         rules.write_text(rules.read_text().replace(
             "fallbacks: []", "fallbacks: [{selected_model: gpt-4o-mini, provider: cloud}]",
@@ -40771,7 +40726,8 @@ async def test_runtime_presence_common_seam_persists_exact_enforced_help(
 async def test_permission_create_new_preserves_authorized_owner_search(
     tmp_path, calibration_mode,
 ):
-    memory, runtime = FakeMemoryStore(), FakeRuntime()
+    memory, runtime = FakeMemoryStore(), BoundRecallRestraintRuntime(
+        suppressed=False, continuation=False)
     runtime.restraint_response["result"]["retrieval_suppressed"] = False
     memory.permission_response = {
         "owner_id": "owner", "surface": "alexa", "configured": False,
@@ -40790,7 +40746,11 @@ async def test_permission_create_new_preserves_authorized_owner_search(
         },
     }
     result, runtime, provider, memory = await _run_timing_turn(
-        tmp_path, memory=memory, runtime=runtime,
+        tmp_path, tool_models=True, provider=SequenceLiteLLM([
+            _ordinary_completion(_ordinary_call("search_memory", {
+                "query": "Recall our past topic"})),
+            {"choices": [{"message": {"content": "hello"}}]},
+        ]), memory=memory, runtime=runtime,
         payload=_base_payload(
             calibration_mode=calibration_mode,
             surface="alexa", retrieval={"scope": "owner", "k": 8},
@@ -40799,8 +40759,10 @@ async def test_permission_create_new_preserves_authorized_owner_search(
     )
     assert result["status"] == "ok"
     assert len(memory.permission_calls) == len(runtime.continuation_selection_calls) == 1
-    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "owner"
-    assert len(provider.calls) == 1
+    assert [call["mode"] for call in memory.retrieve_calls] == ["recent_only", "augmented"]
+    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "conversation"
+    assert memory.retrieve_calls[1]["retrieval"]["scope"] == "owner"
+    assert len(provider.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -41192,7 +41154,7 @@ async def test_continuation_context_refinement_narrows_scope_without_return_auth
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["below_threshold", "not_applicable"])
 async def test_selector_resume_preserves_omitted_id_normal_continuation(tmp_path, status):
-    class SelectorRuntime(FakeRuntime):
+    class SelectorRuntime(BoundRecallRestraintRuntime):
         async def start_turn(self, **kwargs):
             response = await super().start_turn(**kwargs)
             snapshot = response["event"]["event_payload_json"]["return_after_gap"]
@@ -41206,7 +41168,7 @@ async def test_selector_resume_preserves_omitted_id_normal_continuation(tmp_path
                 )
             return response
 
-    runtime, memory = SelectorRuntime(), ReturnMemoryStore()
+    runtime, memory = SelectorRuntime(suppressed=False, continuation=False), ReturnMemoryStore()
     runtime.continuation_selection_response = {
         "schema_version": "runtime-continuation-selection.v1",
         "request_id": "rid-timing-flow",
@@ -41240,20 +41202,26 @@ async def test_selector_resume_preserves_omitted_id_normal_continuation(tmp_path
         "next_cursor": None,
     }
     out, runtime, provider, memory = await _run_timing_turn(
-        tmp_path,
+        tmp_path, tool_models=True, provider=SequenceLiteLLM([
+            _ordinary_completion(_ordinary_call("search_memory", {
+                "query": "Recall our past topic"})),
+            {"choices": [{"message": {"content": "hello"}}]},
+        ]),
         policy="resume_previous_thread",
         runtime=runtime,
         memory=memory,
         payload=_base_payload(conversation_id=None, retrieval={"scope": "owner"}),
     )
     assert out["conversation_id"] == "conv-1" and out["answer"] == "hello"
-    assert len(provider.calls) == len(runtime.timing_calls) == 1
+    assert len(provider.calls) == 2 and len(runtime.timing_calls) == 1
     assert runtime.timing_calls[0]["continuation_timing_policy"] == "resume_previous_thread"
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
     assert trace["runtime_timing"]["result"]["reason_codes"][0] == "continuation_resume"
     assert trace["return_resume_context"] == {"status": "not_requested"}
     assert trace["turn_state"]["return_after_gap"]["status"] == status
-    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "owner"
+    assert [call["mode"] for call in memory.retrieve_calls] == ["recent_only", "augmented"]
+    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "conversation"
+    assert memory.retrieve_calls[1]["retrieval"]["scope"] == "owner"
     assert not memory.create_conversation_calls
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [
         out["answer"]
@@ -44307,39 +44275,11 @@ async def test_internal_non_execution_cannot_accept_structured_confirmation(tmp_
     assert not hasattr(memory, "work")
 
 
-class RestrainedRecallMemoryStore(MemoryRecallPrivacyMemoryStore):
-    history_text = "What is 9 + 4?"
-
-    def __init__(self):
-        super().__init__()
-        self.recall_calls = []
-        self.episode_calls = []
-
-    async def retrieve_bundle(self, **kwargs):
-        bundle = await super().retrieve_bundle(**kwargs)
-        bundle["bundle"]["recent"] = [
-            {
-                **_memory_item(section="recent", ref_type="message", ref_id="prior-question",
-                               content=self.history_text),
-                "conversation_id": kwargs["conversation_id"], "role": "user",
-            }
-        ]
-        return bundle
-
-    async def select_recall(self, **kwargs):
-        self.recall_calls.append(kwargs)
-        return await super().select_recall(**kwargs)
-
-    async def retrieve_episode_callbacks(self, **kwargs):
-        self.episode_calls.append(kwargs)
-        return await super().retrieve_episode_callbacks(**kwargs)
-
-
 class BoundRecallRestraintRuntime(FakeRuntime):
-    def __init__(self, *, suppressed=True, corruption=None):
+    def __init__(self, *, suppressed=True, continuation=True):
         super().__init__(restraint_response=_allowed_restraint_response())
         self.suppressed = suppressed
-        self.corruption = corruption
+        self.continuation = continuation
 
     async def evaluate_restraint(self, **kwargs):
         result = copy.deepcopy(await super().evaluate_restraint(**kwargs))
@@ -44350,121 +44290,10 @@ class BoundRecallRestraintRuntime(FakeRuntime):
         result["result"].update({
             "personalization_suppressed": self.suppressed,
             "proactive_output_suppressed": True,
-            "reason_summary": ["continuation_context_requested"],
+            "reason_summary": ["continuation_context_requested" if self.continuation
+                               else "ordinary_question"],
         })
-        if self.corruption in result:
-            result[self.corruption] = "wrong-context"
-        elif self.corruption == "missing_permission":
-            del result["result"]["personalization_suppressed"]
-        elif self.corruption == "malformed_permission":
-            result["result"]["personalization_suppressed"] = "false"
-        elif self.corruption == "invalid_confidence":
-            result["result"]["confidence"] = float("nan")
-        elif self.corruption == "missing_reasons":
-            result["result"]["reason_summary"] = None
-        elif self.corruption == "invalid_policy":
-            result["result"]["restraint_policy"] = "invalid"
-        elif self.corruption == "contradictory_policy":
-            result["result"]["restraint_policy"] = "do_not_personalize"
         return result
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("suppressed", [True, False])
-@pytest.mark.parametrize("fallback", [True, False])
-async def test_restraint_personalization_controls_callbacks_not_conversation_history(
-    tmp_path, suppressed, fallback,
-):
-    rules, models = _route_files_with_fallback(tmp_path)
-    memory = RestrainedRecallMemoryStore()
-    runtime = BoundRecallRestraintRuntime(suppressed=suppressed)
-    provider = FakeLiteLLM(fail_first=fallback, content="You asked: What is 9 + 4?")
-    result = await orchestrate_chat(
-        payload=_base_payload(
-            messages=[{"role": "user", "content": "What arithmetic question did I just ask you?"}],
-            retrieval={"scope": "owner"},
-        ),
-        memory_store=memory, litellm=provider, runtime=runtime,
-        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
-        interaction_governance_enabled=True, restraint_enabled=True,
-        request_id="rid-personalization-history",
-    )
-    assert len(memory.retrieve_calls) == 1
-    assert memory.retrieve_calls[0]["retrieval"]["scope"] == "conversation"
-    assert len(memory.recall_calls) == len(memory.episode_calls) == (0 if suppressed else 1)
-    assert len(provider.calls) == (2 if fallback else 1)
-    for call in provider.calls:
-        messages = json.dumps(call["messages"])
-        assert memory.history_text in messages
-        assert (memory.episode_text in messages) is (not suppressed)
-        assert ("Memory and episode recall guidance:" in messages) is (not suppressed)
-    if fallback:
-        assert provider.calls[0]["messages"] == provider.calls[1]["messages"]
-    assert result["answer"] == (
-        "You asked: What is 9 + 4?" if suppressed
-        else f"{memory.memory_text}\n\nYou asked: What is 9 + 4?"
-    )
-    assistant = [message for message in memory.added_messages if message["role"] == "assistant"]
-    assert len(assistant) == 1
-    assert assistant[0]["content"] == result["answer"]
-    assert memory.work["state"] == "completed"
-    assert memory.work["assistant_message_id"] == "m-1"
-    assert memory.work["request_id"] == result["request_id"]
-    assert assistant[0]["conversation_id"] == memory.work["conversation_id"]
-    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
-    composition = trace["memory_episode_recall_composition"]
-    assert composition["personalization_allowed"] is (not suppressed)
-    assert composition["final_callback_applied"] is (not suppressed)
-    assert composition["dependency"]["episode_status"] == (
-        "personalization_withheld" if suppressed else "included"
-    )
-    assert len(runtime.timing_calls) >= 1
-    assert len(runtime.turn_complete_calls) == 1
-    assert runtime.turn_complete_calls[0]["turn_status"] == "completed"
-    assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("corruption", [
-    "request_id", "owner_id", "conversation_id", "surface", "runtime_session_id",
-    "runtime_turn_id", "missing_permission", "malformed_permission", "invalid_policy",
-    "contradictory_policy", "invalid_confidence", "missing_reasons",
-])
-async def test_unbound_or_malformed_restraint_cannot_permit_optional_callbacks(
-    tmp_path, corruption,
-):
-    rules, models = _write_default_route_files(tmp_path)
-    memory = RestrainedRecallMemoryStore()
-    provider = FakeLiteLLM(content="Bounded answer")
-    runtime = BoundRecallRestraintRuntime(suppressed=False, corruption=corruption)
-    await orchestrate_chat(
-        payload=_base_payload(), memory_store=memory, litellm=provider, runtime=runtime,
-        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
-        interaction_governance_enabled=True, restraint_enabled=True,
-        request_id="rid-invalid-callback-permission",
-    )
-    assert memory.recall_calls == memory.episode_calls == []
-    assert memory.episode_text not in json.dumps(provider.calls)
-    assert "Memory and episode recall guidance:" not in json.dumps(provider.calls)
-    assert memory.episode_text not in json.dumps(memory.added_messages)
-    assert memory.episode_text not in json.dumps(memory.trace_calls)
-
-
-@pytest.mark.asyncio
-async def test_disabled_restraint_preserves_optional_callback_behavior(tmp_path):
-    rules, models = _write_default_route_files(tmp_path)
-    memory = RestrainedRecallMemoryStore()
-    runtime = BoundRecallRestraintRuntime()
-    provider = FakeLiteLLM(content="Answer")
-    result = await orchestrate_chat(
-        payload=_base_payload(), memory_store=memory, litellm=provider, runtime=runtime,
-        rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
-        restraint_enabled=False, request_id="rid-legacy-callback",
-    )
-    assert runtime.restraint_calls == []
-    assert len(memory.recall_calls) == len(memory.episode_calls) == 1
-    assert memory.episode_text in json.dumps(provider.calls)
-    assert result["answer"] == f"{memory.memory_text}\n\nAnswer"
 
 
 @pytest.mark.asyncio
@@ -46160,9 +45989,9 @@ async def test_ordinary_telegram_dialogue_bypasses_automatic_evidence(
             return {"message_id": message["message_id"]}
         assert path == "/v2/conversations/conv-1/retrieve"
         bundle = await original_retrieve(
-            request_id=request_id, conversation_id="conv-1",
+            request_id=request_id, conversation_id="conv-1", mode=json["mode"],
         )
-        bundle["bundle"]["artifact_refs"] = []
+        bundle["bundle"].update(semantic=[], artifact_refs=[], verified_saves=[])
         template = bundle["bundle"]["recent"][0]
         bundle["bundle"]["recent"] = [
             {**template, **item, "conversation_id": "conv-1"}
@@ -46210,7 +46039,7 @@ async def test_ordinary_telegram_dialogue_bypasses_automatic_evidence(
         messages = provider.calls[-1]["messages"]
         assert {"role": "user", "content": question} in messages
         assert "Be a playful, thoughtful companion." in str(messages)
-        assert "semantic note" in str(messages)
+        assert "semantic note" not in str(messages)
         assert "Conversational calibration" not in str(messages)
         assert "withheld conclusions" not in str(messages)
         calibration = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"][
@@ -46433,6 +46262,7 @@ async def test_recent_speaker_wire_roundtrip(
         return httpx.Response(200, json={
             "request_id": body["request_id"], "conversation_id": conversation_id,
             "bundle": {"recent": recent, "semantic": [], "artifact_refs": [],
+                       "retrieval_debug": {"retrieval_contract_mode": body["mode"]},
                        "observed_metadata": {}},
         })
 
@@ -46494,7 +46324,8 @@ async def test_recent_speaker_wire_roundtrip(
         messages = provider.calls[1]["messages"]
         prefix = other_prefixes[0] if expose_attribution else ""
         assert {"role": "assistant", "content": prefix + answers[0]} in messages
-        assert {"role": "system", "content": profiles[speakers[1]]["prompt_overlay"]} in messages
+        assert any(m["role"] == "system" and m["content"].startswith(
+                profiles[speakers[1]]["prompt_overlay"]) for m in messages)
         if speakers[0] != speakers[1]:
             assert {"role": "system", "content": profiles[speakers[0]]["prompt_overlay"]
                     } not in messages
@@ -46502,8 +46333,8 @@ async def test_recent_speaker_wire_roundtrip(
         other_prefix = other_prefixes[1] if expose_attribution else ""
         assert {"role": "assistant", "content": other_prefix + answers[1]} in later_messages
         assert {"role": "assistant", "content": answers[0]} in later_messages
-        assert {"role": "system", "content": profiles[speakers[2]]["prompt_overlay"]
-                } in later_messages
+        assert any(m["role"] == "system" and m["content"].startswith(
+            profiles[speakers[2]]["prompt_overlay"]) for m in later_messages)
         for question in questions:
             assert {"role": "user", "content": question} in later_messages
         assert [m["content"] for m in saved if m["role"] == "user"] == questions
@@ -47036,8 +46867,9 @@ async def test_processing_feedback_survives_ordinary_read_exposure(
     )
     assert len(cues) == 1 and len(provider.calls) == 1
     assert {tool["function"]["name"] for tool in provider.calls[0]["tools"]} == (
-        {"read_recent_notifications", "search_personal_sources", "read_personal_worksheet"}
-        if dsa_enabled else {"read_recent_notifications"}
+        {"search_memory", "read_recent_notifications", "search_personal_sources",
+         "read_personal_worksheet"}
+        if dsa_enabled else {"search_memory", "read_recent_notifications"}
     )
     assert result["answer"] == "Answer." and memory.work["state"] == "completed"
     assert memory.added_messages[-1]["content"] == "Answer."
@@ -47164,7 +46996,8 @@ async def test_unconfigured_reads_with_deployed_route_and_wire_contracts(
         if not results:
             assert body["tool_choice"] == "auto"
             assert {t["function"]["name"] for t in body["tools"]} == {
-                "search_personal_sources", "read_personal_worksheet", "read_recent_notifications",
+                "search_memory", "search_personal_sources", "read_personal_worksheet",
+                "read_recent_notifications",
             }
             if tool_name:
                 args = {"query": question} if tool_name == "search_personal_sources" else {}
@@ -47226,14 +47059,14 @@ async def test_unconfigured_reads_with_deployed_route_and_wire_contracts(
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
     exposure = trace["ordinary_read_exposure"]
     assert exposure == {
-        "offered_count": 3,
+        "offered_count": 4,
         "offered_names": [t["function"]["name"] for t in capability_service.ORDINARY_READ_TOOLS],
         "surface_permission_status": "unconfigured", "reason_code": "unconfigured_allowed",
         "source_search_reason": "offered",
     }
     assert trace.get("ordinary_reads", {}).get("call_count", 0) == bool(tool_name)
     events = "\n".join(r.getMessage() for r in caplog.records if "ordinary_read" in r.getMessage())
-    assert "offered_count=3" in events and "reason_code=unconfigured_allowed" in events
+    assert "offered_count=4" in events and "reason_code=unconfigured_allowed" in events
     assert ("reason_code=executed" in events) == bool(tool_name)
     for private in (question, answer, "test-private-key", "synthetic-client", "page-1", "event-1"):
         assert private not in events
@@ -47249,7 +47082,7 @@ async def test_unconfigured_reads_with_deployed_route_and_wire_contracts(
     ("wrong_surface", "surface_permission_unavailable"),
     ("timestamp", "surface_permission_unavailable"), ("flag", "surface_permission_unavailable"),
     ("unknown", "unknown_surface"), ("unsupported", "model_unsupported"),
-    ("provider", "provider_restricted"), ("containment", "mandatory_containment"),
+    ("provider", "provider_restricted"), ("containment", "unconfigured_allowed"),
     ("no_dsa", "unconfigured_allowed"),
 ])
 async def test_unconfigured_read_exposure_reasons(tmp_path, caplog, case, reason):
@@ -47292,7 +47125,8 @@ async def test_unconfigured_read_exposure_reasons(tmp_path, caplog, case, reason
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
     exposure = trace["ordinary_read_exposure"]
     assert exposure["reason_code"] == reason
-    expected = 1 if case == "no_dsa" else 3 if case in {"unconfigured", "affirmative"} else 0
+    expected = (2 if case == "no_dsa" else 4 if case in {"unconfigured", "affirmative"}
+                else 1 if case == "containment" else 0)
     assert exposure["offered_count"] == expected
     assert len(llm.calls) == 1
     assert len(llm.calls[0].get("tools", [])) == expected
@@ -48058,7 +47892,7 @@ async def test_mcp_initial_prompt_budget(tmp_path):
     )
     assert len(provider.calls) == 1 and gateway.calls == []
     offered = {tool["function"]["name"] for tool in provider.calls[0].get("tools", [])}
-    assert offered == {"read_recent_notifications", "discover_mcp_tools"}
+    assert offered == {"search_memory", "read_recent_notifications", "discover_mcp_tools"}
     assert not offered.intersection(gateway.catalog.names)
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
     assert trace["ordinary_read_exposure"]["mcp_reason"] == "deferred"
@@ -48663,8 +48497,9 @@ async def test_ordinary_return_preserves_effective_scope_on_bms_wire(
         assert not getattr(runtime, "timing_calls", [])
         response = await retrieve(
             request_id=body["request_id"], conversation_id="conv-1", owner_id=body["owner_id"],
-            retrieval=body["retrieval"], query=body["query"],
+            retrieval=body["retrieval"], query=body["query"], mode=body["mode"],
         )
+        response["bundle"].update(semantic=[], artifact_refs=[], verified_saves=[])
         return httpx.Response(200, json=response)
 
     client = MemoryStoreClient("http://bms.test", "fixture-key")
@@ -48685,12 +48520,12 @@ async def test_ordinary_return_preserves_effective_scope_on_bms_wire(
         await client.close()
     assert out["status"] == "ok"
     assert len(wire) == len(runtime.timing_calls) == len(provider.calls) == 1
-    assert wire[0]["mode"] == "augmented"
+    assert wire[0]["mode"] == "recent_only"
     expected = ({"scope": explicit_scope, "k": 2} if explicit_scope else {
         "scope": profile_scope, "k": 5, "min_score": 0.3, "time_window": "all",
         "retrieval_mode": "balanced",
     } if profile_scope else None)
-    assert wire[0]["retrieval"] == expected
+    assert wire[0]["retrieval"] == {**(expected or {}), "scope": "conversation"}
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
     assert trace["turn_state"]["return_after_gap"]["elapsed_seconds"] == gap
     assert trace["return_resume_context"] == {"status": "not_requested"}
