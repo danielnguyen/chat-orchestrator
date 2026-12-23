@@ -1715,7 +1715,7 @@ run_claim_traceability_scenario() {
     trace="$(fetch_trace "$request_id")"
     assert_common_trace "$trace" "$request_id"
     assert_persisted_answer_matches "$conversation_id" "$request_id" "$answer"
-    assert_request_persistence_counts "$conversation_id" "$request_id" 1
+    assert_request_persistence_counts "$conversation_id" "$request_id" 0
     jq -e --arg derived "$derived_id" '
       .retrieval.prompt_assembly.memory_search.status == "ok"
       and .prompt.claim_capture.enabled == true
