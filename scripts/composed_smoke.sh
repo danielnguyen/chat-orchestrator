@@ -1004,7 +1004,7 @@ run_distinct_client_owner_memory_scenario() {
       and ([.references[]? | select(.ref_type == "message" and .ref_id == $source)] | length) == 0
     ' <<<"$trace_other" >/dev/null || distinct_client_memory_fail "owner-isolation-trace"
   jq -e '
-      ([.calls[] | select(.kind == "chat")] | length) == 1
+      ([.calls[] | select(.kind == "chat")] | length) == 2
       and ([.calls[] | select(.kind == "chat")] | all(.sentinel_presence.canonical == false))
     ' <<<"$provider_other" >/dev/null || distinct_client_memory_fail "owner-isolation-provider"
   if [[ "$(jq -c . <<<"$response_other")$(jq -c . <<<"$provider_other")$(jq -c . <<<"$trace_other")" == *"$canonical"* ]] \
