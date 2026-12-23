@@ -743,3 +743,44 @@ async def test_list_delivered_suggestions_contract(service):
     assert calls[0].url.path == "/v1/proactive/suggestions"
     assert dict(calls[0].url.params) == {"owner_id": "owner", "delivery_status": "delivered"}
     assert calls[0].headers["X-API-Key"] == "test-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "unsupported", "unavailable", "searched", "wrong_thread"])
+async def test_recent_only_wire_never_falls_back_to_search(fault):
+    import json
+
+    import httpx
+
+    calls = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        calls.append(body)
+        assert body["mode"] == "recent_only"
+        assert body["retrieval"]["scope"] == "conversation"
+        if fault in {"unsupported", "unavailable"}:
+            return httpx.Response(422 if fault == "unsupported" else 503, json={"detail": "failed"})
+        return httpx.Response(200, json={
+            "request_id": "req-recent", "conversation_id": "other" if fault == "wrong_thread"
+            else "conversation-1", "bundle": {
+                "recent": [], "semantic": [{"content": "PRIVATE-SEARCH-CANARY"}]
+                if fault == "searched" else [], "artifact_refs": [], "verified_saves": [],
+                "retrieval_debug": {"retrieval_contract_mode": "recent_only"},
+            },
+        })
+
+    client = MemoryStoreClient("http://bms.test", "synthetic-key")
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    await client.open()
+    try:
+        kwargs = dict(request_id="req-recent", conversation_id="conversation-1", owner_id="owner",
+                      query="casual chat", retrieval={"scope": "conversation"}, mode="recent_only")
+        if fault:
+            with pytest.raises((RuntimeError, httpx.HTTPStatusError)):
+                await client.retrieve_bundle(**kwargs)
+        else:
+            assert (await client.retrieve_bundle(**kwargs))["bundle"]["recent"] == []
+    finally:
+        await client.close()
+    assert calls and all(call["mode"] == "recent_only" for call in calls)

@@ -70,17 +70,9 @@ _TARGET_UNAVAILABLE = (
     "I can’t safely identify which earlier statement you mean from the supplied "
     "conversation context. I did not perform a new verification."
 )
-_NO_RECORD = (
-    "I don’t have a retained evidence record for that immediately previous answer, "
-    "so I can’t honestly say what supported it. I did not perform a new verification."
-)
 _AMBIGUOUS = (
     "I found more than one retained claim for the immediately previous answer, so I "
     "can’t safely choose one. I did not perform a new verification."
-)
-_QUOTED_NO_RECORD = (
-    "I don’t have a retained evidence record matching that quoted earlier statement, "
-    "so I can’t honestly say what supported it. I did not perform a new verification."
 )
 _QUOTED_AMBIGUOUS = (
     "I found more than one retained claim matching that quoted earlier statement, so "
@@ -3174,7 +3166,6 @@ def _immediate_history_trace(
 def _immediate_history_fallback_answer(explanation_kind: str, status: str) -> str:
     if explanation_kind == "support":
         return {
-            "no_record": _NO_RECORD,
             "ambiguous": _AMBIGUOUS,
             "invalid": _INVALID_RECORD,
             "unavailable": _DEPENDENCY_UNAVAILABLE,
@@ -3236,6 +3227,9 @@ async def resolve_immediate_claim_explanation(
                 ),
             ),
         )
+
+    if explanation_kind == "support" and response.resolution_status == "no_record":
+        return ClaimExplanationOutcome(False, None, None, {})
 
     if response.resolution_status != "resolved":
         lineage_result = (
@@ -3418,11 +3412,7 @@ async def resolve_claim_explanation(
     if intent.mode == "latest":
         prior_answer = _prior_assistant(messages, intent)
         if prior_answer is None:
-            return _fallback(
-                _TARGET_UNAVAILABLE,
-                "prior_assistant_unavailable",
-                target_mode=target_mode,
-            )
+            return ClaimExplanationOutcome(False, None, None, {})
     elif intent.target_anchor is None:
         return _fallback(
             _TARGET_UNAVAILABLE,
@@ -3461,25 +3451,7 @@ async def resolve_claim_explanation(
 
     records = response.records
     if not records:
-        if intent.mode == "quoted_anchor":
-            return _fallback(
-                _QUOTED_NO_RECORD,
-                "quoted_claim_record_not_found",
-                target_mode=target_mode,
-                target_status="resolved",
-                lookup_status="completed",
-                resolution_status="no_record",
-                storage_call_count=1,
-            )
-        return _fallback(
-            _NO_RECORD,
-            "no_claim_records",
-            target_mode=target_mode,
-            target_status="resolved",
-            lookup_status="completed",
-            resolution_status="no_record",
-            storage_call_count=1,
-        )
+        return ClaimExplanationOutcome(False, None, None, {})
 
     if not all(
         _record_matches_scope(
@@ -3512,13 +3484,7 @@ async def resolve_claim_explanation(
             record for record in records if record.claim_anchor == intent.target_anchor
         ]
         if not matching_records:
-            return _fallback(
-                _QUOTED_NO_RECORD,
-                "quoted_claim_record_not_found",
-                resolution_status="no_record",
-                matched_record_count=0,
-                **counts,
-            )
+            return ClaimExplanationOutcome(False, None, None, {})
         if len(matching_records) > 1:
             return _fallback(
                 _QUOTED_AMBIGUOUS,
@@ -3549,12 +3515,7 @@ async def resolve_claim_explanation(
             _normalized_first_response_paragraph(prior_answer)
             != record.claim_anchor
         ):
-            return _fallback(
-                _NO_RECORD,
-                "no_record_for_latest_response",
-                resolution_status="no_record",
-                **counts,
-            )
+            return ClaimExplanationOutcome(False, None, None, {})
 
     support_status = _record_support_status(
         record,

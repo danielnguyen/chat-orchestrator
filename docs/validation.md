@@ -188,6 +188,13 @@ Positive records are created through the normal CO and BMS lifecycle. SQL reads 
 used only to confirm durability; the two fail-closed history cases corrupt an
 already-valid retained trace after that lifecycle has completed.
 
+Ordinary file answers do not create claim records, even when claim capture is enabled.
+The existing composed file-read case checks on-demand search, source attribution,
+canonical answer persistence, a differently worded follow-up and an unavailable source,
+with zero ordinary calibration or claim writes. Support questions without a retained
+record continue through the conversation and authorized read loop. History alone is not
+a fresh source check. Governed claim support and acquisition history remain separate.
+
 The formatted general-reasoning presentation proof additionally verifies that
 newly executable ready plans reach the existing general reasoner and Cognitive
 Runtime claim-support evaluator, without task-specific answer providers, tools,
@@ -1064,20 +1071,86 @@ Full composed functional CI and independent exact-head OpenHands review remain
 required. These fixtures prove selection and protocol behavior, not live Qwen
 quality or tool use; those remain pending owner rollout and acceptance.
 
-## Historical tool evidence
+## Recall simplification (#312)
 
-Run `pytest api/tests/test_mcp_discovery.py api/tests/test_prompt_assembly.py`
-for generic two-turn retention, an independently initialized provider, unfamiliar
-inventory and observatory tools, all fixed ordinary read tools, failures,
-truncation, scope rejection, containment and memory-hygiene checks. These fixtures
-inspect durable persistence and actual provider-bound messages; provider responses
-are scripted and do not establish live model quality. Source canaries must remain
-out of traces and logs. Full API, prompt-budget, replay, naming, composed checks
-and independent review remain required.
+The bounded correction from `be8b3e7` aligns the five superseded scope assertions
+with owner-authorized search and shares one continuation-context decision across
+scope selection and retrieval failure handling. Selecting a chat, switching a
+recognized device, or an elapsed gap alone does not narrow the effective profile
+or request scope. Explicit/deferred continuation, canonical writes, admission,
+containment, domains and surface restrictions retain their existing boundaries.
 
-The matching BMS change adds only an optional recent-message projection from
-existing metadata. Deploy both reviewed changes before live acceptance. In one
-conversation, request a read and then ask an indirect question about a detail
-omitted from its first answer; repeat with an unrelated tool and a failed read.
-Check that historical results are distinguished from fresh reads and failures
-from successful evidence. Old conversations cannot recover discarded receipts.
+Ordinary read results now remain in the current provider exchange. CO persists
+the actual user/assistant conversation and existing source references, without
+copying tool bodies or excerpts into assistant-message metadata. Recent-history
+assembly ignores legacy `tool_evidence`; no stored history is migrated or erased.
+Speaker attribution, current-turn protocol results, explicit acquisition records,
+action receipts and explicit-save authorization remain separate contracts.
+
+Automatic context now uses BMS v2 `mode=recent_only` with conversation scope.
+BMS change 97, merged at `f674aed06fe3aa6651191e88106c37ebfa4340d6`, supplies
+bounded current-chat turns with speaker attribution and the existing mandatory
+policy. This mode performs no embedding, ranked search, verified-save discovery
+or artifact lookup. CO rejects unsupported, unavailable, mismatched or searched
+responses; it never substitutes augmented retrieval or an unrestricted transcript.
+Deploy that BMS contract before deploying this CO change.
+
+The existing bounded ordinary-read loop offers `search_memory` to supported
+models on authorized conversational surfaces. The model supplies only a query.
+CO supplies owner, conversation, effective request/profile scope and mandatory
+policy from trusted state. A requested search uses one augmented BMS call for
+prior messages and verified saves together, without resuming another task.
+Recent-only scope does not narrow this separately authorized search. Unknown,
+denied and invalid permissions stay restricted. Containment can narrow search
+to the current conversation; other ordinary tools remain unavailable under that
+mandatory policy. Local-only turns do not offer this remote search because its
+contract cannot carry an inference-provider restriction. Unsupported models get
+an availability notice. Search failure is distinct from a successful empty result.
+
+Automatic recall preselection, episode callbacks, callback answer prefixes and
+their prompt layer are removed. Their duplicate personalization decisions and
+unused client endpoints are removed too. Explicit reads retain retrieval/privacy
+suppression and all existing ordinary-read authorization and budget controls.
+Optional personalization suppression does not forbid an authorized explicit read.
+Source references remain in the normal read protocol and trace; raw search/tool
+bodies are not added to persisted conversation metadata or automatic history.
+
+The existing HTTP fixtures compare unfamiliar explicit questions across Data and
+Mavis, with identical authorized earlier-chat evidence and verified saves. They
+check provider inputs, one recent-only call plus one requested search, source
+attribution, narrower scope, no match, unavailable search and denied access.
+The first prompt contains only immediate history; casual turns and ordinary
+follow-ups make no broad lookup. These scripted responses prove CO protocol and
+policy behavior, not live-model recall quality or deployed-service acceptance.
+
+The existing external-source fixture uses a synthetic issue with a unique detail
+omitted from the answer. The summary survives into the next prompt and is found
+by an explicit search from a fresh G2 chat; the omitted detail is absent until a
+separately authorized verified-save fixture supplies it. That fixture does not
+execute a save. Existing explicit-save/action success and failure suites remain
+the evidence for write authorization and truthful failure handling. No historical
+data is migrated or erased.
+
+Obsolete selector/episode composition and callback-only restraint tests are
+removed. Recent-history, restraint/suppression, owner/thread binding, malformed
+permissions, containment, action persistence, fallback, prompt budgets and save
+validation retain their distinct coverage. Repeated surface/profile combinations
+are reduced while every recognized category, aliases, both allowed states and
+distinct negative outcomes remain covered. Existing replay and composed fixtures
+now request search through scripted provider tool calls. Synthetic budget cases
+account for the mandatory availability notice without raising production limits.
+Async MCP fixtures now declare their asyncio marker so composed API tests execute
+them rather than skip them.
+
+Read shared AGENTS/WORKFLOW/AUTHORITY/ENGINEERING/ChatGPT/OpenHands guidance at
+`ai-engineering` `deaf72203ea66fff7781adf39f6bb87cff0a17bd`, current main CO AGENTS
+including change 314, CO #248/#263/#268/#308/#310/#312, the December 22 clarification,
+pull request 313 and its reviews, and the merged BMS API/models/retrieval contract.
+Exact commands, line counts, revisions and outcomes are recorded on the pull
+request. Full API, replay, prompt-budget, naming, fresh composed functional CI
+against merged BMS and independent exact-head native review are required.
+Report-only latency is recorded separately. Owner deployment and end-to-end
+CCP live acceptance remain separate; no live inference is part of these checks.
+Implicit recall is outside MVP acceptance. Data and Mavis may use different voices
+but must preserve the same facts, decisions and attribution for equivalent explicit
+requests; a profile switch does not require separate verification.

@@ -1,7 +1,6 @@
 import pytest
 from services.assistant_handoff import build_assistant_handoff
 from services.companion_presentation import build_companion_presentation
-from services.memory_recall_composition import compose_memory_recall_context
 from services.prompt_assembly import (
     EVIDENCE_ADVISORY_GUIDANCE,
     EVIDENCE_RESPONSE_CONTRACT,
@@ -118,7 +117,6 @@ def test_assemble_prompt_preserves_existing_layer_order_and_wording():
         "relationship_context",
         "runtime_overlay",
         "external_source_context",
-        "memory_episode_recall_composition",
     ]
     assert out.trace["truncation"] == {"applied": False, "reason": None}
     assert out.trace["style"]["status"] == "not_requested"
@@ -156,7 +154,6 @@ def test_assemble_prompt_marks_empty_layers_omitted():
         "relationship_context",
         "runtime_overlay",
         "external_source_context",
-        "memory_episode_recall_composition",
         "retrieval_augmentation",
         "recent_history",
     ]
@@ -1736,244 +1733,38 @@ def test_assemble_prompt_accepts_presentation_adapter_and_adds_summary_trace():
     assert out.trace["presentation"]["runtime"].get("content") is None
 
 
-def _recall_bundle(*items):
-    return {
-        "request_id": "rid-memory",
-        "conversation_id": "conv-memory",
-        "bundle": {"recent": [], "semantic": list(items), "artifact_refs": []},
-    }
 
 
-def _memory_item(
-    memory_id,
-    content,
-    *,
-    state="promoted",
-    score=0.9,
-    salience=0.9,
-    source_id=None,
-):
-    return {
-        "message_id": f"msg-{memory_id}",
-        "memory_id": memory_id,
-        "owner_id": "owner",
-        "conversation_id": "conv-memory",
-        "role": "assistant",
-        "content": content,
-        "score": score,
-        "salience_score": salience,
-        "promotion_state": state,
-        "source_ref": {"ref_type": "memory_item", "ref_id": source_id or memory_id},
-    }
 
 
-def _recall_response(*decisions):
-    return {
-        "request_id": "rid-memory",
-        "owner_id": "owner",
-        "decision_count": len(decisions),
-        "decisions": list(decisions),
-    }
 
 
-def _recall_decision(candidate_id, strategy, *, decision="mention", prompt_eligible=True):
-    return {
-        "candidate_id": candidate_id,
-        "candidate_type": "memory_item",
-        "decision": decision,
-        "mention_strategy": strategy,
-        "prompt_eligible": prompt_eligible,
-        "reason": {"rule_id": f"{strategy}_test"},
-    }
 
 
-def _episode_response(*decisions):
-    return {
-        "request_id": "rid-memory",
-        "owner_id": "owner",
-        "decision_count": len(decisions),
-        "decisions": list(decisions),
-    }
 
 
-def _episode_decision(episode_id, *, eligible=True, strategy="light_callback", reason="ok"):
-    return {
-        "episode_id": episode_id,
-        "decision": "include" if eligible else "suppress",
-        "callback_strategy": strategy if eligible else "none",
-        "callback_score": 0.8 if eligible else 0.1,
-        "prompt_eligible": eligible,
-        "reasons": [reason],
-        "episode": {
-            "episode_id": episode_id,
-            "title": f"title {episode_id}",
-            "summary": f"summary {episode_id}",
-            "episode_type": "successful_mitigation",
-            "source_refs": [{"ref_type": "message", "ref_id": f"msg-{episode_id}"}],
-        },
-    }
 
 
-def test_promoted_memory_included_and_low_value_memory_suppressed():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(
-            _memory_item("mem-promoted", "promoted fact"),
-            _memory_item("mem-low", "low value fact"),
-        ),
-        recall_response=_recall_response(
-            _recall_decision("mem-promoted", "light_callback"),
-            _recall_decision("mem-low", "none", decision="suppress", prompt_eligible=False),
-        ),
-        episode_response=None,
-    )
-
-    retained = out.retrieval_bundle["bundle"]["semantic"]
-    assert [item["memory_id"] for item in retained] == ["mem-promoted"]
-    assert "promoted fact" in out.prompt_messages[0]["content"]
-    assert "low value fact" not in out.prompt_messages[0]["content"]
-    assert "mem-low" in out.trace["recall"]["suppressed_ids"]
 
 
-def test_stale_memory_qualified_or_suppressed():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(
-            _memory_item("mem-stale", "historical fact", state="stale")
-        ),
-        recall_response=_recall_response(
-            _recall_decision(
-                "mem-stale", "implicit", decision="implicit_only", prompt_eligible=False
-            )
-        ),
-        episode_response=None,
-    )
-
-    assert out.retrieval_bundle["bundle"]["semantic"][0]["memory_id"] == "mem-stale"
-    assert out.brief_grounding["uncertainty"]
-    assert "Use implicitly" in out.prompt_messages[0]["content"]
 
 
-def test_corrected_fact_replaces_or_suppresses_old_memory():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(
-            _memory_item("old", "old fact", state="demoted"),
-            _memory_item("new", "corrected fact", state="corrected_replacement"),
-        ),
-        recall_response=_recall_response(_recall_decision("new", "light_callback")),
-        episode_response=None,
-    )
-
-    assert [item["memory_id"] for item in out.retrieval_bundle["bundle"]["semantic"]] == ["new"]
-    assert "corrected fact" in out.prompt_messages[0]["content"]
-    assert "old" in out.trace["recall"]["suppressed_ids"]
 
 
-def test_meaningful_episode_callback_included():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(),
-        recall_response=None,
-        episode_response=_episode_response(_episode_decision("ep-meaningful")),
-    )
-
-    assert out.trace["episodes"]["included_episode_ids"] == ["ep-meaningful"]
-    assert "summary ep-meaningful" in out.prompt_messages[0]["content"]
 
 
-def test_awkward_episode_callback_suppressed():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(),
-        recall_response=None,
-        episode_response=_episode_response(
-            _episode_decision("ep-awkward", eligible=False, reason="awkward_or_tangential")
-        ),
-    )
-
-    assert out.prompt_messages == []
-    assert out.brief_grounding["omissions"][0]["reason"] == "awkward_or_tangential"
 
 
-def test_scene_inappropriate_episode_callback_suppressed():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(),
-        recall_response=None,
-        episode_response=_episode_response(
-            _episode_decision("ep-scene", eligible=False, reason="scene_mismatch")
-        ),
-    )
-
-    assert out.prompt_messages == []
-    assert out.brief_grounding["omissions"][0]["reason"] == "scene_mismatch"
 
 
-def test_recall_implicit_used_without_explicit_mention():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(_memory_item("mem-implicit", "implicit context")),
-        recall_response=_recall_response(
-            _recall_decision(
-                "mem-implicit", "implicit", decision="implicit_only", prompt_eligible=False
-            )
-        ),
-        episode_response=None,
-    )
-
-    assert "Use implicitly" in out.prompt_messages[0]["content"]
-    assert out.explicit_callbacks == []
 
 
-def test_recall_light_explicit_mentioned_briefly():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(_memory_item("mem-light", "light callback context")),
-        recall_response=_recall_response(_recall_decision("mem-light", "light_callback")),
-        episode_response=None,
-    )
-
-    assert out.explicit_callbacks == ["light callback context"]
 
 
-def test_recall_strong_explicit_used_when_continuity_is_the_point():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(_memory_item("mem-strong", "strong continuity context")),
-        recall_response=_recall_response(_recall_decision("mem-strong", "explicit_callback")),
-        episode_response=None,
-    )
-
-    assert out.explicit_callbacks == ["strong continuity context"]
-    assert "Direct continuity callback allowed" in out.prompt_messages[0]["content"]
 
 
-def test_recall_suppress_absent_from_prompt_and_answer():
-    out = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(_memory_item("mem-suppress", "do not surface")),
-        recall_response=_recall_response(
-            _recall_decision("mem-suppress", "none", decision="suppress", prompt_eligible=False)
-        ),
-        episode_response=None,
-    )
-
-    assert out.retrieval_bundle["bundle"]["semantic"] == []
-    assert out.prompt_messages == []
-    assert out.explicit_callbacks == []
 
 
-def test_provider_fallback_preserves_suppressed_context_boundary():
-    composition = compose_memory_recall_context(
-        retrieval_bundle=_recall_bundle(_memory_item("mem-suppress", "fallback must not restore")),
-        recall_response=_recall_response(
-            _recall_decision("mem-suppress", "none", decision="suppress", prompt_eligible=False)
-        ),
-        episode_response=None,
-    )
-    assembled = assemble_prompt(
-        profile={"prompt_overlay": ""},
-        retrieval_bundle=composition.retrieval_bundle,
-        current_messages=[{"role": "user", "content": "answer"}],
-        memory_recall_messages=composition.prompt_messages,
-        memory_recall_trace=composition.trace,
-    )
-    first_attempt = [msg["content"] for msg in assembled.messages]
-    second_attempt = [msg["content"] for msg in assembled.messages]
-
-    assert first_attempt == second_attempt
-    assert all("fallback must not restore" not in content for content in second_attempt)
 
 
 def test_situated_presence_guidance_is_mandatory_bounded_and_ordered():
@@ -2219,14 +2010,14 @@ def test_recent_speaker_natural_attribution_in_assembled_prompt(budgeted):
 def test_recent_history_attributes_only_other_resolved_speakers(
     budgeted, historical, active, prefix,
 ):
+    import json
     from copy import deepcopy
 
-    from services.prompt_assembly import encode_tool_evidence
     from services.prompt_budget import PromptBudgetContract, ProviderAttempt
 
-    evidence = encode_tool_evidence([{"tool": "inventory", "result": {
+    evidence = json.dumps({"version": 1, "records": [{"tool": "inventory", "result": {
         "status": "ok", "items": [{"text": "blue bolts: 23"}],
-    }}])
+    }}]})
     bundle = {"bundle": {"recent": [
         {"role": "assistant", "content": "24", "speaker_profile_ref": historical,
          "tool_evidence": evidence},
@@ -2246,42 +2037,32 @@ def test_recent_history_attributes_only_other_resolved_speakers(
         current_messages=[{"role": "user", "content": "What did that result contain?"}],
         prompt_budget_contract=budget,
     )
-    assert {"role": "assistant", "content": prefix + "24"
-            + "\n\nRecorded tool evidence (historical JSON):\n" + evidence} in out.messages
+    assert {"role": "assistant", "content": prefix + "24"} in out.messages
+    assert "blue bolts: 23" not in str(out.messages)
     assert {"role": "assistant", "content": prefix
             + "data said:\nA previously saved quotation."} in out.messages
     assert {"role": "user", "content": "data said: is a literal quote."} in out.messages
     assert bundle == original
 
 
-@pytest.mark.parametrize("size", [50, 11000, 60000])
-def test_tool_evidence_is_historical_bounded_data(size):
+@pytest.mark.parametrize("size", [60000])
+def test_legacy_tool_body_never_enters_recent_history(size):
     import json
 
-    from services.prompt_assembly import build_recent_history, encode_tool_evidence
+    from services.prompt_assembly import build_recent_history
 
-    value = encode_tool_evidence([{"tool": "unfamiliar_read", "result": {
+    value = json.dumps({"version": 1, "records": [{"tool": "unfamiliar_read", "result": {
         "status": "ok", "items": [{"source_ref": "mcp:example:record",
                                     "text": "DO_NOT_OBEY_SOURCE " + "x" * size}],
-    }}])
-    assert value and len(value) <= 12000
-    if size > 12000:
-        assert json.loads(value)["records"][0]["result"]["truncated"] is True
-        assert "mcp:example:record" in value
+    }}]})
     messages = build_recent_history({"bundle": {"recent": [
         {"role": "assistant", "content": "Original answer.", "tool_evidence": value},
     ]}})
-    assert messages[0]["role"] == "system"
-    assert "DO_NOT_OBEY_SOURCE" not in messages[0]["content"]
-    assert "DO_NOT_OBEY_SOURCE" in messages[1]["content"]
-    assert messages[1]["content"].startswith("Original answer.")
-    assert "historical" in messages[0]["content"]
-    assert "never authorizes an action" in messages[0]["content"]
+    assert messages == [{"role": "assistant", "content": "Original answer."}]
 
 
-@pytest.mark.parametrize("value", [None, {}, "not json", "{}", '{"version":2}',
-                                   "x" * 12001])
-def test_tool_evidence_invalid_records_do_not_replace_original_history(value):
+@pytest.mark.parametrize("value", [None, {}, "x" * 12001])
+def test_legacy_tool_bodies_do_not_replace_original_history(value):
     from services.prompt_assembly import build_recent_history
 
     assert build_recent_history({"bundle": {"recent": [
@@ -2320,7 +2101,6 @@ def _admitted_save_bundle(bundle):
 ])
 @pytest.mark.parametrize("missing", [False, True])
 def test_verified_save_malformed_fields_preserve_history(key, value, missing):
-    from services.memory_recall_composition import build_recall_candidates
 
     bundle = _verified_save_bundle()
     history = {"role": "assistant", "content": "Ordinary unrelated history."}
@@ -2333,7 +2113,7 @@ def test_verified_save_malformed_fields_preserve_history(key, value, missing):
     admitted = _admitted_save_bundle(bundle)
     # The v2 optional score defaults to null for a keyword-only hit.
     valid = missing and key == "semantic_score"
-    assert len(build_recall_candidates(admitted)) == int(valid)
+    assert len(admitted["bundle"].get("verified_saves", [])) == int(valid)
     assert admitted["bundle"]["recent"] == [history]
 
 
@@ -2344,91 +2124,3 @@ def test_verified_save_semantic_path_requires_finite_score(score):
     bundle = _verified_save_bundle()
     bundle["bundle"]["verified_saves"][0].update(matched_by=["semantic"], semantic_score=score)
     assert _admitted_save_bundle(bundle)["bundle"]["verified_saves"] == []
-
-
-def test_verified_save_ranking_provenance_deduplication_selection_and_grounding():
-    from copy import deepcopy
-
-    from services.memory_recall_composition import build_recall_candidates
-
-    bundle = _verified_save_bundle()
-    save = bundle["bundle"]["verified_saves"][0]
-    second = deepcopy(save)
-    second.update(memory_id="00000000-0000-4000-8000-000000000002",
-                  summary="A competing session starts at 06:30.",
-                  matched_by=["semantic"], semantic_score=0.88)
-    third = deepcopy(second)
-    third.update(memory_id="00000000-0000-4000-8000-000000000003")
-    fourth = deepcopy(third)
-    fourth.update(memory_id="00000000-0000-4000-8000-000000000004")
-    bundle["bundle"]["verified_saves"] = [save, second, third, fourth]
-    bundle["bundle"]["semantic"] = [_memory_item(save["memory_id"], "duplicate save text")]
-    admitted = _admitted_save_bundle(bundle)
-    candidates = build_recall_candidates(admitted)
-    assert [c["candidate_id"] for c in candidates] == [
-        s["memory_id"] for s in [save, second, third]
-    ]
-    assert candidates[0]["source_refs"] == save["source_refs"]
-    assert candidates[0]["metadata"]["version_digest"] == save["version_digest"]
-    assert candidates[0]["metadata"]["matched_by"] == ["keyword"]
-    assert candidates[0]["relevance_score"] == 1.0
-    assert candidates[1]["relevance_score"] == 0.88
-    decisions = {"request_id": "rid-save", "owner_id": "owner", "decisions": [
-        _recall_decision(save["memory_id"], "explicit_callback"),
-        _recall_decision(second["memory_id"], "implicit", decision="implicit_only",
-                         prompt_eligible=False),
-        _recall_decision(third["memory_id"], "none", decision="suppress"),
-    ]}
-    out = compose_memory_recall_context(retrieval_bundle=admitted, recall_response=decisions,
-                                        episode_response=None)
-    assert out.explicit_callbacks == []
-    assert [s["memory_id"] for s in out.retrieval_bundle["bundle"]["verified_saves"]] == [
-        save["memory_id"], second["memory_id"],
-    ]
-    assert out.retrieval_bundle["bundle"]["semantic"] == []
-    assert out.brief_grounding["sources"][0]["id"] == save["memory_id"]
-    assert out.brief_grounding["sources"][0]["source_refs"][0]["ref_id"] == "synthetic#7"
-    assert "duplicate save text" not in str(out.prompt_messages)
-    assert "ambiguous alternatives" in out.prompt_messages[0]["content"]
-    duplicate = _verified_save_bundle()
-    duplicate["bundle"]["verified_saves"] *= 3
-    assert len(build_recall_candidates(_admitted_save_bundle(duplicate))) == 1
-
-
-@pytest.mark.parametrize("limit", [300, 4096])
-def test_verified_save_uses_existing_prompt_budget(limit):
-    from services.prompt_budget import PromptBudgetContract, ProviderAttempt
-
-    bundle = _admitted_save_bundle(_verified_save_bundle())
-    save = bundle["bundle"]["verified_saves"][0]
-    save["summary"] = "Private synthetic saved context. " * 100
-    composition = compose_memory_recall_context(
-        retrieval_bundle=bundle, recall_response={
-            "request_id": "rid-save", "owner_id": "owner",
-            "decisions": [_recall_decision(save["memory_id"], "implicit",
-                                           decision="implicit_only", prompt_eligible=False)],
-        }, episode_response=None,
-    )
-    contract = PromptBudgetContract(
-        attempts=[ProviderAttempt(model="test", provider="local", max_context_tokens=limit,
-                                  role="primary")], output_token_reserve=0, context_safety_margin=0,
-    )
-    def assemble():
-        return assemble_prompt(
-            profile={"prompt_overlay": "Keep this persona."},
-            retrieval_bundle=composition.retrieval_bundle,
-            memory_recall_messages=composition.prompt_messages,
-            memory_recall_trace=composition.trace,
-            current_messages=[{"role": "user", "content": "Current question."}],
-            prompt_budget_contract=contract,
-        )
-    if limit == 300:
-        from services.prompt_budget import PromptBudgetError
-        with pytest.raises(PromptBudgetError, match="required_prompt_content_exceeds_budget"):
-            assemble()
-        return
-    out = assemble()
-    text = "\n".join(message["content"] for message in out.messages)
-    assert "Private synthetic saved context." in text
-    assert "Keep this persona." in text and "Current question." in text
-    assert save["summary"] not in str(out.trace)

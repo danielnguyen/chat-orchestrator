@@ -671,6 +671,7 @@ class MemoryStoreClient:
         owner_id: str,
         query: str,
         retrieval: dict[str, Any] | None,
+        mode: str = "augmented",
         include_artifacts: bool | None = None,
         allowed_memory_domains: list[str] | None = None,
         blocked_memory_domains: list[str] | None = None,
@@ -680,7 +681,7 @@ class MemoryStoreClient:
             "request_id": request_id,
             "owner_id": owner_id,
             "query": query,
-            "mode": "augmented",
+            "mode": mode,
             "retrieval": retrieval,
         }
         if include_artifacts is not None:
@@ -699,50 +700,17 @@ class MemoryStoreClient:
         response_request_id = response.get("request_id")
         if response_request_id is not None and response_request_id != request_id:
             raise RuntimeError("retrieval_request_id_mismatch")
-        return response
-
-    async def select_recall(
-        self,
-        *,
-        request_id: str,
-        owner_id: str,
-        context: dict[str, Any],
-        candidates: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        response = await self._post(
-            "/v1/internal/recall/select",
-            request_id=request_id,
-            json={
-                "request_id": request_id,
-                "owner_id": owner_id,
-                "context": context,
-                "candidates": candidates,
-            },
-        )
-        if response.get("request_id") != request_id or response.get("owner_id") != owner_id:
-            raise RuntimeError("recall_response_context_mismatch")
-        return response
-
-    async def retrieve_episode_callbacks(
-        self,
-        *,
-        request_id: str,
-        owner_id: str,
-        context: dict[str, Any],
-        limit: int = 10,
-    ) -> dict[str, Any]:
-        response = await self._post(
-            "/v1/internal/episodes/retrieve",
-            request_id=request_id,
-            json={
-                "request_id": request_id,
-                "owner_id": owner_id,
-                "context": context,
-                "limit": limit,
-            },
-        )
-        if response.get("request_id") != request_id or response.get("owner_id") != owner_id:
-            raise RuntimeError("episode_response_context_mismatch")
+        if mode == "recent_only":
+            bundle = response.get("bundle")
+            if (not isinstance(bundle, dict)
+                    or bundle.get("retrieval_debug", {}).get("retrieval_contract_mode") != mode
+                    or not isinstance(bundle.get("recent"), list)
+                    or (response.get("diagnostics") or {}).get("mode", mode) != mode
+                    or response.get("conversation_id") != conversation_id
+                    or response_request_id != request_id
+                    or any(bundle.get(key) for key in (
+                        "semantic", "artifact_refs", "verified_saves"))):
+                raise RuntimeError("recent_only_response_invalid")
         return response
 
     async def resolve_profile(

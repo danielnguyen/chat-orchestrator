@@ -567,11 +567,11 @@ def test_telegram_shape_survives_optional_reduction_or_fails_closed():
 
 
 def test_tool_evidence_shares_history_budget_and_preserves_current_turn():
-    from services.prompt_assembly import encode_tool_evidence
+    import json
 
-    evidence = encode_tool_evidence([{"tool": "inventory", "result": {
+    evidence = json.dumps({"version": 1, "records": [{"tool": "inventory", "result": {
         "status": "ok", "items": [{"text": "OLD_EVIDENCE " + "x" * 9000}],
-    }}])
+    }}]})
     result = assemble_prompt(
         profile={"prompt_overlay": ""},
         retrieval_bundle={"bundle": {"recent": [
@@ -583,6 +583,4 @@ def test_tool_evidence_shares_history_budget_and_preserves_current_turn():
     assert estimate_prompt_tokens(result.messages) <= 150
     assert result.messages[-1] == {"role": "user", "content": "Current question."}
     assert all("OLD_EVIDENCE" not in m["content"] for m in result.messages)
-    assert result.trace["prompt_budget"]["dropped_context"]["by_reason"][
-        "prompt_budget_recent_history_omitted"
-    ] == 1
+    assert {"role": "assistant", "content": "Old answer."} in result.messages
