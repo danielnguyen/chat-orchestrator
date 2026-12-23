@@ -5318,7 +5318,7 @@ assert_ordinary_history_case() {
     [.calls[] | select(.kind == "chat")] as $answers
     | ($answers | length) == 1
     and $answers[0].tool_count == ($answers[0].tool_names | length)
-    and (($answers[0].tool_names - ["search_personal_sources", "read_personal_worksheet", "read_recent_notifications"]) | length) == 0
+    and (($answers[0].tool_names - ["search_memory", "search_personal_sources", "read_personal_worksheet", "read_recent_notifications"]) | length) == 0
     and $answers[0].response_schema_name != "history_followup_classification"
     and any($answers[0].normalized_messages[]; .role == "user" and .content == $question)
     and all($answers[0].normalized_messages[].content;
