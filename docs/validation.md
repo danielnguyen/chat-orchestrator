@@ -1114,7 +1114,7 @@ These are scripted protocol fixtures, not live-model or deployed-service evidenc
 
 Read shared AGENTS/WORKFLOW/AUTHORITY/ENGINEERING/OpenHands guidance at
 `ai-engineering` `deaf72203ea66fff7781adf39f6bb87cff0a17bd`, target AGENTS/validation,
-CO #248/#263/#268/#308/#310/#312, PR #313 and its exact-head review, and the BMS
+CO #248/#263/#268/#308/#310/#312, pull request 313 and its exact-head review, and BMS
 files above. The original five scope failures were reproduced before adjusting
 expectations; exact commands, final line counts and results are recorded on the PR.
 Full API, replay, prompt-budget, naming, composed functional CI and independent

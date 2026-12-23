@@ -8794,8 +8794,9 @@ async def test_orchestrate_containment_lock_clamps_scope_and_keeps_context(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["vscode", "disposable-personal-memory"])
 async def test_orchestrate_containment_lock_omits_unexpected_artifacts_and_traces_truthfully(
-    tmp_path,
+    tmp_path, surface,
 ):
     rules, models = _write_default_route_files(tmp_path)
     memory_store = FakeMemoryStore()
@@ -8804,7 +8805,7 @@ async def test_orchestrate_containment_lock_omits_unexpected_artifacts_and_trace
     out = await orchestrate_chat(
         payload={
             "owner_id": "owner",
-            "surface": "vscode",
+            "surface": surface,
             "messages": [{"role": "user", "content": "hi"}],
             "retrieval": {"scope": "owner", "k": 4},
             "sensitivity": "private",

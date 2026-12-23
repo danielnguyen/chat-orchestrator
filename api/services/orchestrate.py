@@ -11154,10 +11154,12 @@ async def orchestrate_chat(
         )
         calibration_mode, calibration_source = _resolve_calibration(payload, profile)
         effective_payload["calibration_mode"] = calibration_mode
-        if (conversation_resolution_trace.get("mode") == "compatibility_create_new"
-                or not conversational_surface_allowed):
+        if (not _persona_containment_lock_active(persona_containment)
+                and (conversation_resolution_trace.get("mode") == "compatibility_create_new"
+                     or not conversational_surface_allowed)):
             # Thread participation governs continuation, not an authorized owner search.
-            # Restricted surfaces and compatibility fallback keep conversation scope.
+            # The containment lock already narrows scope and records the original request.
+            # Otherwise restricted surfaces and compatibility fallback keep conversation scope.
             effective_payload["retrieval"] = {
                 **(effective_payload.get("retrieval") or {}), "scope": "conversation",
             }
