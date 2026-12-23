@@ -1684,7 +1684,7 @@ jq -e '
     and ((.sources | tostring) | contains("PRIVATE-WAVE2E-DIAGNOSTIC-SENTINEL") | not)
   ' <<<"$response" >/dev/null
   jq -e '
-    (.calls | map(select(.kind == "chat")) | length) == 1
+    (.calls | map(select(.kind == "chat")) | length) == 2
     and (.calls | map(select(.kind == "chat")) | all(.has_wave2e_private_sentinel == false))
     and (.calls | map(select(.kind == "chat")) | all(.has_raw_diagnostics_marker == false))
   ' <<<"$provider_calls" >/dev/null
