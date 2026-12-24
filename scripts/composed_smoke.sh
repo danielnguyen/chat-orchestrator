@@ -8,7 +8,7 @@ BMS="$ROOT/../basic-memory-store"
 CR="${COMPOSED_CR_SOURCE:-$ROOT/../cognitive-runtime}"
 DSA="$ROOT/../data-source-aggregator"
 COMPOSE="$ROOT/docker-compose.composed-smoke.yml"
-BMS_COMMIT="f674aed06fe3aa6651191e88106c37ebfa4340d6"
+BMS_COMMIT="aa363b0a923bcf4fc14439c036d8f53385c3b34d"
 CR_COMMIT="c97d5994e25caf5028e772797078624d0291ffdd"
 DSA_COMMIT="342b731d8c239dad78ec77bfd6ace41916c20704"
 CO_COMMIT="636ac64084584aef395e066c86415e230a57630d"
@@ -8373,17 +8373,27 @@ run_history_followup_composed_suite
 run_world_state_read_scenario
 run_simulated_confirmation_scenario
 
+psql_exec -v ON_ERROR_STOP=1 >/dev/null <<'SQL_CONVERSATIONAL_PROFILES'
+INSERT INTO profiles (owner_id, profile_name, profile_version, retrieval_policy_json)
+SELECT owner_id, profile_name, 1, '{"scope":"owner"}'::jsonb
+FROM (VALUES ('conversation-save-data'), ('conversation-save-mavis')) owners(owner_id)
+CROSS JOIN (VALUES ('data'), ('mavis')) personas(profile_name)
+ON CONFLICT (owner_id, profile_name, profile_version) DO NOTHING;
+SQL_CONVERSATIONAL_PROFILES
+
 docker compose -f "$COMPOSE" exec -T -e MCP_COMPOSED_CONTRACT=1 orchestrator \
   python -m pytest -q -o asyncio_mode=auto tests/test_mcp_actions.py \
-  -k actual_cr_http_contract --junitxml=/tmp/mcp-contract.xml
+  -k 'actual_cr_http_contract or actual_conversational_save_contract' --junitxml=/tmp/mcp-contract.xml
 docker compose -f "$COMPOSE" exec -T orchestrator python - <<'PY_MCP_CONTRACT'
 import xml.etree.ElementTree as ET
 
 cases = ET.parse("/tmp/mcp-contract.xml").findall(".//testcase")
-assert len(cases) == 3, "All three real-CR contract cases must execute"
-assert all("test_actual_cr_http_contract[" in case.attrib["name"] for case in cases)
+assert len(cases) == 5, "All three remote and two conversational contract cases must execute"
+assert all(any(name in case.attrib["name"] for name in (
+    "test_actual_cr_http_contract[", "test_actual_conversational_save_contract[",
+)) for case in cases)
 assert all(not list(case) for case in cases), "Skipped or failed CR contract cases are not acceptance"
-print("MCP real-CR contract: 3 executed passes, 0 skipped")
+print("Remote and conversational real-service contracts: 5 executed passes, 0 skipped")
 PY_MCP_CONTRACT
 
 echo "Composed smoke passed: scenarios=A-active-canonical, B-stale-only, C-unsafe-derivative, D-provider-fallback, E-corrected-replacement, F-bms-diagnostics-compat, G-claim-capture-and-explanation, evidence-acquisition, server-owned-history-followups"

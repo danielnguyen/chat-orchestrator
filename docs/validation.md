@@ -1177,3 +1177,78 @@ CCP live acceptance remain separate; no live inference is part of these checks.
 Implicit recall is outside MVP acceptance. Data and Mavis may use different voices
 but must preserve the same facts, decisions and attribution for equivalent explicit
 requests; a profile switch does not require separate verification.
+
+## Confirmed conversational saves (#323)
+
+Ordinary eligible chat offers `save_confirmed_fact` directly, including when MCP
+is disabled. The provider supplies only the fact. CO asks BMS's existing
+non-persisting evaluator for its memory type, then uses the existing CR proposal,
+revision, cancellation, standalone confirmation and dispatch reservation. The
+preview shows the exact fact and type. Its local origin, tool, schema and target
+remain distinct from gateway tools, including a remote tool with the same name.
+Restricted turns retain the existing action boundaries.
+
+After confirmation, CO derives the stable `conversationmemory-` request from
+owner, conversation, proposal and revision. It sends only the merged BMS
+conversational promotion shape with the persisted current user's message ID and
+exact text. `Saved` requires matching committed proof and a current readback,
+including content/type, confirmation digest, source, proposal, memory identity
+and version. CR's outcome remains `unsupported` for verification. Its generic
+completion cannot certify a memory save. A definite rejection differs from an
+uncertain result. Uncertainty and a lost final reply use read-only request lookup;
+neither path resubmits promotion. Missing canonical confirmation or current proof
+keeps the result uncertain. An unresolved local proposal renders its persisted
+preview rather than model-written success prose. Ordinary follow-ups after a
+delivered save add no BMS proof lookup or long-term search. If CR still has an
+uncertain outcome, its existing reservation continues blocking replacement writes
+while ordinary chat remains available.
+
+Run the focused protocol and authenticated orchestration checks with:
+
+```bash
+api/.venv/bin/python -m pytest -q api/tests/test_mcp_actions.py api/tests/test_chat_api.py
+make dev-test
+make dev-lint
+make replay-test
+make prompt-budget-test
+make process-naming-check
+make composed-smoke
+```
+
+The HTTP fixtures inject rejection, timeouts before/after commit, null or altered
+proof, lost CR/final replies, conflicting bindings, stale previews and unavailable
+lookup. They count promotion and dispatch attempts, check canonical message/text
+binding, preserve remote execution and check private payload omission from logs
+and traces. The authenticated fixture uses both persona profiles with deferred
+Telegram-shaped requests. The non-executing server flag remains separate from
+that delivery preference; the existing feedback negotiation tests cover selection
+of that flag.
+
+The existing composed fixture requires merged BMS `aa363b0` or a descendant and
+unchanged CR. It seeds synthetic Data/Mavis profiles in disposable PostgreSQL and
+runs three existing remote contract cases plus two conversational cases. The
+latter exercise orchestration, canonical messages, one confirmation/reservation/
+promotion, the actual BMS event and current version, duplicate delivery, and
+fresh-thread recall in both persona directions through G2-shaped requests. The
+model evidence for that decisive recall contains only `verified_saves`; ordinary
+messages and artifacts are removed from the test projection. History-only and
+cancelled controls must have zero matching verified saves. This filtering is a
+test control, not a new production retrieval mode.
+
+Implementation base: CO `8cc44f1fe0910696b137a959cc36fda389b50fb1`.
+Required shared AGENTS, WORKFLOW, AUTHORITY, ENGINEERING and OpenHands guidance
+were read at `deaf72203ea66fff7781adf39f6bb87cff0a17bd`, along with CO AGENTS,
+validation, #248, #316 and its accepted sequence. BMS #99, its merged API,
+handler, admission evaluator, source/version evidence and profile schema were
+inspected at `aa363b0a923bcf4fc14439c036d8f53385c3b34d`; the unchanged CR
+reservation contract was read at `5a80c19fd9f7f75f85e29269867dafb8945e9e8b`.
+The no-gateway regression failed on the unchanged base before implementation.
+Executed test counts and exact-head CI/review results belong in the PR.
+
+Local composed execution may stop at unavailable sibling checkouts or Docker
+access; do not replace actual-service evidence with the protocol fixtures. Full
+composed CI and independent native review remain required. Scripted provider
+selection does not establish live model behavior. Deployment and fresh Telegram
+to G2 acceptance, with unfamiliar phrasing and verified-save-only controls, remain
+owner-operated and require separate authorization. No production or paid inference
+is part of these tests.

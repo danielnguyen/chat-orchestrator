@@ -43,6 +43,7 @@ from services.jellyfin_action_connector import (
 from services.jellyfin_action_connector import (
     JellyfinOperations as JellyfinOperations,
 )
+from services.mcp_actions import LOCAL_SAVE_NAME
 
 CAPABILITY_DESCRIPTOR_VERSION = "co.capability-descriptor.v1"
 CAPABILITY_ARGUMENT_SCHEMA_VERSION = "co.capability-args.v1"
@@ -3006,9 +3007,9 @@ def ordinary_read_arguments(name: str, raw: Any, catalog: Any = None) -> dict[st
         return discovery_arguments(raw)
     if catalog is not None and name in catalog.names:
         return catalog.validate_arguments(name, raw, proposal=True)
-    if name not in ORDINARY_READ_NAMES or not isinstance(raw, str):
+    if name not in ORDINARY_READ_NAMES | {LOCAL_SAVE_NAME} or not isinstance(raw, str):
         raise ValueError("malformed_call")
-    if len(raw.encode("utf-8")) > MAX_ARGUMENT_BYTES:
+    if len(raw.encode("utf-8")) > (16000 if name == LOCAL_SAVE_NAME else MAX_ARGUMENT_BYTES):
         raise ValueError("malformed_call")
 
     def unique_pairs(pairs):
@@ -3022,6 +3023,12 @@ def ordinary_read_arguments(name: str, raw: Any, catalog: Any = None) -> dict[st
     args = json.loads(raw, object_pairs_hook=unique_pairs)
     if not isinstance(args, dict):
         raise ValueError("malformed_call")
+    if name == LOCAL_SAVE_NAME:
+        if (set(args) != {"fact"} or not isinstance(args["fact"], str)
+                or not 1 <= len(args["fact"]) <= 4000
+                or args["fact"] != args["fact"].strip()):
+            raise ValueError("malformed_call")
+        return args
     if name == "read_recent_notifications":
         if args:
             raise ValueError("malformed_call")

@@ -1,12 +1,46 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
 from datetime import datetime
 from typing import Any
 from uuid import UUID
 
 import httpx
+
+
+def validate_conversational_save(proof: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Match BMS's current committed attestation to the reserved action."""
+    confirmation = payload["conversational_save"]
+    content = {key: payload[key] for key in ("summary", "memory_type", "source_refs")}
+    expected = {
+        "schema_version": "bms-conversation-save/v1",
+        **{key: payload[key] for key in ("request_id", "owner_id", "summary", "memory_type")},
+        **{key: confirmation[key] for key in (
+            "conversation_id", "confirmation_message_id", "proposal_id", "proposal_revision",
+        )},
+        "source_ref": confirmation["confirmation_message_id"],
+        "confirmation_digest": hashlib.sha256(
+            confirmation["confirmation_text"].encode(),
+        ).hexdigest(),
+        "content_digest": hashlib.sha256(json.dumps(
+            content, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ).encode()).hexdigest(),
+    }
+    if (not isinstance(proof, dict) or set(proof) != set(expected) | {
+            "memory_id", "version_digest"}
+            or any(type(proof[key]) is not type(value) or proof[key] != value
+                   for key, value in expected.items())):
+        raise RuntimeError("conversational_save_proof_invalid")
+    try:
+        if (str(UUID(proof["memory_id"])) != proof["memory_id"]
+                or not re.fullmatch(r"[0-9a-f]{64}", proof["version_digest"])):
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        raise RuntimeError("conversational_save_proof_invalid") from None
+    return proof
 
 
 def validate_presence_surface_permission(
@@ -435,6 +469,46 @@ class MemoryStoreClient:
                 await self._invalidate_client(client)
             except Exception:
                 pass
+            raise
+
+    async def evaluate_conversational_fact(self, *, request_id: str, owner_id: str,
+                                         fact: str) -> str:
+        response = await self._post(
+            "/v1/internal/memory/evaluate", request_id=request_id,
+            json={"request_id": request_id, "owner_id": owner_id,
+                  "candidate": {"summary": fact, "explicit_instruction": True},
+                  "persist_decision": False},
+        )
+        if (not isinstance(response, dict) or response.get("request_id") != request_id
+                or response.get("owner_id") != owner_id or response.get("decision") != "promote"
+                or response.get("decision_record") is not None
+                or response.get("target_memory_type") not in {"core", "procedural"}):
+            raise RuntimeError("conversational_save_admission_unavailable")
+        return response["target_memory_type"]
+
+    async def promote_conversational_fact(self, *, payload: dict[str, Any]) -> dict[str, Any]:
+        response = await self._post(
+            "/v1/internal/memory/promote", request_id=payload["request_id"], json=payload,
+        )
+        if (not isinstance(response, dict) or response.get("request_id") != payload["request_id"]
+                or not isinstance(response.get("memory"), dict)):
+            raise RuntimeError("conversational_save_proof_invalid")
+        proof = validate_conversational_save(response.get("proof"), payload)
+        if response["memory"].get("memory_id") != proof["memory_id"]:
+            raise RuntimeError("conversational_save_proof_invalid")
+        return proof
+
+    async def get_conversational_save(self, *, request_id: str, owner_id: str):
+        if not re.fullmatch(r"conversationmemory-[A-Za-z0-9][A-Za-z0-9._:-]{0,140}", request_id):
+            raise ValueError("conversational_save_request_invalid")
+        try:
+            return await self._get(
+                f"/v1/internal/memory/conversational-saves/{request_id}",
+                params={"owner_id": owner_id},
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None
             raise
 
     async def get_presence_surface_permission(self, *, owner_id: str, surface: str):

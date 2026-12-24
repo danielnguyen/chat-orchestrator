@@ -741,3 +741,521 @@ async def test_result_link_is_filtered_before_completion_and_recovers(url, visib
         assert gateway.calls == [args]
     finally:
         await runtime.close()
+
+
+class ConversationalMemoryHTTP:
+    """BMS-shaped failure injection, not proof of actual PostgreSQL persistence."""
+    def __init__(self):
+        self.calls, self.payload, self.proof = [], None, None
+        self.failure, self.mutate = None, None
+        self.memory_id = str(uuid4())
+
+    def respond(self, request):
+        from hashlib import sha256
+
+        self.calls.append((request.method, request.url.path))
+        if request.url.path.endswith('/evaluate'):
+            body = json.loads(request.content)
+            assert body['persist_decision'] is False
+            assert set(body['candidate']) == {'summary', 'explicit_instruction'}
+            return httpx.Response(200, json={
+                'request_id': body['request_id'], 'owner_id': body['owner_id'],
+                'decision': 'promote', 'decision_record': None,
+                'target_memory_type': 'procedural' if 'workflow' in body['candidate']['summary']
+                else 'core',
+            })
+        if request.method == 'POST':
+            body = json.loads(request.content)
+            assert request.url.path == '/v1/internal/memory/promote'
+            assert request.headers['x-request-id'] == body['request_id']
+            assert request.headers['x-api-key'] == 'synthetic-key'
+            assert 'x-bms-memory-bridge-key' not in request.headers
+            assert set(body) == {'request_id', 'owner_id', 'memory_type', 'summary',
+                                 'source_refs', 'conversational_save'}
+            assert set(body['conversational_save']) == {
+                'conversation_id', 'confirmation_message_id', 'confirmation_text',
+                'approved_summary', 'proposal_id', 'proposal_revision',
+                'confirmed', 'action_permitted',
+            }
+            if self.failure == 'before_commit':
+                raise httpx.ReadTimeout('private confirmation and fact')
+            if self.failure == 'rejected':
+                return httpx.Response(403, json={'detail': 'private confirmation and fact'})
+            self.payload = copy.deepcopy(body)
+            confirmation = body['conversational_save']
+            self.proof = {
+                'schema_version': 'bms-conversation-save/v1',
+                'memory_id': self.memory_id, 'version_digest': 'a' * 64,
+                **{k: body[k] for k in ('request_id', 'owner_id', 'summary', 'memory_type')},
+                **{k: confirmation[k] for k in ('conversation_id', 'confirmation_message_id',
+                                               'proposal_id', 'proposal_revision')},
+                'source_ref': confirmation['confirmation_message_id'],
+                'confirmation_digest': sha256(
+                    confirmation['confirmation_text'].encode(),
+                ).hexdigest(),
+                'content_digest': sha256(json.dumps(
+                    {k: body[k] for k in ('summary', 'memory_type', 'source_refs')},
+                    sort_keys=True, separators=(',', ':'), ensure_ascii=True,
+                ).encode()).hexdigest(),
+            }
+            if self.failure == 'after_commit':
+                raise httpx.ReadTimeout('private confirmation and fact')
+            return httpx.Response(200, json={
+                'request_id': body['request_id'], 'memory': {'memory_id': self.memory_id},
+                'proof': None if self.failure == 'null_proof' else self.proof,
+            })
+        assert request.method == 'GET'
+        if self.failure == 'lookup_unavailable':
+            return httpx.Response(503, json={'detail': 'private confirmation and fact'})
+        if self.proof is None:
+            return httpx.Response(404, json={'detail': 'not found'})
+        proof = copy.deepcopy(self.proof)
+        if self.mutate:
+            proof = self.mutate(proof)
+        return httpx.Response(200, json=proof)
+
+    def client(self):
+        from clients.memory_store import MemoryStoreClient
+
+        client = MemoryStoreClient('https://synthetic-bms.example', 'synthetic-key')
+        client._new_client = lambda: httpx.AsyncClient(transport=httpx.MockTransport(self.respond))
+        return client
+
+
+def local_scope():
+    return {**scope(), 'conversation_id': '00000000-0000-4000-8000-000000000001'}
+
+
+def confirmation_history(answer, text='yes'):
+    return [
+        {'role': 'assistant', 'content': answer, 'created_at': '1'},
+        {'role': 'user', 'message_id': '00000000-0000-4000-8000-000000000002',
+         'content': text, 'created_at': '2'},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [None, 'before_commit', 'after_commit', 'rejected',
+                                    'null_proof', 'lookup_unavailable', 'outcome', 'final_reply'])
+async def test_local_save_exact_binding_and_read_only_recovery(failure, caplog):
+    from services.mcp_actions import _SAVE_REJECTED, _SAVE_UNKNOWN, _SAVED, LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        initial = action.answer
+        assert 'core' in initial and 'The synthetic telescope is blue.' in initial
+        assert backend.value['descriptor']['server_id'] == 'local-memory-store'
+        corrected = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await corrected.recover(
+            text='Yes, but make it a workflow.', recent=confirmation_history(initial),
+        )
+        await corrected.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic workflow starts Tuesday.'})
+        assert corrected.pending['revision'] == 2
+        history = confirmation_history(corrected.answer)
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+        storage.failure = failure
+        backend.fail = 'outcome' if failure == 'outcome' else None
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope(),
+                            confirmation=history[-1])
+        await action.recover(text='yes', recent=history)
+        if failure in {None, 'after_commit', 'outcome', 'final_reply'}:
+            assert action.answer.startswith(_SAVED)
+            assert action.trace['verification_status'] == 'verified'
+        elif failure == 'rejected':
+            assert action.answer == _SAVE_REJECTED
+        else:
+            assert action.answer == _SAVE_UNKNOWN
+        assert sum(call['operation'] == 'confirm' for call in backend.calls) == 1
+        assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
+        assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+        if storage.payload:
+            assert storage.payload == action.save_payload(history[-1])
+            assert storage.payload['memory_type'] == 'procedural'
+            assert storage.payload['conversational_save']['proposal_revision'] == 2
+        storage.failure, backend.fail = None, None
+        recovered = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await recovered.recover(text='The response was lost; try that again.', recent=history)
+        assert recovered.blocked
+        if failure in {'before_commit', 'rejected'}:
+            assert recovered.answer == _SAVE_UNKNOWN
+        else:
+            assert recovered.answer.startswith(_SAVED)
+        await recovered.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+        assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
+        assert 'private confirmation and fact' not in caplog.text
+        if recovered.answer.startswith(_SAVED):
+            if failure != 'outcome':
+                backend.value['status'] = 'completed'
+            history.append({'role': 'assistant', 'content': recovered.answer, 'created_at': '3'})
+            reads_before = len(storage.calls)
+            ordinary = MCPActions(
+                runtime=runtime, mcp=None, memory_store=memory, scope=local_scope(),
+            )
+            await ordinary.recover(text='What is two plus two?', recent=history)
+            assert ordinary.answer is None
+            assert ordinary.blocked is (failure == 'outcome')
+            assert len(storage.calls) == reads_before
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field,value', [
+    ('schema_version', 'other'), ('owner_id', 'another-owner'), ('request_id', 'another-request'),
+    ('conversation_id', str(uuid4())), ('confirmation_message_id', str(uuid4())),
+    ('confirmation_digest', '0' * 64), ('source_ref', str(uuid4())),
+    ('proposal_id', 'another-proposal'), ('proposal_revision', 2), ('proposal_revision', True),
+    ('summary', 'An altered fact'), ('memory_type', 'procedural'), ('content_digest', '0' * 64),
+    ('memory_id', 'invalid'), ('memory_id', str(uuid4())), ('version_digest', 'stale'),
+    ('version_digest', 'b' * 64), ('extra', 'private'),
+])
+async def test_local_save_mismatched_committed_readback_is_never_success(field, value):
+    from services.mcp_actions import _SAVE_UNKNOWN, LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    storage.mutate = lambda proof: {**proof, field: value}
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        history = confirmation_history(action.answer)
+        action.confirmation = history[-1]
+        await action.recover(text='yes', recent=history)
+        assert action.answer == _SAVE_UNKNOWN
+        assert action.trace['verification_status'] != 'verified'
+        assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('defect', ['missing', 'null', 'withdrawn', 'unavailable',
+                                   'wrong_confirmation_text', 'wrong_preview',
+                                   'generic_completion'])
+async def test_local_save_recovery_needs_current_proof_and_canonical_confirmation(defect):
+    from services.mcp_actions import _SAVE_UNKNOWN, LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        history = confirmation_history(action.answer)
+        action.confirmation = history[-1]
+        await action.recover(text='yes', recent=history)
+        assert action.trace['verification_status'] == 'verified'
+        if defect == 'missing':
+            storage.proof = None
+        elif defect in {'null', 'withdrawn'}:
+            storage.mutate = lambda proof: None
+        elif defect == 'unavailable':
+            storage.failure = 'lookup_unavailable'
+        elif defect == 'wrong_confirmation_text':
+            history[-1]['content'] = 'confirm'
+        elif defect == 'wrong_preview':
+            history[0]['content'] += ' altered'
+        elif defect == 'generic_completion':
+            storage.proof = None
+            history.append({'role': 'assistant', 'content': 'The tool reported completion.',
+                            'created_at': '3'})
+        recovered = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await recovered.recover(text='yes', recent=history)
+        assert recovered.answer == _SAVE_UNKNOWN
+        assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('field,value', [
+    ('server_id', 'gateway-collision'), ('tool_name', 'other'), ('catalog_revision', 'changed'),
+    ('target', 'other'), ('input_schema', {'type': 'object'}),
+])
+async def test_local_save_origin_and_schema_cannot_be_rebound(field, value):
+    from services.mcp_actions import LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    gateway = Gateway(*CASES[0])
+    gateway.catalog = CatalogSnapshot.from_tools([{
+        'name': LOCAL_SAVE_TOOL.name, 'inputSchema': json.loads(LOCAL_SAVE_TOOL.input_json),
+        'annotations': {'readOnlyHint': False},
+    }])
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=gateway, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        assert gateway.catalog.tools[0].name != LOCAL_SAVE_TOOL.name
+        history = confirmation_history(action.answer)
+        backend.value['descriptor'][field] = value
+        action = MCPActions(runtime=runtime, mcp=gateway, memory_store=memory, scope=local_scope(),
+                            confirmation=history[-1])
+        await action.recover(text='yes', recent=history)
+        assert not gateway.calls
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+        assert not any(call['operation'] == 'dispatch' for call in backend.calls)
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.skipif(not os.getenv('MCP_COMPOSED_CONTRACT'),
+                    reason='actual CO/CR/BMS runs in composed CI')
+@pytest.mark.parametrize('persona', ['data', 'mavis'])
+@pytest.mark.asyncio
+async def test_actual_conversational_save_contract(persona, tmp_path):
+    from clients.memory_store import MemoryStoreClient, validate_conversational_save
+    from services.mcp_actions import _SAVED, LOCAL_SAVE_NAME
+    from services.orchestrate import orchestrate_chat
+    from test_orchestrate_flow import (
+        SequenceLiteLLM,
+        _base_payload,
+        _mcp_route_files,
+        _ordinary_call,
+        _ordinary_completion,
+    )
+
+    runtime = RuntimeClient('http://runtime:8000', None)
+    memory = MemoryStoreClient('http://bms:8000', 'smoke-memory-key')
+    await runtime.open()
+    await memory.open()
+    owner = 'conversation-save-' + persona
+    rules, models = _mcp_route_files(tmp_path)
+    operations, writes = [], []
+    proposal_operation, promote = runtime.mcp_proposal, memory.promote_conversational_fact
+
+    async def proposal(**kw):
+        operations.append(kw['operation'])
+        return await proposal_operation(**kw)
+
+    async def promotion(**kw):
+        writes.append(copy.deepcopy(kw['payload']))
+        return await promote(**kw)
+
+    runtime.mcp_proposal, memory.promote_conversational_fact = proposal, promotion
+    fact = 'The synthetic ' + uuid4().hex + ' observatory opens Tuesday at 05:40.'
+    final = {'choices': [{'message': {'content': 'Scripted prose cannot certify a save.'}}]}
+    observed = []
+
+    class Provider(SequenceLiteLLM):
+        async def chat(self, **kw):
+            observed.append(kw)
+            return await super().chat(**kw)
+
+    async def chat(text, completions, *, conversation_id=None, profile=persona, surface='dev'):
+        result = await orchestrate_chat(
+            payload=_base_payload(owner_id=owner, conversation_id=conversation_id,
+                                  requested_profile=profile, surface=surface,
+                                  client_id='save-fixture-' + surface, retrieval={'scope': 'owner'},
+                                  messages=[{'role': 'user', 'content': text}]),
+            memory_store=memory, runtime=runtime, mcp=None, litellm=Provider(completions),
+            rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
+            request_id=uuid4().hex, memory_hygiene_enabled=True,
+        )
+        assert result['status'] != 'failed', result
+        assert result['profile_name'] == profile
+        return result
+
+    try:
+        initial = await chat('Keep this for a future session: ' + fact, [
+            _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': fact})), final,
+        ])
+        assert 'revision 1' in initial['answer'] and not writes
+        assert LOCAL_SAVE_NAME in {t['function']['name'] for t in observed[0]['tools']}
+        confirmed = await chat('yes', [], conversation_id=initial['conversation_id'])
+        assert confirmed['answer'].startswith(_SAVED)
+        assert len(writes) == operations.count('confirm') == operations.count('dispatch') == 1
+        payload = writes[0]
+        proof = await memory.get_conversational_save(
+            request_id=payload['request_id'], owner_id=owner,
+        )
+        assert validate_conversational_save(proof, payload) == proof
+        debug = await memory._get(
+            f"/v1/internal/memory/{proof['memory_id']}/debug", params={'owner_id': owner},
+        )
+        promoted = [event for event in debug['events'] if event['event_type'] == 'promoted']
+        assert len(promoted) == 1
+        assert promoted[0]['reason']['conversation_save'] == {
+            key: value for key, value in proof.items() if key not in {'summary', 'memory_type'}
+        }
+        # Same confirmed action cannot be dispatched twice, including conflicting delivery.
+        await chat('yes', [], conversation_id=initial['conversation_id'])
+        assert len(writes) == operations.count('dispatch') == 1
+        # The two controls remain in actual history but never become verified saves.
+        unsaved = 'Unsaved synthetic control ' + uuid4().hex
+        declined = 'Declined synthetic control ' + uuid4().hex
+        await chat(unsaved, [final], conversation_id=initial['conversation_id'])
+        proposed = await chat('Please save ' + declined, [
+            _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': declined})), final,
+        ], conversation_id=initial['conversation_id'])
+        assert 'revision 1' in proposed['answer']
+        await chat('cancel', [], conversation_id=initial['conversation_id'])
+        retrieve = memory.retrieve_bundle
+
+        async def verified_only(**kw):
+            response = await retrieve(**kw)
+            if kw.get('mode') == 'augmented':
+                # The decisive model evidence excludes all messages and artifacts.
+                response['bundle'].update(recent=[], semantic=[], artifact_refs=[])
+            return response
+
+        memory.retrieve_bundle = verified_only
+        other = 'mavis' if persona == 'data' else 'data'
+        observed.clear()
+        recalled = await chat('Which observatory opening did I save?', [
+            _ordinary_completion(_ordinary_call('search_memory', {'query': fact})), final,
+        ], profile=other, surface='g2')
+        assert recalled['conversation_id'] != initial['conversation_id']
+        receipts = [json.loads(message['content']) for call in observed
+                    for message in call['messages'] if message['role'] == 'tool']
+        matches = [item for receipt in receipts for item in receipt.get('items', [])]
+        assert matches and all(item['kind'] == 'verified_save' for item in matches)
+        assert any(item['id'] == proof['memory_id'] and item['text'] == fact
+                   and item['version_digest'] == proof['version_digest']
+                   for item in matches)
+        for query in (unsaved, declined):
+            bundle = await retrieve(request_id=uuid4().hex, owner_id=owner,
+                                    conversation_id=recalled['conversation_id'], query=query,
+                                    mode='augmented', retrieval={'scope': 'owner'})
+            assert not any(item['summary'] == query for item in bundle['bundle']['verified_saves'])
+        assert len(writes) == operations.count('dispatch') == 1
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+async def test_colliding_remote_save_name_keeps_remote_execution():
+    from services.mcp_actions import LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    gateway = Gateway(*CASES[0])
+    gateway.catalog = CatalogSnapshot.from_tools([{
+        'name': LOCAL_SAVE_TOOL.name, 'inputSchema': json.loads(LOCAL_SAVE_TOOL.input_json),
+        'annotations': {'readOnlyHint': False},
+    }])
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=gateway, memory_store=memory, scope=local_scope())
+        remote = gateway.catalog.tools[0]
+        arguments = {'fact': 'A synthetic remote destination fact.'}
+        await action.propose(remote, arguments)
+        assert backend.value['descriptor']['server_id'].startswith('gateway-')
+        await action.recover(text='yes', recent=confirmation_history(action.answer))
+        assert gateway.calls == [arguments]
+        assert not storage.calls
+        assert action.answer.startswith('The tool reported completion.')
+        assert action.trace['verification_status'] == 'unsupported'
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['confirm', 'dispatch'])
+async def test_local_save_never_executes_mismatched_runtime_binding(operation):
+    from services.mcp_actions import LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        history = confirmation_history(action.answer)
+        original = runtime.mcp_proposal
+
+        async def altered(**kw):
+            result = await original(**kw)
+            if kw['operation'] == operation:
+                result['descriptor']['server_id'] = 'gateway-collision'
+            return result
+
+        runtime.mcp_proposal = altered
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope(),
+                            confirmation=history[-1])
+        await action.recover(text='yes', recent=history)
+        assert action.blocked
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+async def test_local_save_uncertainty_without_preview_cannot_prepare_replacement():
+    from services.mcp_actions import _SAVE_UNKNOWN, LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.recover(text='Try the same save again', recent=[
+            {'role': 'assistant', 'content': _SAVE_UNKNOWN},
+        ])
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        assert action.blocked and not backend.calls and not storage.calls
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+async def test_local_save_cancelled_proposal_does_not_become_a_revision():
+    from services.mcp_actions import LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        history = confirmation_history(action.answer)
+        await action.recover(text='cancel', recent=history[:1])
+        history.append({'role': 'assistant', 'content': action.answer, 'created_at': '3'})
+        other = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await other.recover(text='Please save another fact', recent=history)
+        await other.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is green.'})
+        assert other.pending['revision'] == 1
+        assert sum(call['operation'] == 'prepare' for call in backend.calls) == 2
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['yes', 'cancel', 'confirm'])
+async def test_ordinary_reply_without_any_local_proposal_stays_conversational(text):
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.recover(text=text, recent=[])
+        assert action.answer is None and not action.blocked
+        assert not storage.calls
+    finally:
+        await runtime.close()
+        await memory.close()

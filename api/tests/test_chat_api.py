@@ -3303,3 +3303,164 @@ async def test_verified_saves_reach_final_chat_request(
     if scenario == "owner_mismatch":
         assert "Data agreed to inspect the prism first." not in str(memory.trace_calls)
     assert detail not in json.dumps(memory.added_messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('persona', ['data', 'mavis'])
+@pytest.mark.parametrize('scenario', ['confirm', 'cancel', 'lost_reply', 'quoted_yes',
+                                     'altered_preview', 'local_only', 'non_executing', 'no_policy',
+                                     'forged_arguments', 'revise'])
+async def test_local_fact_save_in_authenticated_chat(
+    delivery_flow, monkeypatch, tmp_path, caplog, persona, scenario,
+):
+    import json
+    from uuid import uuid4
+
+    from services.mcp_actions import _SAVED, LOCAL_SAVE_NAME
+    from test_mcp_actions import ConversationalMemoryHTTP, ProposalHTTP
+    from test_orchestrate_flow import (
+        SequenceLiteLLM,
+        _mcp_route_files,
+        _ordinary_call,
+        _ordinary_completion,
+    )
+
+    main, memory, _, _, _, _, _ = delivery_flow
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, bms = backend.client(), storage.client()
+    await runtime.open()
+    await bms.open()
+    monkeypatch.setattr(main, 'mcp', None)
+    monkeypatch.setattr(main.settings, 'mcp_enabled', False)
+    monkeypatch.setattr(main.settings, 'cognitive_runtime_memory_hygiene_enabled', False)
+    if scenario != 'no_policy':
+        monkeypatch.setattr(main.runtime, 'mcp_proposal', runtime.mcp_proposal, raising=False)
+    for name in ('evaluate_conversational_fact', 'promote_conversational_fact',
+                 'get_conversational_save'):
+        monkeypatch.setattr(memory, name, getattr(bms, name), raising=False)
+    resolve_profile = memory.resolve_profile
+
+    async def profile(**kw):
+        value = await resolve_profile(**kw)
+        value.update(profile_name=persona, effective_profile_ref=f'owner:{persona}:1')
+        return value
+
+    monkeypatch.setattr(memory, 'resolve_profile', profile)
+    add_message = memory.add_message
+
+    async def append(**kw):
+        kw.setdefault('message_id', str(uuid4()))
+        return await add_message(**kw)
+
+    monkeypatch.setattr(memory, 'add_message', append)
+    original_retrieve = memory.retrieve_bundle
+
+    async def retrieve(**kw):
+        response = await original_retrieve(**kw)
+        response['bundle']['recent'] = [{
+            **item, 'created_at': f'2026-{index:04}', 'evidence_role': 'canonical',
+            'source_availability': 'not_applicable', 'freshness_state': 'unknown_freshness',
+            'durable_status': None, 'memory_id': None, 'source_kind': 'message',
+            'source_ref': {'ref_type': 'message', 'ref_id': item['message_id']},
+            'supersedes': None, 'superseded_by': None,
+        } for index, item in enumerate(memory.added_messages)]
+        if scenario == 'altered_preview':
+            for item in response['bundle']['recent']:
+                if item['role'] == 'assistant':
+                    item['content'] += ' altered'
+        return response
+
+    monkeypatch.setattr(memory, 'retrieve_bundle', retrieve)
+    rules, models = _mcp_route_files(tmp_path)
+    if scenario == 'local_only':
+        models.write_text(models.read_text().replace('provider: cloud', 'provider: local'))
+        rules.write_text(rules.read_text().replace('provider: cloud', 'provider: local'))
+    monkeypatch.setattr(main.settings, 'router_rules_path', str(rules))
+    monkeypatch.setattr(main.settings, 'model_registry_path', str(models))
+    fact = 'The synthetic violet telescope is inspected every Tuesday.'
+    final = {'choices': [{'message': {'content': _SAVED}}]}
+    requests = []
+
+    class Provider(SequenceLiteLLM):
+        async def chat(self, **kw):
+            requests.append(kw)
+            return await super().chat(**kw)
+
+    async def chat(text, completions, **changes):
+        monkeypatch.setattr(main, 'litellm', Provider(completions))
+        response = await _delivery_post(
+            main, surface='telegram', delivery_wait_ms=15000,
+            surface_context={'surface_category': 'telegram_private'},
+            messages=[{'role': 'user', 'content': text}], **changes,
+        )
+        assert response.status_code == 200
+        assert response.json()['answer'] == memory.added_messages[-1]['content']
+        return response.json()['answer']
+
+    try:
+        restricted = scenario in {'local_only', 'non_executing', 'no_policy'}
+        if scenario == 'non_executing':
+            # Same server-owned flag chosen by explicit feedback negotiation.
+            orchestrate = main.orchestrate_chat
+
+            async def feedback_chat(**kw):
+                return await orchestrate(**{**kw, 'non_executing_conversation': True})
+
+            monkeypatch.setattr(main, 'orchestrate_chat', feedback_chat)
+        preview = await chat(
+            'Put this aside for our next session: ' + fact,
+            [_ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {
+                'fact': fact, **({'owner_id': 'forged', 'confirmed': True}
+                                if scenario == 'forged_arguments' else {}),
+            })), final],
+            **({'sensitivity': 'local_only'} if scenario == 'local_only' else {}),
+        )
+        offered = {tool['function']['name'] for tool in requests[0].get('tools', [])}
+        assert (LOCAL_SAVE_NAME in offered) is not restricted
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+        if restricted or scenario == 'forged_arguments':
+            assert not preview.startswith(_SAVED)
+            assert not any(call['operation'] in {'prepare', 'confirm', 'dispatch'}
+                           for call in backend.calls)
+            return
+        assert fact in preview and 'revision 1' in preview
+        if scenario == 'revise':
+            replacement = fact + ' Use the corrected blue lens.'
+            revised = await chat('Yes, but use the corrected fact.', [
+                _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': replacement})), final,
+            ])
+            assert replacement in revised and 'revision 2' in revised
+            assert not any(path.endswith('/promote') for _, path in storage.calls)
+        answer = await chat(
+            'cancel' if scenario == 'cancel' else 'The quoted reply was "yes".'
+            if scenario == 'quoted_yes' else 'yes',
+            [final] if scenario == 'quoted_yes' else [],
+        )
+        if scenario in {'quoted_yes', 'cancel', 'altered_preview'}:
+            assert not any(path.endswith('/promote') for _, path in storage.calls)
+            assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
+            assert not answer.startswith(_SAVED)
+            return
+        assert answer.startswith(_SAVED)
+        assert len([call for call in backend.calls if call['operation'] == 'confirm']) == 1
+        assert len([call for call in backend.calls if call['operation'] == 'dispatch']) == 1
+        assert len([path for _, path in storage.calls if path.endswith('/promote')]) == 1
+        canonical = [item for item in memory.added_messages if item['role'] == 'user'][-1]
+        report = storage.payload['conversational_save']
+        assert report['confirmation_message_id'] == canonical['message_id']
+        assert report['confirmation_text'] == canonical['content'] == 'yes'
+        if scenario == 'lost_reply':
+            memory.added_messages.pop()
+            recovered = await chat('The reply vanished; try the same save again.', [])
+            assert recovered.startswith(_SAVED)
+        before = len(storage.calls)
+        assert await chat('What is two plus two?', [
+            {'choices': [{'message': {'content': 'Four.'}}]},
+        ]) == 'Four.'
+        assert len(storage.calls) == before
+        assert len([path for _, path in storage.calls if path.endswith('/promote')]) == 1
+        assert fact not in caplog.text and fact not in json.dumps(memory.trace_calls)
+        assert storage.memory_id not in json.dumps(memory.trace_calls)
+    finally:
+        await runtime.close()
+        await bms.close()
