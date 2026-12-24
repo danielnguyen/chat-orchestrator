@@ -3483,6 +3483,17 @@ async def test_local_fact_save_in_authenticated_chat(
                 {'choices': [{'message': {'content': 'An ordinary answer.'}}]},
             ]) == 'An ordinary answer.'
             assert (len(backend.calls), len(storage.calls)) == before
+        if scenario in {'confirm', 'rejected', 'uncertain'}:
+            for reply in ('yes', 'go ahead', 'no', 'cancel'):
+                assert await chat('Can we talk about the glaze now?', [
+                    {'choices': [{'message': {'content': 'Would you like a glossy finish?'}}]},
+                ]) == 'Would you like a glossy finish?'
+                calls_before_reply = len(requests)
+                assert await chat(reply, [
+                    {'choices': [{'message': {'content': 'We can choose the finish together.'}}]},
+                ]) == 'We can choose the finish together.'
+                assert len(requests) == calls_before_reply + 1
+                assert (len(backend.calls), len(storage.calls)) == before
         if scenario == 'rejected_no_tool_receipt':
             assert _SAVED not in await chat('Save this other fact instead.', [
                 _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': 'Another fact.'})),

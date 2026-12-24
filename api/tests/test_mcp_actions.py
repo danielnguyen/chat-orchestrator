@@ -1241,7 +1241,8 @@ async def test_local_save_never_executes_mismatched_runtime_binding(operation):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('report', ['saved', 'rejected', 'uncertain'])
-async def test_local_save_uncertainty_without_preview_cannot_prepare_replacement(report):
+@pytest.mark.parametrize('reply', ['Try the same save again', 'yes', 'no', 'cancel'])
+async def test_local_save_uncertainty_without_preview_cannot_prepare_replacement(report, reply):
     from services.mcp_actions import _SAVE_REJECTED, _SAVE_UNKNOWN, _SAVED, LOCAL_SAVE_TOOL
 
     backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
@@ -1250,10 +1251,12 @@ async def test_local_save_uncertainty_without_preview_cannot_prepare_replacement
     await memory.open()
     try:
         action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
-        await action.recover(text='Try the same save again', recent=[
-            {'role': 'assistant', 'content': {
+        await action.recover(text=reply, recent=[
+            {'role': 'assistant', 'created_at': '1', 'content': {
                 'saved': _SAVED, 'rejected': _SAVE_REJECTED, 'uncertain': _SAVE_UNKNOWN,
             }[report]},
+            {'role': 'assistant', 'created_at': '2',
+             'content': 'Would you like a glossy finish?'},
         ])
         assert action.answer is None
         await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
@@ -1290,7 +1293,8 @@ async def test_local_save_cancelled_proposal_does_not_become_a_revision():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', [None, 'rejected', 'before_commit', 'outcome'])
-async def test_delivered_local_save_results_do_not_interrupt_ordinary_chat(failure):
+@pytest.mark.parametrize('reply', ['yes', 'go ahead', 'no', 'cancel'])
+async def test_delivered_local_save_results_do_not_interrupt_ordinary_chat(failure, reply):
     from services.mcp_actions import LOCAL_SAVE_TOOL
 
     backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
@@ -1318,6 +1322,13 @@ async def test_delivered_local_save_results_do_not_interrupt_ordinary_chat(failu
             assert (len(backend.calls), len(storage.calls)) == before
             history.append({'role': 'assistant', 'content': 'An ordinary answer.',
                             'created_at': str(index + 4)})
+        history.append({'role': 'assistant', 'content': 'Would you like a glossy finish?',
+                        'created_at': '6'})
+        ordinary = MCPActions(runtime=runtime, mcp=None, memory_store=memory,
+                              scope=local_scope())
+        await ordinary.recover(text=reply, recent=history)
+        assert ordinary.answer is None
+        assert (len(backend.calls), len(storage.calls)) == before
         # A delivered report only suppresses interruptions. Selection must still
         # check CR, and an uncertain reservation cannot authorize another write.
         await ordinary.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is green.'})

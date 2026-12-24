@@ -246,6 +246,7 @@ class MCPActions:
         assistants = [item for item in recent if item.get("role") == "assistant"]
         latest = max(assistants, key=lambda item: item.get("created_at", ""), default={})
         retained_reference = recovery_reference(assistants)
+        replying_to_save_report = latest.get("content") in _SAVE_REPORTS
         if retained_reference == "unknown":
             self.blocked = True
             local_unknown = (
@@ -253,7 +254,7 @@ class MCPActions:
                 and not any(item.get("content") == _UNKNOWN for item in assistants)
             )
             self.answer = (
-                None if local_unknown and kind == "other"
+                None if local_unknown and (kind == "other" or not replying_to_save_report)
                 else _SAVE_UNKNOWN if local_unknown else _UNKNOWN
             )
             self.trace["status"] = "prior_outcome_unknown"
@@ -261,12 +262,17 @@ class MCPActions:
         if not for_write and (
             (retained_reference is None and self.mcp is None
              and callable(getattr(self.runtime, "mcp_proposal", None)))
-            or (kind == "other" and retained_reference is not None and any(
-                terminal_reported(assistants, retained_reference, terminal)
-                for terminal in _SAVE_REPORTS
-            ))
+            or (
+                retained_reference is not None
+                and (kind == "other" or not replying_to_save_report)
+                and any(
+                    terminal_reported(assistants, retained_reference, terminal)
+                    for terminal in _SAVE_REPORTS
+                )
+            )
         ):
-            # Reports suppress repeated interruptions, never authorize a write.
+            # Affirmations/cancellations after an unrelated assistant reply belong
+            # to that exchange. Reports suppress interruptions, never authorize a write.
             # Recheck authoritative state if a tool is actually selected later.
             self.deferred_recovery = True
             return
