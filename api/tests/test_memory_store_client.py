@@ -489,11 +489,13 @@ def _permission_record(**changes):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configured", [False, True])
-async def test_presence_permission_exact_lookup_and_shape(service, configured):
+@pytest.mark.parametrize("configured,allowed", [(False, False), (True, False), (True, True)])
+async def test_presence_permission_exact_lookup_and_shape(service, configured, allowed):
     client, responses, calls = service
-    row = _permission_record() if configured else _permission_record(
-        configured=False, conversation_context_allowed=False, created_at=None, updated_at=None,
+    row = _permission_record(conversation_context_allowed=allowed) if configured else (
+        _permission_record(
+            configured=False, conversation_context_allowed=False, created_at=None, updated_at=None,
+        )
     )
     responses.append(row)
     assert await client.get_presence_surface_permission(owner_id="owner", surface="alexa") == row

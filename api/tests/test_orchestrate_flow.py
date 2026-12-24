@@ -21,7 +21,7 @@ from clients.data_source_aggregator import (
     DataSourceAggregatorFailure,
     DsaSourceAccessDiagnostic,
 )
-from clients.memory_store import MemoryStoreClient
+from clients.memory_store import MemoryStoreClient, validate_presence_surface_permission
 from clients.runtime import RuntimeClient
 from models import ChatRequest, ChatResponse
 from services.action_connectors import (
@@ -173,13 +173,14 @@ class FakeMemoryStore:
         self.permission_calls.append({"owner_id": owner_id, "surface": surface})
         if getattr(self, "permission_error", None):
             raise self.permission_error
-        return getattr(self, "permission_response", None) or {
+        record = getattr(self, "permission_response", {
             "owner_id": owner_id, "surface": surface, "configured": True,
             "conversation_context_allowed": True, "proactive_presence_allowed": True,
             "ambient_listening_allowed": False,
             "created_at": "2026-10-05T00:00:00+00:00",
             "updated_at": "2026-10-05T00:00:00+00:00",
-        }
+        })
+        return validate_presence_surface_permission(record, owner_id=owner_id, surface=surface)
 
     async def get_proactive_preferences(self, *, owner_id):
         return {
@@ -39898,8 +39899,12 @@ async def test_situated_malformed_upstream_projection_uses_only_suppression(upst
     ("surface", ["telegram"], False),
 ])
 async def test_supplied_presence_permission_precedes_all_retained_work(
-    tmp_path, kind, participants, allowed,
+    tmp_path, monkeypatch, kind, participants, allowed,
 ):
+    from unittest.mock import Mock
+
+    import clients.memory_store as memory_client
+
     memory, runtime, provider = FakeMemoryStore(), FakeRuntime(), FakeLiteLLM()
     record = await memory.get_presence_surface_permission(owner_id="owner", surface="telegram")
     memory.permission_calls = []
@@ -39908,27 +39913,51 @@ async def test_supplied_presence_permission_precedes_all_retained_work(
                       proactive_presence_allowed=False, created_at=None, updated_at=None)
     elif kind == "deny":
         record["conversation_context_allowed"] = False
-    elif kind == "unavailable":
-        memory.permission_error = httpx.ReadTimeout("PRIVATE-PERMISSION")
     elif kind == "malformed":
         record["ambient_listening_allowed"] = "true"
     elif kind in {"owner", "surface"}:
         record["owner_id" if kind == "owner" else "surface"] = "PRIVATE-MISMATCH"
-    memory.permission_response = record
     thread = await runtime.resolve_thread(owner_id="owner", conversation_id="conv-1")
     thread["participating_surfaces"] = participants
     thread["participating_session_count"] = len(participants)
     runtime.thread_response = thread
     runtime.thread_resolve_calls = []
-    result, runtime, provider, memory = await _run_timing_turn(
-        tmp_path, memory=memory, runtime=runtime, provider=provider,
-        payload=_base_payload(conversation_id="conv-1", surface="telegram"),
-    )
-    assert len(memory.permission_calls) == 1
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        assert request.url.path == "/v1/presence/surface-permissions"
+        assert dict(request.url.params) == {"owner_id": "owner", "surface": "telegram"}
+        if kind == "unavailable":
+            return httpx.Response(503)
+        return httpx.Response(200, json=record)
+
+    validate = Mock(wraps=memory_client.validate_presence_surface_permission)
+    monkeypatch.setattr(memory_client, "validate_presence_surface_permission", validate)
+    monkeypatch.setattr(orchestrate_service, "validate_presence_surface_permission", validate,
+                        raising=False)
+    client = MemoryStoreClient("http://memory", "fixture-key")
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    await client.open()
+    memory.get_presence_surface_permission = client.get_presence_surface_permission
+    try:
+        result, runtime, provider, memory = await _run_timing_turn(
+            tmp_path, memory=memory, runtime=runtime, provider=provider,
+            payload=_base_payload(conversation_id="conv-1", surface="telegram"),
+        )
+    finally:
+        await client.close()
+    assert len(calls) == 1
+    assert validate.call_count == (0 if kind == "unavailable" else 1)
     assert "PRIVATE-" not in str(result)
     if allowed:
         assert result["status"] == "ok"
         assert len(runtime.presence_calls) == len(runtime.timing_calls) == 1
+        assert runtime.presence_calls[0]["surface_permission_status"] == (
+            "unconfigured" if kind == "absent" else "configured"
+        )
+        assert runtime.presence_calls[0]["proactive_presence_allowed"] is (kind == "allow")
+        assert runtime.presence_calls[0]["ambient_listening_allowed"] is False
     else:
         assert result["status"] == "failed"
         assert result["selected_model"] == "not_called"
@@ -40105,23 +40134,10 @@ async def test_permission_dependency_failure_preserves_help_without_dnd(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("permission", ["allow", "deny", "absent", "unavailable"])
-async def test_runtime_none_supplied_thread_never_uses_permission_as_authority(
-    tmp_path, permission,
-):
+async def test_runtime_none_supplied_thread_never_uses_permission_as_authority(tmp_path):
     memory, provider = FakeMemoryStore(), FakeLiteLLM()
-    if permission == "unavailable":
-        memory.permission_error = httpx.ReadTimeout("PRIVATE-PERMISSION")
-    else:
-        memory.permission_response = {
-            "owner_id": "owner", "surface": "web", "configured": permission != "absent",
-            "conversation_context_allowed": permission == "allow",
-            "proactive_presence_allowed": False, "ambient_listening_allowed": False,
-            "created_at": None if permission == "absent" else "2026-10-05T00:00:00+00:00",
-            "updated_at": None if permission == "absent" else "2026-10-05T00:00:00+00:00",
-        }
-    retained = [{"role": "assistant", "content": "PRIVATE-RETAINED"}]
-    before = copy.deepcopy(retained)
+    memory.permission_calls = []
+    memory.permission_error = AssertionError("Permission lookup must not run")
     rules, models = _write_default_route_files(tmp_path)
     result = await orchestrate_chat(
         payload=_base_payload(conversation_id="retained-thread", surface="web"),
@@ -40141,7 +40157,7 @@ async def test_runtime_none_supplied_thread_never_uses_permission_as_authority(
     assert getattr(memory, "work_calls", []) == []
     assert memory.resolve_conversation_calls == memory.create_conversation_calls == []
     assert memory.exact_conversation_calls == memory.list_conversation_calls == []
-    assert retained == before
+    assert memory.close_conversation_calls == memory.permission_calls == []
     assert "PRIVATE" not in str(result)
 
 

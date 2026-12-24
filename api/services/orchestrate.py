@@ -24,7 +24,6 @@ from clients.litellm import LiteLLMClient
 from clients.mcp import DISCOVER_MCP_NAME, DISCOVER_MCP_TOOL, MCP_FAILURE_MESSAGES
 from clients.memory_store import (
     MemoryStoreClient,
-    validate_presence_surface_permission,
     validate_proactive_preferences_response,
 )
 from clients.runtime import (
@@ -10176,6 +10175,11 @@ async def orchestrate_chat(
         seconds=_CONVERSATION_RETIREMENT_AFTER_SECONDS
     )
     surface = payload.get("surface", "unknown")
+    supplied_conversation_id = payload.get("conversation_id")
+    if supplied_conversation_id is not None and runtime is None:
+        return _supplied_conversation_failure(
+            request_id=request_id, conversation_id=supplied_conversation_id,
+        )
     # Known surfaces retain otherwise-authorized context and answers. Only unknown
     # surfaces use the optional privacy suppression path; admission remains independent.
     known_surface_privacy_bypass = (
@@ -10218,10 +10222,8 @@ async def orchestrate_chat(
         "proactive_presence_allowed": False, "ambient_listening_allowed": False,
     }
     try:
-        permission_record = validate_presence_surface_permission(
-            await memory_store.get_presence_surface_permission(
-                owner_id=payload["owner_id"], surface=surface,
-            ), owner_id=payload["owner_id"], surface=surface,
+        permission_record = await memory_store.get_presence_surface_permission(
+            owner_id=payload["owner_id"], surface=surface,
         )
         surface_permission = {
             "surface_permission_status": (
@@ -10234,14 +10236,9 @@ async def orchestrate_chat(
         }
     except Exception:
         pass  # Dependency failure is distinct from owner denial.
-    supplied_conversation_id = payload.get("conversation_id")
     expected_thread_revision: int | None = None
     conversation_resolution_trace: dict[str, Any]
     if supplied_conversation_id is not None:
-        if runtime is None:
-            return _supplied_conversation_failure(
-                request_id=request_id, conversation_id=supplied_conversation_id,
-            )
         try:
             conversation = await memory_store.get_conversation(
                 conversation_id=supplied_conversation_id,
@@ -10279,12 +10276,6 @@ async def orchestrate_chat(
             )
 
         if durable_updated_at < retirement_before:
-            if runtime is None:
-                return _supplied_conversation_failure(
-                    request_id=request_id,
-                    conversation_id=supplied_conversation_id,
-                    answer=_RETIREMENT_POLICY_UNAVAILABLE,
-                )
             outcome = await _attempt_conversation_retirement(
                 owner_id=payload["owner_id"],
                 conversation_id=supplied_conversation_id,
@@ -10301,81 +10292,80 @@ async def orchestrate_chat(
                 conversation_id=supplied_conversation_id,
             )
 
-        if runtime is not None:
-            try:
-                thread = await runtime.resolve_thread(
-                    request_id=request_id,
-                    owner_id=payload["owner_id"],
-                    conversation_id=supplied_conversation_id,
-                )
-                permission_status = surface_permission["surface_permission_status"]
-                if not (
-                    (permission_status == "configured"
-                     and surface_permission["conversation_context_allowed"])
-                    or (permission_status == "unconfigured"
-                        and surface in thread["participating_surfaces"])
-                ):
-                    return _supplied_conversation_failure(
-                        request_id=request_id, conversation_id=supplied_conversation_id,
-                    )
-                revision = thread["revision"]
-                if (
-                    isinstance(revision, bool)
-                    or not isinstance(revision, int)
-                    or revision < 0
-                ):
-                    raise RuntimeError("runtime_thread_response_invalid")
-                refreshed = await memory_store.get_conversation(
-                    conversation_id=supplied_conversation_id,
-                    owner_id=payload["owner_id"],
-                )
-            except Exception:
+        try:
+            thread = await runtime.resolve_thread(
+                request_id=request_id,
+                owner_id=payload["owner_id"],
+                conversation_id=supplied_conversation_id,
+            )
+            permission_status = surface_permission["surface_permission_status"]
+            if not (
+                (permission_status == "configured"
+                 and surface_permission["conversation_context_allowed"])
+                or (permission_status == "unconfigured"
+                    and surface in thread["participating_surfaces"])
+            ):
                 return _supplied_conversation_failure(
-                    request_id=request_id,
-                    conversation_id=supplied_conversation_id,
+                    request_id=request_id, conversation_id=supplied_conversation_id,
                 )
-            if not isinstance(refreshed, dict):
-                return _supplied_conversation_failure(
-                    request_id=request_id,
-                    conversation_id=supplied_conversation_id,
-                )
-            refreshed_state = refreshed.get("lifecycle_state")
-            if refreshed_state in {"closed", "superseded"}:
-                return _non_current_conversation_response(
-                    request_id=request_id,
-                    conversation_id=supplied_conversation_id,
-                )
-            if refreshed_state != "open":
-                return _supplied_conversation_failure(
-                    request_id=request_id,
-                    conversation_id=supplied_conversation_id,
-                )
-            try:
-                refreshed_updated_at = _aware_conversation_timestamp(
-                    refreshed.get("updated_at")
-                )
-            except Exception:
-                return _supplied_conversation_failure(
-                    request_id=request_id,
-                    conversation_id=supplied_conversation_id,
-                )
-            if refreshed_updated_at < retirement_before:
-                outcome = await _attempt_conversation_retirement(
-                    owner_id=payload["owner_id"],
-                    conversation_id=supplied_conversation_id,
-                    lifecycle_state=refreshed_state,
-                    durable_updated_at=refreshed_updated_at,
-                    retirement_before=retirement_before,
-                    memory_store=memory_store,
-                    runtime=runtime,
-                    request_id=request_id,
-                )
-                return _supplied_retirement_outcome_response(
-                    outcome=outcome,
-                    request_id=request_id,
-                    conversation_id=supplied_conversation_id,
-                )
-            expected_thread_revision = revision
+            revision = thread["revision"]
+            if (
+                isinstance(revision, bool)
+                or not isinstance(revision, int)
+                or revision < 0
+            ):
+                raise RuntimeError("runtime_thread_response_invalid")
+            refreshed = await memory_store.get_conversation(
+                conversation_id=supplied_conversation_id,
+                owner_id=payload["owner_id"],
+            )
+        except Exception:
+            return _supplied_conversation_failure(
+                request_id=request_id,
+                conversation_id=supplied_conversation_id,
+            )
+        if not isinstance(refreshed, dict):
+            return _supplied_conversation_failure(
+                request_id=request_id,
+                conversation_id=supplied_conversation_id,
+            )
+        refreshed_state = refreshed.get("lifecycle_state")
+        if refreshed_state in {"closed", "superseded"}:
+            return _non_current_conversation_response(
+                request_id=request_id,
+                conversation_id=supplied_conversation_id,
+            )
+        if refreshed_state != "open":
+            return _supplied_conversation_failure(
+                request_id=request_id,
+                conversation_id=supplied_conversation_id,
+            )
+        try:
+            refreshed_updated_at = _aware_conversation_timestamp(
+                refreshed.get("updated_at")
+            )
+        except Exception:
+            return _supplied_conversation_failure(
+                request_id=request_id,
+                conversation_id=supplied_conversation_id,
+            )
+        if refreshed_updated_at < retirement_before:
+            outcome = await _attempt_conversation_retirement(
+                owner_id=payload["owner_id"],
+                conversation_id=supplied_conversation_id,
+                lifecycle_state=refreshed_state,
+                durable_updated_at=refreshed_updated_at,
+                retirement_before=retirement_before,
+                memory_store=memory_store,
+                runtime=runtime,
+                request_id=request_id,
+            )
+            return _supplied_retirement_outcome_response(
+                outcome=outcome,
+                request_id=request_id,
+                conversation_id=supplied_conversation_id,
+            )
+        expected_thread_revision = revision
         conversation_id = supplied_conversation_id
         conversation_resolution_trace = {"mode": "supplied"}
     elif runtime is None:
