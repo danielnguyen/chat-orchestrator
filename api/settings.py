@@ -59,15 +59,6 @@ class Settings(BaseSettings):
         default=False,
         alias="COGNITIVE_RUNTIME_CAPABILITY_REGISTRY_ENABLED",
     )
-    strict_capability_information_enabled: bool = Field(
-        default=False, alias="STRICT_CAPABILITY_INFORMATION_ENABLED",
-    )
-    strict_world_state_authority_enabled: bool = Field(
-        default=False, alias="STRICT_WORLD_STATE_AUTHORITY_ENABLED",
-    )
-    strict_relationship_retrieval_enabled: bool = Field(
-        default=False, alias="STRICT_RELATIONSHIP_RETRIEVAL_ENABLED",
-    )
     claim_record_capture_enabled: bool = Field(
         default=False,
         alias="CLAIM_RECORD_CAPTURE_ENABLED",
@@ -165,33 +156,6 @@ class Settings(BaseSettings):
             raise ValueError(
                 "progressive feedback requires runtime, governance, restraint and privacy"
             )
-        if self.strict_world_state_authority_enabled and (
-            not self.cognitive_runtime_base_url or not all((
-                self.cognitive_runtime_interaction_governance_enabled,
-                self.cognitive_runtime_persona_containment_enabled,
-            ))
-        ):
-            raise ValueError("strict world state requires runtime, governance and containment")
-        if self.strict_relationship_retrieval_enabled and (
-            not self.cognitive_runtime_base_url or not all((
-                self.cognitive_runtime_interaction_governance_enabled,
-                self.cognitive_runtime_persona_containment_enabled,
-            ))
-        ):
-            raise ValueError(
-                "strict relationship retrieval requires runtime, governance and containment"
-            )
-        if self.strict_capability_information_enabled:
-            if not self.cognitive_runtime_base_url or not all((
-                self.cognitive_runtime_interaction_governance_enabled,
-                self.cognitive_runtime_persona_containment_enabled,
-                self.cognitive_runtime_capability_registry_enabled,
-                self.cognitive_runtime_restraint_enabled,
-            )):
-                raise ValueError(
-                    "strict capability information requires runtime, governance, containment, "
-                    "capability registry and restraint"
-                )
         if self.claim_record_capture_enabled and not self.cognitive_runtime_base_url:
             raise ValueError("claim record capture requires Cognitive Runtime")
         if self.evidence_acquisition_enabled:

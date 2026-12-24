@@ -1593,736 +1593,6 @@ def validate_history_followup_policy_response(
     return policy.model_dump()
 
 
-_PERSONA_SCOPE_FIELDS = (
-    "request_id",
-    "owner_id",
-    "conversation_id",
-    "surface",
-    "runtime_session_id",
-    "runtime_turn_id",
-)
-
-
-def validate_strict_persona_selection(response, *, scope, selection=None):
-    """Validate CR's published turn binding; this does not establish user consent."""
-    if not isinstance(response, dict) or response.get("selection_contract") != "strict_turn":
-        raise RuntimeError("strict_persona_response_invalid")
-    decision = response.get("persona_selection")
-    fields = {
-        *_PERSONA_SCOPE_FIELDS,
-        "selection_ref",
-        "thread_revision",
-        "governance_event_ref",
-        "active_persona_id",
-        "selection_source",
-        "selection_reason",
-        "proposed_persona_id",
-        "proposal_source",
-        "proposal_status",
-        "proposal_reason",
-        "requested_selection_status",
-        "contextual_activation",
-        "explicit_selection_verified",
-    }
-    if not isinstance(decision, dict) or set(decision) != fields:
-        raise RuntimeError("strict_persona_response_invalid")
-    if (
-        any(
-            not _bounded_runtime_identifier(decision[key])
-            for key in (
-                *_PERSONA_SCOPE_FIELDS,
-                "governance_event_ref",
-                "active_persona_id",
-            )
-        )
-        or len(decision["surface"]) > 64
-    ):
-        raise RuntimeError("strict_persona_response_invalid")
-    ref = decision["selection_ref"]
-    if (
-        not isinstance(ref, str)
-        or len(ref) != 37
-        or not ref.startswith("psel_")
-        or any(ch not in "0123456789abcdef" for ch in ref[5:])
-    ):
-        raise RuntimeError("strict_persona_response_invalid")
-    revision = decision["thread_revision"]
-    if (
-        type(revision) is not int
-        or revision < 0
-        or decision["contextual_activation"] is not False
-        or decision["explicit_selection_verified"] is not False
-        or decision["requested_selection_status"] != "not_requested"
-    ):
-        raise RuntimeError("strict_persona_response_invalid")
-    if (
-        any(decision[key] != scope[key] for key in _PERSONA_SCOPE_FIELDS)
-        or (
-            scope.get("expected_thread_revision") is not None
-            and revision != scope["expected_thread_revision"]
-        )
-        or (selection is not None and decision != selection)
-    ):
-        raise RuntimeError("strict_persona_context_mismatch")
-    if any(
-        type(decision[key]) is not str
-        for key in (
-            "selection_source",
-            "selection_reason",
-            "proposal_source",
-            "proposal_status",
-            "proposal_reason",
-        )
-    ):
-        raise RuntimeError("strict_persona_response_invalid")
-    source_reason = {
-        "surface_binding": {"surface_default"},
-        "conservative_fallback": {"unknown_surface_default", "bound_persona_unavailable"},
-    }
-    if decision["selection_reason"] not in source_reason.get(decision["selection_source"], set()):
-        raise RuntimeError("strict_persona_response_invalid")
-    proposal = decision["proposed_persona_id"]
-    status = decision["proposal_status"]
-    if status == "none":
-        coherent = (
-            proposal is None
-            and decision["proposal_source"] == "none"
-            and decision["proposal_reason"] == "no_contextual_proposal"
-        )
-    else:
-        coherent = (
-            status in {"advisory", "rejected"}
-            and decision["proposal_source"] == "interaction_governance"
-            and (proposal is None or _bounded_runtime_identifier(proposal))
-            and decision["proposal_reason"]
-            == (
-                "contextual_activation_not_enabled" if status == "advisory" else "proposal_unmapped"
-            )
-            and (status != "advisory" or proposal is not None)
-        )
-    if not coherent:
-        raise RuntimeError("strict_persona_response_invalid")
-    return decision
-
-
-def validate_strict_identity_response(response, *, scope):
-    decision = validate_strict_persona_selection(response, scope=scope)
-    session = response.get("runtime_session")
-    persona = response.get("persona")
-    identity = response.get("runtime_identity")
-    binding = response.get("surface_binding")
-    if any(not isinstance(item, dict) for item in (session, persona, identity, binding)):
-        raise RuntimeError("strict_persona_response_invalid")
-    if (
-        any(
-            session.get(key) != scope[key]
-            for key in (
-                "runtime_session_id",
-                "owner_id",
-                "conversation_id",
-                "surface",
-            )
-        )
-        or session.get("status") != "active"
-    ):
-        raise RuntimeError("strict_persona_context_mismatch")
-    persona_id = decision["active_persona_id"]
-    if (
-        persona.get("persona_id") != persona_id
-        or identity.get("active_persona_id") != persona_id
-        or persona.get("persona_owns_durable_memory") is not False
-        or identity.get("persona_owns_durable_memory") is not False
-        or identity.get("surface_id") != binding.get("surface_id")
-    ):
-        raise RuntimeError("strict_persona_context_mismatch")
-    if binding.get("surface_id") not in {scope["surface"], "unknown"} or (
-        decision["selection_reason"] != "bound_persona_unavailable"
-        and binding.get("default_persona_id") != persona_id
-    ):
-        raise RuntimeError("strict_persona_context_mismatch")
-    trace = response.get("trace")
-    if (
-        not isinstance(trace, dict)
-        or trace.get("runtime_session_id") != scope["runtime_session_id"]
-        or trace.get("active_persona_id") != persona_id
-        or trace.get("persona_override_source") != "none"
-        or trace.get("surface_id") != binding["surface_id"]
-        or not _bounded_runtime_identifier(binding.get("surface_type"))
-        or not _bounded_runtime_identifier(binding.get("surface_display_name"))
-        or type(binding.get("allow_user_persona_override")) is not bool
-        or not _bounded_runtime_identifier(persona.get("capability_domain"))
-        or identity.get("capability_domain") != persona["capability_domain"]
-    ):
-        raise RuntimeError("strict_persona_response_invalid")
-    if (
-        decision["selection_source"] == "surface_binding"
-        and binding["surface_id"] != scope["surface"]
-    ) or (
-        decision["selection_reason"] == "unknown_surface_default"
-        and binding["surface_id"] != "unknown"
-    ):
-        raise RuntimeError("strict_persona_context_mismatch")
-    return decision
-
-
-def validate_strict_containment_response(response, *, scope, selection=None):
-    decision = validate_strict_persona_selection(response, scope=scope, selection=selection)
-    if any(response.get(key) != scope[key] for key in _PERSONA_SCOPE_FIELDS):
-        raise RuntimeError("strict_persona_context_mismatch")
-    result = response.get("result")
-    keys = {
-        "active_persona_id",
-        "capability_domain",
-        "allowed_memory_domains",
-        "blocked_memory_domains",
-        "allowed_world_state_domains",
-        "allowed_relationship_domains",
-        "allowed_tool_domains",
-        "cross_scope_access_allowed",
-        "cross_scope_reason",
-        "confidence",
-        "reason_summary",
-        "artifact_access_policy",
-    }
-    if not isinstance(result, dict) or set(result) != keys:
-        raise RuntimeError("strict_containment_response_invalid")
-    if result["active_persona_id"] != decision["active_persona_id"]:
-        raise RuntimeError("strict_persona_context_mismatch")
-    for key in keys - {
-        "artifact_access_policy",
-        "confidence",
-        "cross_scope_access_allowed",
-        "active_persona_id",
-        "capability_domain",
-        "cross_scope_reason",
-    }:
-        value = result[key]
-        if (
-            not isinstance(value, list)
-            or len(value) > 16
-            or any(not _bounded_runtime_identifier(item) for item in value)
-            or len(value) != len(set(value))
-        ):
-            raise RuntimeError("strict_containment_response_invalid")
-    if (
-        not _bounded_runtime_identifier(result["capability_domain"])
-        or not _bounded_runtime_identifier(result["cross_scope_reason"])
-        or result["cross_scope_access_allowed"] is not False
-        or type(result["confidence"]) not in {float, int}
-        or not 0 <= result["confidence"] <= 1
-    ):
-        raise RuntimeError("strict_containment_response_invalid")
-    for key in (
-        "allowed_memory_domains",
-        "allowed_world_state_domains",
-        "allowed_relationship_domains",
-        "allowed_tool_domains",
-    ):
-        if set(result[key]) & set(result["blocked_memory_domains"]):
-            raise RuntimeError("strict_containment_response_invalid")
-    artifact = result["artifact_access_policy"]
-    if (
-        not isinstance(artifact, dict)
-        or set(artifact)
-        != {
-            "enforcement_mode",
-            "allowed_content_classes",
-            "allowed_domains",
-            "maximum_sensitivity",
-            "surface_content_capabilities",
-            "reason_codes",
-        }
-        or artifact["enforcement_mode"] != "mandatory"
-        or artifact["maximum_sensitivity"]
-        not in {
-            "low",
-            "medium",
-            "high",
-            "restricted",
-        }
-    ):
-        raise RuntimeError("strict_containment_response_invalid")
-    for key in (
-        "allowed_content_classes",
-        "allowed_domains",
-        "surface_content_capabilities",
-        "reason_codes",
-    ):
-        value = artifact[key]
-        if (
-            not isinstance(value, list)
-            or len(value) > 16
-            or any(not _bounded_runtime_identifier(item) for item in value)
-        ):
-            raise RuntimeError("strict_containment_response_invalid")
-    classes = {"document", "code", "image", "screenshot", "audio", "video", "other"}
-    if any(
-        item not in classes
-        for key in ("allowed_content_classes", "surface_content_capabilities")
-        for item in artifact[key]
-    ):
-        raise RuntimeError("strict_containment_response_invalid")
-    return result
-
-
-def validate_strict_world_state_response(response, *, scope):
-    """Check CR's projection, not a second persona/domain authorization policy.
-
-    CR binds the request to committed turn authority and revalidates it before
-    publication. Its response echoes only the selection reference and persona.
-    Concrete domains below are wire vocabulary, never grants from containment.
-    """
-    invalid = "strict_world_state_response_invalid"
-
-    def require(condition):
-        if not condition:
-            raise RuntimeError(invalid)
-
-    domains = {
-        "active_task", "active_project", "active_repository", "active_artifact",
-        "active_tool_session", "active_external_system", "active_travel_window",
-        "active_device_context", "active_health_observation", "pending_action", "runtime_surface",
-    }
-    freshness = {"fresh", "aging", "stale", "unknown", "expired", "conflicted", "superseded"}
-    require(isinstance(response, dict) and set(response) == {
-        "included_claims", "excluded_claim_summaries", "prompt_content", "trace",
-        "selection_contract", "persona_selection_ref",
-    })
-    require(response["selection_contract"] == "strict_turn"
-            and response["persona_selection_ref"] == scope["persona_selection_ref"])
-    trace = response["trace"]
-    require(isinstance(trace, dict) and set(trace) == {
-        "active_persona_id", "allowed_domains", "included_claim_count", "excluded_claim_count",
-        "stale_count", "aging_count", "expired_count", "conflicted_count", "confirmation_required",
-    })
-    require(trace["active_persona_id"] == scope["active_persona_id"])
-    allowed = trace["allowed_domains"]
-    require(isinstance(allowed, list) and len(allowed) <= 16
-            and all(isinstance(d, str) and d in domains for d in allowed)
-            and len(allowed) == len(set(allowed)))
-    require(not scope.get("requested_domains") or set(allowed) <= set(scope["requested_domains"]))
-    included, excluded = response["included_claims"], response["excluded_claim_summaries"]
-    require(isinstance(included, list) and isinstance(excluded, list)
-            and len(included) <= 128 and len(excluded) <= 256)
-    seen, lines = set(), []
-    for claims, selected in ((included, True), (excluded, False)):
-        for claim in claims:
-            require(isinstance(claim, dict))
-            for key, bound in (("world_state_claim_id", 120), ("entity_id", 120),
-                               ("domain", 64), ("attribute", 64)):
-                require(_bounded_runtime_identifier(claim.get(key)) and len(claim[key]) <= bound)
-            require(claim["world_state_claim_id"] not in seen)
-            seen.add(claim["world_state_claim_id"])
-            require(claim.get("freshness_state") in freshness
-                    and claim.get("effective_freshness_state") in freshness
-                    and claim.get("sensitivity") in {"low", "medium", "high", "restricted"})
-            conflicts = claim.get("conflict_claim_ids")
-            require(isinstance(conflicts, list) and len(conflicts) <= 16
-                    and all(_bounded_runtime_identifier(item) for item in conflicts)
-                    and len(set(conflicts)) == len(conflicts))
-            superseded = claim.get("superseded_by_claim_id")
-            require(superseded is None or _bounded_runtime_identifier(superseded))
-            if not selected:
-                require(_bounded_runtime_identifier(claim.get("reason")))
-                continue
-            require(claim.get("owner_id") == scope["owner_id"] and claim["domain"] in allowed
-                    and not conflicts and superseded is None
-                    and claim["freshness_state"] not in {"expired", "conflicted", "superseded"}
-                    and claim["effective_freshness_state"] in {"fresh", "aging", "stale", "unknown"}
-                    )
-            require(_bounded_runtime_identifier(claim.get("value_digest"))
-                    and _bounded_runtime_identifier(claim.get("entity_type"))
-                    and isinstance(claim.get("source_ref"), str)
-                    and 0 < len(claim["source_ref"]) <= 240
-                    and type(claim.get("confidence")) in {float, int}
-                    and math.isfinite(claim["confidence"]) and 0 <= claim["confidence"] <= 1)
-            require(len(claim["entity_type"]) <= 80 and claim.get("source_type") in {
-                "user_report", "tool_output", "integration_event", "sensor_update",
-                "repository_inspection", "calendar_event", "automation_workflow",
-                "model_inference", "artifact_metadata", "runtime_update",
-            } and claim.get("state_authority") in {
-                "observed_user_report", "verified_tool_output", "trusted_integration_event",
-                "derived_from_multiple_sources", "model_inferred", "unverified_assumption",
-            })
-            labels = claim.get("scope_labels")
-            require(isinstance(labels, list) and len(labels) <= 12
-                    and all(_bounded_runtime_identifier(label) and len(label) <= 64
-                            for label in labels))
-            require(type(claim.get("value_redacted")) is bool
-                    and claim["value_redacted"] == (claim["sensitivity"] in {"high", "restricted"})
-                    and "value_json" in claim
-                    and (not claim["value_redacted"] or claim["value_json"] is None))
-            require(claim.get("confirmation_policy") in {
-                "none", "confirm_before_action", "confirm_before_high_impact_action",
-                "reverify_before_use",
-            })
-            for key in ("observed_at", "created_at", "updated_at",
-                        "last_verified_at", "expires_at"):
-                value = claim.get(key)
-                require((value is None and key in {"last_verified_at", "expires_at"})
-                        or (isinstance(value, str) and len(value) <= 64))
-                if value is not None:
-                    try:
-                        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                    except ValueError as exc:
-                        raise RuntimeError(invalid) from exc
-                    require(parsed.tzinfo is not None)
-                    if key == "expires_at":
-                        require(parsed > datetime.now(parsed.tzinfo))
-            suffix = claim["effective_freshness_state"]
-            if suffix in {"aging", "stale"}:
-                suffix += f"; last_known; confirmation_policy={claim['confirmation_policy']}"
-            try:
-                value = "[REDACTED]" if claim["value_redacted"] else json.dumps(
-                    claim["value_json"], sort_keys=True, allow_nan=False,
-                )
-            except (ValueError, TypeError) as exc:
-                raise RuntimeError(invalid) from exc
-            require(len(value) <= 16000)
-            lines.append(f"- {claim['domain']}/{claim['attribute']}: {value} ({suffix})")
-    expected = "World state:\n" + "\n".join(lines) if lines else None
-    require(response["prompt_content"] == expected and (expected is None or len(expected) <= 32000))
-    counts = {
-        "included_claim_count": len(included), "excluded_claim_count": len(excluded),
-        **{f"{state}_count": sum(c["effective_freshness_state"] == state for c in claims)
-           for state, claims in (("stale", included), ("aging", included),
-                                 ("expired", excluded), ("conflicted", excluded))},
-    }
-    require(all(type(trace[key]) is int and trace[key] == value for key, value in counts.items()))
-    require(type(trace["confirmation_required"]) is bool and trace["confirmation_required"] == any(
-        claim["confirmation_policy"] != "none" for claim in included
-    ))
-    return response
-
-
-def validate_strict_relationship_response(response, *, scope):
-    """Validate the published consumer envelope, not a second relationship policy.
-
-    CR does not echo request/session/turn/revision in this response. Those are
-    bound by the strict request to committed CR selection/containment evidence.
-    """
-    invalid = "strict_relationship_response_invalid"
-    if not isinstance(response, dict) or set(response) != {
-        "selected_entities", "selected_relationships", "excluded_relationship_summaries",
-        "prompt_content", "trace", "retrieval_scope_projection", "selection_contract",
-        "persona_selection_ref",
-    }:
-        raise RuntimeError(invalid)
-    if (response["selection_contract"] != "strict_turn"
-            or response["persona_selection_ref"] != scope["persona_selection_ref"]):
-        raise RuntimeError("strict_persona_context_mismatch")
-    ref = response["persona_selection_ref"]
-    if (not isinstance(ref, str) or len(ref) != 37 or not ref.startswith("psel_")
-            or any(ch not in "0123456789abcdef" for ch in ref[5:])):
-        raise RuntimeError(invalid)
-    trace, projection = response["trace"], response["retrieval_scope_projection"]
-    if not isinstance(trace, dict) or set(trace) != {
-        "relationship_edges_used", "relationship_edges_excluded", "relationship_exclusion_reasons",
-        "relationship_context_overlay_applied", "relationship_conflicts",
-        "relationship_confirmation_required", "selected_relationship_count",
-        "excluded_relationship_count", "active_persona_id", "allowed_relationship_scopes",
-    }:
-        raise RuntimeError(invalid)
-    if (not _bounded_runtime_identifier(trace["active_persona_id"])
-            or (scope.get("active_persona_id") is not None
-                and trace["active_persona_id"] != scope["active_persona_id"])):
-        raise RuntimeError("strict_persona_context_mismatch")
-
-    def refs(value, limit=64):
-        if (not isinstance(value, list) or len(value) > limit
-                or any(not _bounded_runtime_identifier(item) for item in value)
-                or len(value) != len(set(value))):
-            raise RuntimeError(invalid)
-        return set(value)
-
-    used = refs(trace["relationship_edges_used"])
-    excluded = refs(trace["relationship_edges_excluded"])
-    refs(trace["relationship_conflicts"])
-    allowed = refs(trace["allowed_relationship_scopes"], 16)
-    reasons = trace["relationship_exclusion_reasons"]
-    if (not isinstance(reasons, dict) or any(
-        not _bounded_runtime_identifier(k) or not _bounded_runtime_identifier(v)
-        for k, v in reasons.items()
-    )):
-        raise RuntimeError(invalid)
-    prompt = response["prompt_content"]
-    if prompt is not None and not isinstance(prompt, str):
-        raise RuntimeError(invalid)
-    if (type(trace["relationship_confirmation_required"]) is not bool
-            or type(trace["relationship_context_overlay_applied"]) is not bool
-            or trace["relationship_context_overlay_applied"] != bool(prompt)):
-        raise RuntimeError(invalid)
-    relationships = response["selected_relationships"]
-    entities = response["selected_entities"]
-    omitted = response["excluded_relationship_summaries"]
-    if any(not isinstance(items, list) for items in (relationships, entities, omitted)):
-        raise RuntimeError(invalid)
-    for count, items in (("selected_relationship_count", relationships),
-                         ("excluded_relationship_count", omitted)):
-        if type(trace[count]) is not int or trace[count] != len(items):
-            raise RuntimeError(invalid)
-    selected_ids, selected_entities, selected_scopes = set(), set(), set()
-    by_id = {}
-    for edge in relationships:
-        if not isinstance(edge, dict) or edge.get("owner_id") != scope["owner_id"]:
-            raise RuntimeError(invalid)
-        for key in (
-            "relationship_id", "subject_entity_id", "object_entity_id", "relationship_scope",
-        ):
-            if not _bounded_runtime_identifier(edge.get(key)):
-                raise RuntimeError(invalid)
-        if (edge["relationship_id"] in selected_ids or edge["relationship_scope"] not in allowed
-                or not _bounded_runtime_identifier(edge.get("relationship_type"))
-                or not _bounded_runtime_identifier(edge.get("status"))
-                or not _bounded_runtime_identifier(edge.get("mentionability"))
-                or type(edge.get("confidence")) not in {float, int}
-                or not math.isfinite(edge["confidence"])):
-            raise RuntimeError(invalid)
-        selected_ids.add(edge["relationship_id"])
-        by_id[edge["relationship_id"]] = edge
-        selected_entities.update((edge["subject_entity_id"], edge["object_entity_id"]))
-        selected_scopes.add(edge["relationship_scope"])
-    if selected_ids != used or used & excluded:
-        raise RuntimeError(invalid)
-    entity_ids = []
-    for entity in entities:
-        if not isinstance(entity, dict) or entity.get("owner_id") != scope["owner_id"]:
-            raise RuntimeError(invalid)
-        entity_ids.append(entity.get("entity_id"))
-    if not refs(entity_ids, 128) <= selected_entities:
-        raise RuntimeError(invalid)
-    excluded_ids = []
-    for edge in omitted:
-        if not isinstance(edge, dict):
-            raise RuntimeError(invalid)
-        excluded_ids.append(edge.get("relationship_id"))
-    if refs(excluded_ids) != excluded:
-        raise RuntimeError(invalid)
-    if not isinstance(projection, dict) or set(projection) != {
-        "applied", "relationship_ids", "entity_ids", "relationship_scopes", "reason_codes",
-    } or type(projection["applied"]) is not bool:
-        raise RuntimeError(invalid)
-    ids = refs(projection["relationship_ids"])
-    entity_refs = refs(projection["entity_ids"])
-    scopes = refs(projection["relationship_scopes"], 16)
-    refs(projection["reason_codes"], 8)
-    if (not ids <= used or not entity_refs <= selected_entities or not scopes <= selected_scopes
-            or (scope.get("requested_scopes")
-                and not selected_scopes <= set(scope["requested_scopes"]))
-            or (projection["applied"] and (not ids or not entity_refs or not scopes))
-            or (not projection["applied"] and (ids or entity_refs or scopes))
-            or (not relationships and prompt)):
-        raise RuntimeError(invalid)
-    projected = [by_id[key] for key in ids]
-    if entity_refs != {edge[key] for edge in projected
-                       for key in ("subject_entity_id", "object_entity_id")} or (
-        scopes != {edge["relationship_scope"] for edge in projected}
-    ):
-        raise RuntimeError(invalid)
-    return response
-
-
-def validate_strict_capability_response(response, *, scope, selection=None, discovery=False):
-    if (
-        not isinstance(response, dict)
-        or set(response)
-        != {
-            "request_id",
-            "owner_id",
-            "conversation_id",
-            "surface",
-            "active_persona_id",
-            "result",
-            "selection_contract",
-            "persona_selection_ref",
-        }
-        or response.get("selection_contract") != "strict_turn"
-    ):
-        raise RuntimeError("strict_capability_response_invalid")
-    if any(
-        response.get(key) != scope[key]
-        for key in (
-            "request_id",
-            "owner_id",
-            "conversation_id",
-            "surface",
-            "active_persona_id",
-            "persona_selection_ref",
-        )
-    ):
-        raise RuntimeError("strict_persona_context_mismatch")
-    result = response["result"]
-    if not isinstance(result, dict) or result.get("action_taken") is not False:
-        raise RuntimeError("strict_capability_response_invalid")
-    if discovery:
-        if set(result) != {
-            "registry_available",
-            "action_taken",
-            "allowed_examples",
-            "blocked_examples",
-        }:
-            raise RuntimeError("strict_capability_response_invalid")
-        if (
-            result["registry_available"] is False
-            and result["allowed_examples"] == []
-            and result["blocked_examples"] == []
-        ):
-            raise RuntimeError("strict_capability_registry_unavailable")
-        if result["registry_available"] is not True or result["blocked_examples"] != []:
-            raise RuntimeError("strict_capability_response_invalid")
-        examples = result["allowed_examples"]
-        if not isinstance(examples, list) or len(examples) > 16:
-            raise RuntimeError("strict_capability_response_invalid")
-    else:
-        if set(result) != {"capability_matched", "action_taken", "reason_codes", "capability"}:
-            raise RuntimeError("strict_capability_response_invalid")
-        if type(result["capability_matched"]) is not bool:
-            raise RuntimeError("strict_capability_response_invalid")
-        reasons = result["reason_codes"]
-        if (
-            reasons == ["registry_unavailable"]
-            and result["capability_matched"] is False
-            and result["capability"] is None
-        ):
-            raise RuntimeError("strict_capability_registry_unavailable")
-        expected = (
-            {"matched"}
-            if result["capability_matched"]
-            else {
-                "no_registered_capability",
-                "surface_not_allowed",
-                "persona_not_allowed",
-                "raw_capability_name_ignored",
-            }
-        )
-        if (
-            not isinstance(reasons, list)
-            or len(reasons) != 1
-            or type(reasons[0]) is not str
-            or reasons[0] not in expected
-        ):
-            raise RuntimeError("strict_capability_response_invalid")
-        examples = [result["capability"]] if result["capability_matched"] else []
-        if not result["capability_matched"] and result["capability"] is not None:
-            raise RuntimeError("strict_capability_response_invalid")
-    ids = []
-    for example in examples:
-        common = {"capability_id", "display_name", "description", "operation_kind", "risk_level"}
-        extra = (
-            {"reason_codes"}
-            if discovery
-            else {
-                "domain",
-                "requires_confirmation",
-                "allowed_surfaces",
-                "allowed_personas",
-                "reversible",
-                "dry_run_supported",
-                "verification_supported",
-                "audit_required",
-            }
-        )
-        if not isinstance(example, dict) or set(example) != common | extra:
-            raise RuntimeError("strict_capability_response_invalid")
-        if (
-            any(
-                not _bounded_runtime_identifier(example[key])
-                for key in (
-                    "capability_id",
-                    "display_name",
-                    "operation_kind",
-                    "risk_level",
-                )
-            )
-            or not isinstance(example["description"], str)
-            or len(example["description"]) > 300
-        ):
-            raise RuntimeError("strict_capability_response_invalid")
-        if example["operation_kind"] not in {
-            "read_only",
-            "draft_or_prepare",
-            "state_change",
-            "restart",
-            "notification",
-            "blocked_external_action",
-        }:
-            raise RuntimeError("strict_capability_response_invalid")
-        if discovery:
-            if example["reason_codes"] != ["matched"]:
-                raise RuntimeError("strict_capability_response_invalid")
-        else:
-            if not _bounded_runtime_identifier(example["domain"]):
-                raise RuntimeError("strict_capability_response_invalid")
-            if any(
-                type(example[key]) is not bool
-                for key in (
-                    "requires_confirmation",
-                    "reversible",
-                    "dry_run_supported",
-                    "verification_supported",
-                    "audit_required",
-                )
-            ):
-                raise RuntimeError("strict_capability_response_invalid")
-            for key in ("allowed_surfaces", "allowed_personas"):
-                if (
-                    not isinstance(example[key], list)
-                    or len(example[key]) > 16
-                    or any(not _bounded_runtime_identifier(item) for item in example[key])
-                ):
-                    raise RuntimeError("strict_capability_response_invalid")
-            surface = (
-                "unknown"
-                if selection is not None
-                and selection["selection_source"] == "conservative_fallback"
-                else scope["surface"]
-            )
-            if scope["active_persona_id"] not in example["allowed_personas"] or (
-                surface not in example["allowed_surfaces"]
-            ):
-                raise RuntimeError("strict_capability_response_invalid")
-        ids.append(example["capability_id"])
-    if len(ids) != len(set(ids)):
-        raise RuntimeError("strict_capability_response_invalid")
-    return result
-
-
-def _strict_persona_request_fields(
-    mode,
-    *,
-    runtime_session_id,
-    runtime_turn_id,
-    persona_selection_ref=None,
-    expected_thread_revision=None,
-    selection_required=False,
-):
-    if mode == "legacy":
-        if persona_selection_ref is not None:
-            raise ValueError("strict_persona_mode_required")
-        return {}
-    if (
-        mode != "strict"
-        or not _bounded_runtime_identifier(runtime_session_id)
-        or not _bounded_runtime_identifier(runtime_turn_id)
-        or (selection_required and not _bounded_runtime_identifier(persona_selection_ref))
-        or (
-            expected_thread_revision is not None
-            and (type(expected_thread_revision) is not int or expected_thread_revision < 0)
-        )
-    ):
-        raise ValueError("strict_persona_binding_required")
-    result = {
-        "persona_selection_mode": "strict",
-        "runtime_session_id": runtime_session_id,
-        "runtime_turn_id": runtime_turn_id,
-    }
-    if persona_selection_ref is not None:
-        result["persona_selection_ref"] = persona_selection_ref
-    if expected_thread_revision is not None:
-        result["expected_thread_revision"] = expected_thread_revision
-    return result
-
-
 def validate_pause_completion_response(
     response: Any, *, request_id: str, runtime_session_id: str, runtime_turn_id: str,
     owner_id: str | None = None, conversation_id: str | None = None,
@@ -3666,8 +2936,6 @@ class RuntimeClient:
         conversation_id: str,
         surface: str,
         runtime_session_id: str | None = None,
-        persona_selection_mode: str = "legacy", runtime_turn_id: str | None = None,
-        expected_thread_revision: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "request_id": request_id,
@@ -3677,13 +2945,7 @@ class RuntimeClient:
         }
         if runtime_session_id is not None:
             payload["runtime_session_id"] = runtime_session_id
-        payload.update(_strict_persona_request_fields(
-            persona_selection_mode, runtime_session_id=runtime_session_id,
-            runtime_turn_id=runtime_turn_id, expected_thread_revision=expected_thread_revision,
-        ))
         response = await self._post("/v1/runtime/identity/resolve", json=payload)
-        if persona_selection_mode == "strict":
-            validate_strict_identity_response(response, scope=payload)
         return response
 
     async def world_state_resolve(
@@ -3696,10 +2958,6 @@ class RuntimeClient:
         runtime_session_id: str | None = None,
         active_persona_id: str | None = None,
         requested_domains: list[str] | None = None,
-        persona_selection_mode: str = "legacy",
-        persona_selection_ref: str | None = None,
-        runtime_turn_id: str | None = None,
-        expected_thread_revision: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "request_id": request_id,
@@ -3713,27 +2971,7 @@ class RuntimeClient:
             payload["active_persona_id"] = active_persona_id
         if requested_domains:
             payload["requested_domains"] = requested_domains
-        payload.update(_strict_persona_request_fields(
-            persona_selection_mode, runtime_session_id=runtime_session_id,
-            runtime_turn_id=runtime_turn_id, persona_selection_ref=persona_selection_ref,
-            expected_thread_revision=expected_thread_revision, selection_required=True,
-        ))
-        if persona_selection_mode == "strict":
-            if (any(not _bounded_runtime_identifier(payload.get(key)) for key in (
-                "request_id", "owner_id", "conversation_id", "surface", "active_persona_id",
-            )) or len(surface) > 64 or not isinstance(persona_selection_ref, str)
-                    or len(persona_selection_ref) != 37
-                    or not persona_selection_ref.startswith("psel_")
-                    or any(c not in "0123456789abcdef" for c in persona_selection_ref[5:])):
-                raise ValueError("strict_persona_binding_required")
-            if requested_domains is not None and (
-                not isinstance(requested_domains, list) or len(requested_domains) > 12
-                or any(not _bounded_runtime_identifier(d) or len(d) > 64 for d in requested_domains)
-            ):
-                raise ValueError("strict_world_state_domains_invalid")
         response = await self._post("/v1/world-state/resolve", json=payload)
-        if persona_selection_mode == "strict":
-            validate_strict_world_state_response(response, scope=payload)
         return response
 
     async def world_state_claim_verify(
@@ -3799,8 +3037,6 @@ class RuntimeClient:
         requested_scopes: list[str] | None = None,
         entity_ids: list[str] | None = None,
         relationship_types: list[str] | None = None,
-        persona_selection_mode: str = "legacy", persona_selection_ref: str | None = None,
-        runtime_turn_id: str | None = None, expected_thread_revision: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "request_id": request_id,
@@ -3818,14 +3054,7 @@ class RuntimeClient:
             payload["entity_ids"] = entity_ids
         if relationship_types:
             payload["relationship_types"] = relationship_types
-        payload.update(_strict_persona_request_fields(
-            persona_selection_mode, runtime_session_id=runtime_session_id,
-            runtime_turn_id=runtime_turn_id, persona_selection_ref=persona_selection_ref,
-            expected_thread_revision=expected_thread_revision, selection_required=True,
-        ))
         response = await self._post("/v1/relationships/select", json=payload)
-        if persona_selection_mode == "strict":
-            validate_strict_relationship_response(response, scope=payload)
         return response
 
     async def authorize_capability_exposure_batch(
@@ -3900,21 +3129,11 @@ class RuntimeClient:
         surface: str,
         active_persona_id: str,
         current_user_text: str,
-        persona_selection_mode: str = "legacy", persona_selection_ref: str | None = None,
-        runtime_session_id: str | None = None, runtime_turn_id: str | None = None,
-        expected_thread_revision: int | None = None,
     ) -> dict[str, Any]:
         payload = {"request_id": request_id, "owner_id": owner_id,
                    "conversation_id": conversation_id, "surface": surface,
                    "active_persona_id": active_persona_id, "current_user_text": current_user_text}
-        payload.update(_strict_persona_request_fields(
-            persona_selection_mode, runtime_session_id=runtime_session_id,
-            runtime_turn_id=runtime_turn_id, persona_selection_ref=persona_selection_ref,
-            expected_thread_revision=expected_thread_revision, selection_required=True,
-        ))
         response = await self._post("/v1/capabilities/match", json=payload)
-        if persona_selection_mode == "strict":
-            validate_strict_capability_response(response, scope=payload, discovery=False)
         return response
 
     async def discover_capabilities(
@@ -3925,21 +3144,11 @@ class RuntimeClient:
         conversation_id: str,
         surface: str,
         active_persona_id: str,
-        persona_selection_mode: str = "legacy", persona_selection_ref: str | None = None,
-        runtime_session_id: str | None = None, runtime_turn_id: str | None = None,
-        expected_thread_revision: int | None = None,
     ) -> dict[str, Any]:
         payload = {"request_id": request_id, "owner_id": owner_id,
                    "conversation_id": conversation_id, "surface": surface,
                    "active_persona_id": active_persona_id}
-        payload.update(_strict_persona_request_fields(
-            persona_selection_mode, runtime_session_id=runtime_session_id,
-            runtime_turn_id=runtime_turn_id, persona_selection_ref=persona_selection_ref,
-            expected_thread_revision=expected_thread_revision, selection_required=True,
-        ))
         response = await self._post("/v1/capabilities/discover", json=payload)
-        if persona_selection_mode == "strict":
-            validate_strict_capability_response(response, scope=payload, discovery=True)
         return response
 
     async def action_authority(
@@ -4271,8 +3480,6 @@ class RuntimeClient:
         current_user_text: str | None = None,
         recent_messages: list[dict[str, Any]] | None = None,
         surface_metadata_json: dict[str, Any] | None = None,
-        persona_selection_mode: str = "legacy", persona_selection_ref: str | None = None,
-        expected_thread_revision: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "request_id": request_id,
@@ -4298,19 +3505,7 @@ class RuntimeClient:
             payload["recent_messages"] = recent_messages
         if surface_metadata_json is not None:
             payload["surface_metadata_json"] = surface_metadata_json
-        payload.update(_strict_persona_request_fields(
-            persona_selection_mode, runtime_session_id=runtime_session_id,
-            runtime_turn_id=runtime_turn_id, persona_selection_ref=persona_selection_ref,
-            expected_thread_revision=expected_thread_revision, selection_required=True,
-        ))
         response = await self._post("/v1/runtime/persona-containment/evaluate", json=payload)
-        if persona_selection_mode == "strict":
-            decision = validate_strict_persona_selection(response, scope=payload)
-            if (decision["selection_ref"] != persona_selection_ref
-                    or (active_persona_id is not None
-                        and decision["active_persona_id"] != active_persona_id)):
-                raise RuntimeError("strict_persona_context_mismatch")
-            validate_strict_containment_response(response, scope=payload)
         return response
 
     async def evaluate_restraint(

@@ -108,6 +108,29 @@ strict over-horizon retirement, durable activity compare-and-set, close-result
 reconciliation, persistent reservation cancellation and finalization rules,
 the authoritative `non_current` disposition, and bounded create-new cleanup.
 
+## Ordinary persona paths after strict-mode retirement (#318)
+
+The optional strict capability-information, relationship-retrieval and world-state
+modes have been removed, including their configuration and dedicated smoke modes.
+Ordinary identity, containment, relationship and world-state requests retain their
+existing payloads. Independent persona containment, batch exposure contracts,
+claim requirements and action authorization remain supported.
+
+The orchestration suite holds governance, containment, relationship, identity and
+world-state decisions open individually, then releases or cancels the request.
+It checks that pending decisions cannot start provider/action processing and that
+cancellation publishes no assistant response or false completion. Ordinary history
+responses skip unnecessary identity and world-state reads. Non-executing turns,
+explicit pause, confirmation and persistence retain their separate coverage.
+
+`WORLD_STATE_READ_ONLY=1 make composed-smoke` checks an allowed Dev read and a
+denied Web read with zero execution, including exact request/session/persona
+binding, service-log reconciliation and canonical persistence. The same scenario
+runs from both aggregate/all evidence smoke and full smoke. The retired strict
+reader case is removed; the denied case is still denied. Simulated confirmation
+coverage still exercises pending, accepted, rejected, replayed and mismatched
+confirmations through the existing authorization path.
+
 ## Cognitive Runtime transport checks
 
 Run the focused lifecycle and transport suite with:
