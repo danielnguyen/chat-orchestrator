@@ -6864,10 +6864,10 @@ PYFIXTURE
       [ "$(psql_exec -At -c "SELECT count(*) FROM messages WHERE owner_id='$owner' AND conversation_id='$conversation' AND client_id='$client' AND role='user' AND metadata->>'surface'='web' AND id IN ('$prior_input','$(jq -er .latest_turn.input_message_id <<<"$diagnostics")');")" = 2 ]
       jq -e '.action_events==0 and .confirmations==0' <<<"$(runtime_continuation_effect_counts "$owner" "$request")" >/dev/null
       jq -e '.calls|all(.kind|IN("chat","embedding","semantic_interpreter"))' <<<"$calls" >/dev/null
-      # Ordinary read exposure is permitted; this continuation must execute no tool.
+      # Ordinary reads and the local save proposal may be offered; execute no tool.
       jq -e '[.calls[]|select(.kind=="chat")]|all(
         .tool_count==(.tool_names|length)
-        and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
+        and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications","save_confirmed_fact"])|length)==0
       )' <<<"$calls" >/dev/null || {
         echo "Voice continuation expandable: unexpected provider tool exposure" >&2
         exit 1
