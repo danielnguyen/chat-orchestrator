@@ -40,11 +40,6 @@ from clients.runtime import (
     validate_prior_assistant_message,
     validate_prior_response_continuation,
     validate_return_snapshot,
-    validate_strict_capability_response,
-    validate_strict_containment_response,
-    validate_strict_identity_response,
-    validate_strict_relationship_response,
-    validate_strict_world_state_response,
     validate_timing_request,
     validate_timing_response,
 )
@@ -74,7 +69,6 @@ from services.capabilities import (
     ordinary_read_log,
     parse_pending_action_confirmation,
     parse_provider_capability_request,
-    production_capability_registry,
     project_public_search,
     provider_text,
     public_search_attribution,
@@ -3251,7 +3245,6 @@ async def _resolve_capability_registry_context(
     current_user_text: str,
     interaction_governance_trace: dict[str, Any] | None = None,
     timing_barrier: Callable[[], Awaitable[bool]] | None = None,
-    world_state_authority_claims: list[dict[str, str]] | None = None,
 ) -> tuple[list[dict[str, str]], dict[str, Any]]:
     if not enabled:
         return [], _capability_registry_disabled_trace()
@@ -3342,15 +3335,6 @@ async def _resolve_capability_registry_context(
                 "capability": capability,
                 "reason_codes": reason_codes,
             }
-            if matched is True and capability and world_state_authority_claims is not None:
-                reason = _strict_world_state_capability_reason(
-                    capability_by_id(capability["capability_id"]), world_state_authority_claims,
-                )
-                if reason is not None:
-                    trace.update(status="blocked", reason=reason, context_included=False)
-                    trace["match"].update(matched=False, capability=None,
-                                          matched_capability_id=None, reason_codes=[reason])
-                    return [], trace
             if matched is True and capability:
                 trace["decision_provenance"] = _action_policy_decision_provenance(
                     interaction_governance_trace,
@@ -6143,7 +6127,6 @@ async def _resolve_world_state(
     surface: str,
     runtime_session_id: str | None,
     active_persona_id: str | None,
-    strict_scope: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     if runtime is None:
         return None, {
@@ -6161,20 +6144,12 @@ async def _resolve_world_state(
             surface=surface,
             runtime_session_id=runtime_session_id,
             active_persona_id=active_persona_id,
-            **({key: strict_scope[key] for key in (
-                "persona_selection_mode", "persona_selection_ref", "runtime_turn_id",
-                "expected_thread_revision",
-            )} if strict_scope is not None else {}),
         )
-        if strict_scope is not None:
-            validate_strict_world_state_response(response, scope=strict_scope)
     except Exception as e:
         return None, {
             "attempted": True,
-            "status": "omitted" if strict_scope is not None else "failed",
+            "status": "failed",
             "included": False,
-            **({"mode": "strict", "authority_status": "unverified",
-                "outcome": "omitted_optional_context"} if strict_scope is not None else {}),
             "error_type": type(e).__name__,
             "omission_reason": "world_state_unavailable",
         }
@@ -6207,11 +6182,6 @@ async def _resolve_world_state(
         }
     base_trace = {
         "attempted": True,
-        **({"mode": "strict", "authority_status": "validated",
-            "selection_contract": "strict_turn",
-            "persona_selection_ref": response["persona_selection_ref"],
-            "outcome": "validated" if included_claims else "valid_empty"}
-           if strict_scope is not None else {}),
         "active_persona_id": trace.get("active_persona_id"),
         "allowed_domains": trace.get("allowed_domains", []),
         "included_claim_count": trace.get("included_claim_count", 0),
@@ -6222,7 +6192,7 @@ async def _resolve_world_state(
         "conflicted_count": trace.get("conflicted_count", 0),
         "confirmation_required": bool(trace.get("confirmation_required", False)),
         "world_state_claim_refs": _bounded_world_state_claims(
-            included_claims, exact=strict_scope is not None,
+            included_claims,
         ),
     }
     if not isinstance(prompt_content, str) or not prompt_content:
@@ -6251,7 +6221,7 @@ async def _resolve_world_state(
     }
 
 
-def _bounded_world_state_claims(claims: Any, *, exact: bool = False) -> list[dict[str, str]]:
+def _bounded_world_state_claims(claims: Any) -> list[dict[str, str]]:
     if not isinstance(claims, list):
         return []
     refs: list[dict[str, str]] = []
@@ -6263,16 +6233,6 @@ def _bounded_world_state_claims(claims: Any, *, exact: bool = False) -> list[dic
             or claim.get("superseded_by_claim_id") is not None
             or bool(claim.get("conflict_claim_ids"))
         ):
-            continue
-        if exact:
-            # Strict producer identifiers must never become different registry keys.
-            material = {key: claim.get(source) for key, source in (
-                ("domain", "domain"), ("entity_id", "entity_id"), ("attribute", "attribute"),
-                ("claim_id", "world_state_claim_id"), ("value_digest", "value_digest"),
-            )}
-            if all(isinstance(value, str) and 0 < len(value) <= 120
-                   for value in material.values()):
-                refs.append(material)
             continue
         domain = _sanitize_trace_string(claim.get("domain"), max_length=120)
         entity_id = _sanitize_trace_string(claim.get("entity_id"), max_length=120)
@@ -6298,22 +6258,6 @@ def _bounded_world_state_claims(claims: Any, *, exact: bool = False) -> list[dic
         )
     unique = {item["claim_id"]: item for item in refs}
     return [unique[claim_id] for claim_id in sorted(unique)[:16]]
-
-
-def _strict_world_state_capability_reason(entry, claims):
-    if entry is None:
-        return "capability_requirements_unavailable"
-    # The executable reader uses legacy authority; migrating it is separate.
-    if entry.executor_binding == "cr_world_state_read":
-        return "strict_world_state_context_only"
-    requirements = entry.authorization_requirements.get("world_state_requirements", [])
-    if not isinstance(requirements, list) or any(not isinstance(r, dict) for r in requirements):
-        return "world_state_requirements_unavailable"
-    for requirement in requirements:
-        if not any(all(not requirement.get(key) or claim.get(key) == requirement[key]
-                       for key in ("domain", "entity_id", "attribute")) for claim in claims):
-            return "validated_world_state_required"
-    return None
 
 
 def _select_capability_claim_refs(
@@ -6355,7 +6299,6 @@ async def _resolve_relationship_context(
     surface: str,
     runtime_session_id: str | None,
     active_persona_id: str | None,
-    strict_scope: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     if runtime is None:
         return None, {
@@ -6373,10 +6316,6 @@ async def _resolve_relationship_context(
             surface=surface,
             runtime_session_id=runtime_session_id,
             active_persona_id=active_persona_id,
-            **({key: strict_scope[key] for key in (
-                "persona_selection_mode", "persona_selection_ref", "runtime_turn_id",
-                "expected_thread_revision",
-            )} if strict_scope is not None else {}),
         )
     except Exception as e:
         return None, {
@@ -6394,8 +6333,6 @@ async def _resolve_relationship_context(
             "error_type": type(response).__name__,
             "omission_reason": "malformed_relationship_context_response",
         }
-    if strict_scope is not None:
-        validate_strict_relationship_response(response, scope=strict_scope)
     trace = response.get("trace")
     selected_relationships = response.get("selected_relationships")
     prompt_content = response.get("prompt_content")
@@ -6410,9 +6347,6 @@ async def _resolve_relationship_context(
         }
     base_trace = {
         "attempted": True,
-        **({"selection_contract": "strict_turn",
-            "persona_selection_ref": strict_scope["persona_selection_ref"]}
-           if strict_scope is not None else {}),
         "selected_relationship_count": trace.get("selected_relationship_count", 0),
         "excluded_relationship_count": trace.get("excluded_relationship_count", 0),
         "relationship_edges_used": trace.get("relationship_edges_used", []),
@@ -6471,7 +6405,6 @@ async def _resolve_mandatory_retrieval_policy(
     surface: str,
     runtime_session_id: str | None,
     persona_containment: dict[str, Any] | None,
-    strict_scope: dict[str, Any] | None = None,
 ) -> MandatoryRetrievalPolicy:
     base_policy, validation_trace = _validate_persona_containment_policy(persona_containment)
     if base_policy is None:
@@ -6499,7 +6432,6 @@ async def _resolve_mandatory_retrieval_policy(
         surface=surface,
         runtime_session_id=runtime_session_id,
         active_persona_id=persona_containment.get("active_persona_id"),
-        **({"strict_scope": strict_scope} if strict_scope is not None else {}),
     )
     projection_raw = relationship_trace.get("retrieval_scope_projection_raw")
     if projection_raw is None and isinstance(relationship_trace, dict):
@@ -6707,7 +6639,6 @@ async def _resolve_interaction_governance(
     current_user_text: str,
     recent_messages: list[dict[str, str]],
     surface_metadata_json: dict[str, Any] | None,
-    strict_turn_binding: bool = False,
     observe_turn_binding: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     if not enabled:
@@ -6766,22 +6697,6 @@ async def _resolve_interaction_governance(
             "error_type": "malformed_interaction_governance_payload",
             "omission_reason": "malformed_interaction_governance_response",
         }
-
-    if strict_turn_binding and (
-        any(response.get(key) != value for key, value in {
-            "request_id": request_id, "owner_id": owner_id, "conversation_id": conversation_id,
-            "surface": surface, "runtime_session_id": runtime_session_id,
-            "runtime_turn_id": runtime_turn_id,
-        }.items())
-        or result.get("interaction_kind") not in VALID_INTERACTION_GOVERNANCE_KINDS
-        or result.get("tension_level") not in VALID_INTERACTION_GOVERNANCE_TENSION_LEVELS
-        or any(type(result.get(key)) is not bool for key in (
-            "commentary_allowed", "humor_allowed", "action_allowed", "requires_confirmation",
-            "clarifying_question_allowed",
-        ))
-    ):
-        return None, {"attempted": True, "status": "failed", "included": False,
-                      "omission_reason": "interaction_governance_binding_invalid"}
 
     reason_summary = result.get("reason_summary", [])
     if not isinstance(reason_summary, list):
@@ -9473,40 +9388,6 @@ class _SynchronousWork:
             logging.getLogger(__name__).warning("durable_work_failure_unconfirmed")
 
 
-async def _prepare_strict_persona_context(*, runtime, scope, text, recent_messages,
-                                          governance, trace, context):
-    trace["selection_status"] = "requested"
-    response = context.get("identity_response")
-    if response is None:
-        response = await runtime.resolve_identity(**scope, persona_selection_mode="strict")
-    selection = deepcopy(validate_strict_identity_response(response, scope=scope))
-    trace.update(
-        selection_status="validated", selection_ref=selection["selection_ref"],
-        active_persona_id=selection["active_persona_id"],
-        thread_revision=selection["thread_revision"], proposal_status=selection["proposal_status"],
-        contextual_activation=False,
-    )
-    bound = {
-        **scope, "expected_thread_revision": selection["thread_revision"],
-        "persona_selection_mode": "strict", "persona_selection_ref": selection["selection_ref"],
-        "active_persona_id": selection["active_persona_id"],
-    }
-    trace["containment_status"] = "requested"
-    containment_response = context.get("containment_response")
-    if containment_response is None:
-        containment_response = await runtime.evaluate_persona_containment(
-            **bound, current_user_text=text, recent_messages=recent_messages,
-            interaction_kind=governance["interaction_kind"],
-        )
-    containment = validate_strict_containment_response(
-        containment_response, scope=bound, selection=selection,
-    )
-    trace["containment_status"] = "validated"
-    context.update(identity_response=deepcopy(response),
-                   containment_response=deepcopy(containment_response))
-    return selection, containment, bound
-
-
 async def _finish_explicit_pause(
     *, payload, request_id, conversation_id, memory_store, runtime, work,
     turn_state_trace, turn_response, user_message, user_message_id, started,
@@ -9598,487 +9479,6 @@ async def _finish_explicit_pause(
     }
 
 
-async def _finish_strict_relationship_failure(
-    *, payload, request_id, conversation_id, memory_store, runtime, work,
-    turn_state_trace, runtime_session_trace, user_message, user_message_id, scope, trace, started,
-    failure_source="relationship_authority",
-):
-    """A genuine authority failure never publishes a canonical assistant result."""
-    work.failure_code = "dependency_unavailable"
-    if user_message is not None:
-        persisted = await _append_current_user_message(
-            memory_store=memory_store, request_id=request_id, message_id=user_message_id,
-            conversation_id=conversation_id, owner_id=payload["owner_id"],
-            client_id=payload.get("client_id"), content=user_message["content"],
-            surface=scope["surface"], policy_metadata=None,
-        )
-        trace["user_persistence"] = "succeeded" if persisted else "failed"
-    turn_state_trace["terminal_transition_attempted"] = True
-    await _complete_runtime_turn(
-        runtime=runtime, turn_state_trace=turn_state_trace, request_id=request_id,
-        turn_status="abandoned", expected_scope=scope,
-    )
-    trace["runtime_completion"] = (
-        "succeeded" if turn_state_trace.get("completed") else "unconfirmed"
-    )
-    try:
-        await memory_store.create_trace(
-            request_id=request_id,
-            payload=_server_owned_response_trace_payload(
-                request_id=request_id, conversation_id=conversation_id, payload=payload,
-                profile=None, started=started, status="failed",
-                response_source=failure_source,
-                prompt_trace={"status": "not_requested", "layers": [], "message_count": 0,
-                              "runtime_session": runtime_session_trace,
-                              "turn_state": turn_state_trace},
-            ),
-        )
-    except Exception:
-        logging.getLogger(__name__).warning("relationship_failure_trace_unconfirmed")
-    return {
-        "request_id": request_id, "conversation_id": conversation_id, "profile_name": "unresolved",
-        "selected_model": "not_called", "status": "failed", "sources": [],
-        "answer": ("Relationship context is unavailable. No action was taken."
-                   if failure_source == "relationship_authority" else
-                   "World-state authority is unavailable. No action was taken."),
-    }
-
-
-async def _resolve_strict_capability_information(
-    *,
-    runtime,
-    scope,
-    text,
-    recent_messages,
-    governance,
-    governance_trace,
-    confirmation,
-    dependencies_ready=True,
-    persona_context=None,
-):
-    trace = {
-        "mode": "strict",
-        "requested": True,
-        "status": "failed",
-        "selection_status": "not_requested",
-        "containment_status": "not_requested",
-        "information_outcome": "unavailable",
-        "action_dispatch": "suppressed",
-        "provider_dispatch": "suppressed",
-        "reason_code": "dependency_unavailable",
-        "protected_consumer_authority": "not_requested",
-    }
-    selection = containment = None
-    if not dependencies_ready:
-        trace["reason_code"] = "configuration_unavailable"
-        return (
-            selection,
-            containment,
-            trace,
-            "Capability information is unavailable. No action was taken.",
-        )
-    if confirmation:
-        trace.update(
-            information_outcome="confirmation_rejected",
-            reason_code="strict_confirmation_unavailable",
-        )
-        return (
-            selection,
-            containment,
-            trace,
-            (
-                "This capability information path cannot accept action confirmation. "
-                "No action was taken."
-            ),
-        )
-    if governance is None or governance_trace.get("included") is not True:
-        trace["reason_code"] = "governance_unavailable"
-        return (
-            selection,
-            containment,
-            trace,
-            "Capability information is unavailable. No action was taken.",
-        )
-    try:
-        selection, containment, bound = await _prepare_strict_persona_context(
-            runtime=runtime, scope=scope, text=text, recent_messages=recent_messages,
-            governance=governance, trace=trace,
-            context=persona_context if persona_context is not None else {},
-        )
-        discovery = _capability_discovery_requested(text)
-        trace["operation"] = "discovery" if discovery else "match"
-        response = (
-            await runtime.discover_capabilities(**bound)
-            if discovery
-            else await runtime.match_capability(**bound, current_user_text=text)
-        )
-        result = validate_strict_capability_response(
-            response,
-            scope=bound,
-            selection=selection,
-            discovery=discovery,
-        )
-        trace.update(status="validated", reason_code="authority_validated")
-        if not discovery and result["reason_codes"] == ["no_registered_capability"]:
-            trace.update(
-                status="not_selected",
-                information_outcome="not_selected",
-                provider_dispatch="normal_chat",
-                protected_consumer_authority="legacy_unbound",
-            )
-            return selection, containment, trace, None
-        examples = (
-            result["allowed_examples"]
-            if discovery
-            else ([result["capability"]] if result["capability_matched"] else [])
-        )
-        trace.update(
-            information_outcome="available" if examples else "denied",
-            capability_count=len(examples),
-        )
-        answer = (
-            "Available capability information: "
-            + ", ".join(example["display_name"] for example in examples)
-            + ". This is information only; no action was taken."
-            if examples
-            else "No eligible capability information is available here. No action was taken."
-        )
-        return selection, containment, trace, answer
-    except Exception as error:
-        category = "response_invalid"
-        if isinstance(error, (httpx.TimeoutException, TimeoutError)):
-            category = "transport_timeout"
-        elif isinstance(error, httpx.HTTPStatusError):
-            category = (
-                "authority_conflict"
-                if error.response.status_code == 409
-                else "dependency_http_failure"
-            )
-        elif isinstance(error, httpx.TransportError):
-            category = "transport_failure"
-        elif isinstance(error, AttributeError):
-            category = "dependency_unavailable"
-        elif (
-            isinstance(error, RuntimeError)
-            and str(error) == "strict_capability_registry_unavailable"
-        ):
-            category = "registry_unavailable"
-        elif isinstance(error, RuntimeError) and str(error) == "strict_persona_context_mismatch":
-            category = "context_mismatch"
-        trace.update(status="failed", reason_code=category, information_outcome="unavailable")
-        for key in ("selection_status", "containment_status"):
-            if trace[key] == "requested":
-                trace[key] = "failed"
-        return (
-            selection,
-            containment,
-            trace,
-            "Capability information is unavailable. No action was taken.",
-        )
-
-
-async def _finish_strict_capability_information(
-    *,
-    payload,
-    request_id,
-    conversation_id,
-    memory_store,
-    runtime,
-    work,
-    turn_state_trace,
-    runtime_session_trace,
-    governance,
-    governance_trace,
-    selection,
-    containment,
-    information_trace,
-    answer,
-    user_message,
-    user_message_id,
-    surface_permission,
-    conversation_resolution_trace,
-    interrupt_policy_mode,
-    started,
-):
-    """Terminate before protected retrieval or any executable capability branch."""
-    scope = {
-        "request_id": request_id,
-        "owner_id": payload["owner_id"],
-        "conversation_id": conversation_id,
-        "surface": payload.get("surface", "unknown"),
-        "runtime_session_id": runtime_session_trace.get("runtime_session_id"),
-        "runtime_turn_id": turn_state_trace.get("runtime_turn_id"),
-    }
-    # A refused confirmation is handled without granting authority. Complete its
-    # durable response, while leaving actual policy/dependency failures failed.
-    confirmation_rejected = (
-        payload.get("capability_confirmation") is not None
-        and information_trace["status"] == "failed"
-        and information_trace["information_outcome"] == "confirmation_rejected"
-        and information_trace["reason_code"] == "strict_confirmation_unavailable"
-        and information_trace["selection_status"] == "not_requested"
-        and information_trace["containment_status"] == "not_requested"
-        and governance is not None
-        and governance_trace.get("included") is True
-        and selection is None
-        and containment is None
-    )
-    failed = information_trace["status"] != "validated" and not confirmation_rejected
-    source = "capability_information"
-    timing_trace = {"attempted": False, "status": "not_requested"}
-    interrupt_trace = None
-    metadata, _ = _classify_turn_policy_metadata(
-        persona_containment=containment,
-        relationship_projection={"applied": False},
-        request_sensitivity=payload.get("sensitivity"),
-        interaction_governance=governance,
-    )
-    if user_message is not None:
-        persisted = await _append_current_user_message(
-            memory_store=memory_store,
-            request_id=request_id,
-            message_id=user_message_id,
-            conversation_id=conversation_id,
-            owner_id=payload["owner_id"],
-            client_id=payload.get("client_id"),
-            content=user_message["content"],
-            surface=scope["surface"],
-            policy_metadata=metadata,
-        )
-        if persisted is None:
-            failed, answer = True, _MESSAGE_PERSISTENCE_UNAVAILABLE
-    await work.transition("running")
-    if not failed and not confirmation_rejected:
-        restraint, restraint_trace = await _resolve_restraint(
-            runtime=runtime,
-            enabled=True,
-            **scope,
-            current_user_text=_extract_last_user_text(payload["messages"]),
-            recent_messages=_bounded_recent_messages(payload["messages"]),
-            surface_metadata_json=None,
-            interaction_kind=governance["interaction_kind"],
-            response_posture=governance["response_posture"],
-            active_persona_id=selection["active_persona_id"],
-            capability_domain=containment["capability_domain"],
-        )
-        presence_trace = await _resolve_runtime_presence(
-            runtime=runtime,
-            memory_store=memory_store,
-            **scope,
-            surface_context=payload.get("surface_context"),
-            restraint=restraint,
-            surface_permission=surface_permission,
-        )
-        _, situated_trace = await resolve_situated_presence(
-            runtime=runtime,
-            interaction_governance_enabled=True,
-            restraint_enabled=True,
-            **scope,
-            payload=payload,
-            interaction_governance=governance,
-            restraint=restraint,
-        )
-        try:
-            if (
-                restraint_trace.get("included") is not True
-                or not presence_trace["required_help_allowed"]
-            ):
-                raise RuntimeError("mandatory_input_unavailable")
-            facts = project_timing_facts(payload)
-            timing_request = validate_timing_request(
-                {
-                    **scope,
-                    **facts,
-                    "latency_budget_class": _select_timing_latency_class(
-                        [],
-                        spoken_output=facts["spoken_output"],
-                        interaction_kind=governance["interaction_kind"],
-                        provider_dispatch=False,
-                    ),
-                    "dependency_state": (
-                        "degraded" if presence_trace["status"] == "fallback" else "ready"
-                    ),
-                    "continuation_timing_policy": (
-                        conversation_resolution_trace.get("timing_policy")
-                        if conversation_resolution_trace.get("mode")
-                        in {"runtime_selected", "runtime_created"}
-                        else None
-                    ),
-                }
-            )
-            timing_trace.update(attempted=True, status="requested")
-            timing = validate_timing_response(
-                await runtime.evaluate_timing(**timing_request),
-                request=timing_request,
-            )["result"]
-            timing_trace.update(status="included", result=timing)
-            turn_state_trace["continuation_state"] = timing["continuation_state"]
-            stops = {
-                "ask_clarifying_question": "Could you clarify what you want me to do?",
-                "pause_or_wait": "I’ll wait before continuing.",
-                "yield_to_user": "Go ahead.",
-                "close_turn": "I can’t continue this turn safely.",
-            }
-            policy = timing["timing_policy"]
-            interrupt_trace, intervention = await _resolve_interrupt_policy(
-                runtime=runtime,
-                interrupt_policy_mode=interrupt_policy_mode,
-                request_id=request_id,
-                owner_id=payload["owner_id"],
-                conversation_id=conversation_id,
-                surface=scope["surface"],
-                current_user_text=_extract_last_user_text(payload["messages"]),
-                recent_messages=payload["messages"],
-                requested_scene=payload.get("requested_scene"),
-            )
-            if policy in stops:
-                answer, failed, source = stops[policy], policy == "close_turn", "runtime_timing"
-                information_trace["information_outcome"] = "timing_displaced"
-                if interrupt_trace is not None and interrupt_trace.get("should_interrupt") is True:
-                    interrupt_trace["selection_reason"] = "stronger_timing_outcome"
-            elif (
-                policy == "resume_previous_thread"
-                and timing["reason_codes"][0] == "return_deferred_continuation"
-            ):
-                answer = "I don't have enough retained context to continue that safely."
-                source = "runtime_timing"
-                information_trace["information_outcome"] = "timing_displaced"
-                if interrupt_trace is not None and interrupt_trace.get("should_interrupt") is True:
-                    interrupt_trace["selection_reason"] = "stronger_timing_outcome"
-            else:
-                if intervention is not None and policy in {"answer_now", "defer_expansion"}:
-                    checked, _ = enforce_situated_presence_output(intervention, situated_trace)
-                    checked, _ = enforce_runtime_presence_output(checked, presence_trace, {})
-                    if checked == intervention:
-                        answer, source = intervention, "interrupt_policy"
-                        interrupt_trace.update(
-                            response_selected=True,
-                            selection_reason="authorized_intervention",
-                            provider_dispatch="skipped",
-                            action_dispatch="skipped",
-                        )
-                        information_trace["information_outcome"] = "interrupt_displaced"
-                    else:
-                        interrupt_trace["selection_reason"] = "stricter_output_policy"
-                elif policy == "acknowledge_then_answer":
-                    if interrupt_trace is not None:
-                        interrupt_trace["selection_reason"] = "action_acknowledgment_reserved"
-                    answer = "Received. " + answer
-            if source != "interrupt_policy":
-                answer, _ = enforce_situated_presence_output(answer, situated_trace)
-                answer, _ = enforce_runtime_presence_output(answer, presence_trace, {})
-        except Exception:
-            failed = True
-            answer = "Capability information is unavailable. No action was taken."
-            timing_trace.update(
-                status="failed", failure_category="mandatory_dependency_unavailable"
-            )
-            information_trace.update(
-                information_outcome="unavailable", reason_code="timing_unavailable"
-            )
-    acknowledgement = None
-    try:
-        await _advance_runtime_turn(
-            runtime=runtime,
-            turn_state_trace=turn_state_trace,
-            request_id=request_id,
-            turn_status="responding",
-        )
-        acknowledgement = await memory_store.add_message(
-            conversation_id=conversation_id,
-            owner_id=payload["owner_id"],
-            role="assistant",
-            content=answer,
-            client_id=payload.get("client_id"),
-            metadata={"request_id": request_id, "selected_model": "not_called"},
-            policy_metadata=metadata,
-        )
-        if not isinstance(acknowledgement, dict) or not acknowledgement.get("message_id"):
-            raise RuntimeError("assistant_persistence_unconfirmed")
-        information_trace["assistant_persistence"] = "succeeded"
-    except Exception:
-        failed = True
-        information_trace["assistant_persistence"] = "failed"
-        information_trace["reason_code"] = "response_persistence_failed"
-    turn_state_trace["terminal_transition_attempted"] = True
-    await _complete_runtime_turn(
-        runtime=runtime,
-        turn_state_trace=turn_state_trace,
-        request_id=request_id,
-        turn_status="abandoned" if failed else "completed",
-        expected_scope=scope,
-        assistant_acknowledgement=acknowledgement if not failed else None,
-    )
-    information_trace["runtime_completion"] = (
-        "succeeded" if turn_state_trace.get("completed") else "unconfirmed"
-    )
-    if not turn_state_trace.get("completed"):
-        failed = True
-        information_trace["reason_code"] = "runtime_completion_unconfirmed"
-    if source == "interrupt_policy":
-        interrupt_trace["assistant_persistence"] = information_trace["assistant_persistence"]
-        interrupt_trace["runtime_completion"] = information_trace["runtime_completion"]
-        if not failed:
-            interrupt_trace["execution_receipt"] = await _record_interrupt_execution(
-                runtime=runtime,
-                request_id=request_id,
-                owner_id=payload["owner_id"],
-                conversation_id=conversation_id,
-                surface=scope["surface"],
-                trigger_class=interrupt_trace["trigger_class"],
-                style_selected=interrupt_trace["style_selected"],
-                intervention_text=answer,
-            )
-    information_trace["response_status"] = "failed" if failed else "committed"
-    prompt_trace = {
-        "status": "not_requested",
-        "layers": [],
-        "message_count": 0,
-        "runtime_session": runtime_session_trace,
-        "turn_state": turn_state_trace,
-        "interaction_governance": governance_trace,
-        "capability_information": information_trace,
-        "runtime_timing": timing_trace,
-    }
-    if interrupt_trace is not None:
-        prompt_trace["interrupt_policy"] = interrupt_trace
-    try:
-        await memory_store.create_trace(
-            request_id=request_id,
-            payload=_server_owned_response_trace_payload(
-                request_id=request_id,
-                conversation_id=conversation_id,
-                payload=payload,
-                profile=None,
-                prompt_trace=prompt_trace,
-                status=(
-                    "failed" if failed or confirmation_rejected
-                    else "degraded" if source == "runtime_timing" else "ok"
-                ),
-                started=started,
-                response_source=source,
-            ),
-        )
-    except Exception:
-        failed = True
-    if not failed:
-        await work.complete(acknowledgement)
-    else:
-        work.failure_code = "dependency_unavailable"
-    return {
-        "request_id": request_id,
-        "conversation_id": conversation_id,
-        "profile_name": "unresolved",
-        "selected_model": "not_called",
-        "answer": answer,
-        "status": (
-            "failed" if failed or confirmation_rejected
-            else "degraded" if source == "runtime_timing" else "ok"
-        ),
-        "sources": [],
-    }
-
-
 @observe_request_timings
 async def orchestrate_chat(
     *,
@@ -10103,9 +9503,6 @@ async def orchestrate_chat(
     memory_hygiene_enabled: bool = False,
     privacy_context_enabled: bool = False,
     capability_registry_enabled: bool = False,
-    strict_capability_information_enabled: bool = False,
-    strict_relationship_retrieval_enabled: bool = False,
-    strict_world_state_authority_enabled: bool = False,
     claim_record_capture_enabled: bool = False,
     evidence_acquisition_enabled: bool = False,
     general_evidence_reasoning_enabled: bool | None = None,
@@ -10193,7 +9590,6 @@ async def orchestrate_chat(
     )
     pending_continuation, pending_error = (
         (None, None) if explicit_pause or non_executing_conversation
-        or strict_capability_information_enabled
         else parse_pending_action_confirmation(payload.get("capability_confirmation"))
     )
     pending_capability_request: ParsedCapabilityRequest | None = None
@@ -10643,181 +10039,31 @@ async def orchestrate_chat(
             recent_messages=recent_messages,
             surface_metadata_json=surface_metadata_json,
             observe_turn_binding=non_executing_conversation or on_processing_eligible is not None,
-            strict_turn_binding=(strict_capability_information_enabled
-                                 or strict_relationship_retrieval_enabled
-                                 or strict_world_state_authority_enabled),
         )
-        strict_persona_context = {}
-        strict_context_scope = None
-        relationship_authority_trace = None
-        if strict_capability_information_enabled and not non_executing_conversation:
-            scope = {
-                "request_id": request_id,
-                "owner_id": payload["owner_id"],
-                "conversation_id": conversation_id,
-                "surface": surface,
-                "runtime_session_id": runtime_session_trace.get("runtime_session_id"),
-                "runtime_turn_id": turn_state_trace.get("runtime_turn_id"),
-            }
-            (
-                selection,
-                persona_containment,
-                information_trace,
-                information_answer,
-            ) = await _resolve_strict_capability_information(
-                runtime=runtime,
-                scope=scope,
-                text=last_user_text,
-                recent_messages=recent_messages,
-                governance=interaction_governance,
-                governance_trace=interaction_governance_trace,
-                confirmation=payload.get("capability_confirmation") is not None,
-                persona_context=(
-                    strict_persona_context if (strict_relationship_retrieval_enabled
-                                               or strict_world_state_authority_enabled) else None
-                ),
-                dependencies_ready=bool(runtime is not None and all((
-                    interaction_governance_enabled, persona_containment_enabled,
-                    capability_registry_enabled, restraint_enabled,
-                ))),
-            )
-            turn_state_trace["capability_information"] = information_trace
-            if information_answer is not None:
-                return await _finish_strict_capability_information(
-                    payload=payload,
-                    request_id=request_id,
-                    conversation_id=conversation_id,
-                    memory_store=memory_store,
-                    runtime=runtime,
-                    work=work,
-                    turn_state_trace=turn_state_trace,
-                    runtime_session_trace=runtime_session_trace,
-                    governance=interaction_governance,
-                    governance_trace=interaction_governance_trace,
-                    selection=selection,
-                    containment=persona_containment,
-                    information_trace=information_trace,
-                    answer=information_answer,
-                    user_message=current_user_message,
-                    user_message_id=current_user_message_id,
-                    surface_permission=surface_permission,
-                    conversation_resolution_trace=conversation_resolution_trace,
-                    interrupt_policy_mode=interrupt_policy_mode,
-                    started=started,
-                )
-            # Non-capability turns keep normal chat policy without executable capability exposure.
-            persona_containment_trace = {
-                "attempted": True,
-                "status": "included",
-                "included": True,
-                "retrieval_scope_status": "not_enforced",
-                "protected_consumer_authority": "legacy_unbound",
-            }
-        elif not (strict_relationship_retrieval_enabled or strict_world_state_authority_enabled):
-            persona_containment, persona_containment_trace = await _resolve_persona_containment(
-                runtime=runtime,
-                enabled=persona_containment_enabled,
-                request_id=request_id,
-                owner_id=payload["owner_id"],
-                conversation_id=conversation_id,
-                surface=surface,
-                runtime_session_id=runtime_session_trace.get("runtime_session_id"),
-                runtime_turn_id=turn_state_trace.get("runtime_turn_id"),
-                persona_scope_hint=(
-                    interaction_governance.get("persona_scope_hint")
-                    if isinstance(interaction_governance, dict)
-                    else None
-                ),
-                interaction_kind=(
-                    interaction_governance.get("interaction_kind")
-                    if isinstance(interaction_governance, dict)
-                    else None
-                ),
-                current_user_text=last_user_text,
-                recent_messages=recent_messages,
-                surface_metadata_json=surface_metadata_json,
-            )
-        if strict_relationship_retrieval_enabled or strict_world_state_authority_enabled:
-            scope = {
-                "request_id": request_id, "owner_id": payload["owner_id"],
-                "conversation_id": conversation_id, "surface": surface,
-                "runtime_session_id": runtime_session_trace.get("runtime_session_id"),
-                "runtime_turn_id": turn_state_trace.get("runtime_turn_id"),
-            }
-            relationship_authority_trace = {
-                "mode": "strict", "status": "failed", "selection_status": "not_requested",
-                "containment_status": "not_requested", "relationship_status": "not_requested",
-                "reason_code": "governance_unavailable",
-            }
-            turn_state_trace[
-                "relationship_authority" if strict_relationship_retrieval_enabled
-                else "world_state_authority"
-            ] = relationship_authority_trace
-            try:
-                if (runtime is None or not interaction_governance_enabled
-                        or not persona_containment_enabled or interaction_governance is None
-                        or interaction_governance_trace.get("included") is not True):
-                    raise RuntimeError("strict_relationship_governance_unavailable")
-                selection, persona_containment, strict_context_scope = (
-                    await _prepare_strict_persona_context(
-                        runtime=runtime, scope=scope, text=last_user_text,
-                        recent_messages=recent_messages,
-                        governance=interaction_governance, trace=relationship_authority_trace,
-                        context=strict_persona_context,
-                    )
-                )
-                if (strict_world_state_authority_enabled
-                        and selection["selection_reason"] == "bound_persona_unavailable"):
-                    raise RuntimeError("strict_persona_authority_unavailable")
-                persona_containment_trace = {
-                    "attempted": True, "status": "included", "included": True,
-                    "selection_contract": "strict_turn",
-                    "protected_consumer_authority": (
-                        "relationship_only" if strict_relationship_retrieval_enabled
-                        else "world_state_only"
-                    ),
-                    "retrieval_scope_status": "not_enforced",
-                }
-                relationship_authority_trace["relationship_status"] = "requested"
-                mandatory_policy = await _resolve_mandatory_retrieval_policy(
-                    runtime=runtime, request_id=request_id, owner_id=payload["owner_id"],
-                    conversation_id=conversation_id, surface=surface,
-                    runtime_session_id=scope["runtime_session_id"],
-                    persona_containment=persona_containment,
-                    strict_scope=(strict_context_scope
-                                  if strict_relationship_retrieval_enabled else None),
-                )
-                if mandatory_policy.containment_policy is None:
-                    raise RuntimeError("strict_relationship_policy_invalid")
-                persona_containment_trace.update(mandatory_policy.validation_trace)
-                relationship_authority_trace.update(
-                    status="validated",
-                    relationship_status=("validated" if strict_relationship_retrieval_enabled
-                                         else "legacy_unbound"),
-                    reason_code="authority_validated",
-                )
-            except Exception:
-                relationship_authority_trace["reason_code"] = (
-                    "governance_unavailable"
-                    if relationship_authority_trace["selection_status"] == "not_requested"
-                    else "mandatory_authority_unavailable"
-                )
-                for key in ("selection_status", "containment_status", "relationship_status"):
-                    if relationship_authority_trace[key] == "requested":
-                        relationship_authority_trace[key] = "failed"
-                return await _finish_strict_relationship_failure(
-                    payload=payload, request_id=request_id, conversation_id=conversation_id,
-                    memory_store=memory_store, runtime=runtime, work=work,
-                    turn_state_trace=turn_state_trace,
-                    runtime_session_trace=runtime_session_trace, user_message=current_user_message,
-                    user_message_id=current_user_message_id, scope=scope,
-                    trace=relationship_authority_trace,
-                    failure_source=("relationship_authority"
-                                    if strict_relationship_retrieval_enabled
-                                    else "world_state_authority"),
-                    started=started,
-                )
-        elif persona_containment_enabled:
+        persona_containment, persona_containment_trace = await _resolve_persona_containment(
+            runtime=runtime,
+            enabled=persona_containment_enabled,
+            request_id=request_id,
+            owner_id=payload["owner_id"],
+            conversation_id=conversation_id,
+            surface=surface,
+            runtime_session_id=runtime_session_trace.get("runtime_session_id"),
+            runtime_turn_id=turn_state_trace.get("runtime_turn_id"),
+            persona_scope_hint=(
+                interaction_governance.get("persona_scope_hint")
+                if isinstance(interaction_governance, dict)
+                else None
+            ),
+            interaction_kind=(
+                interaction_governance.get("interaction_kind")
+                if isinstance(interaction_governance, dict)
+                else None
+            ),
+            current_user_text=last_user_text,
+            recent_messages=recent_messages,
+            surface_metadata_json=surface_metadata_json,
+        )
+        if persona_containment_enabled:
             mandatory_policy = await _resolve_mandatory_retrieval_policy(
                 runtime=runtime,
                 request_id=request_id,
@@ -12100,20 +11346,14 @@ async def orchestrate_chat(
                             intervention_text, failed=False, response_source="interrupt_policy",
                         )
             interrupt_trace["selection_reason"] = selection_reason
-        if strict_relationship_retrieval_enabled or strict_world_state_authority_enabled:
-            # Carry the same validated CR response; never resolve a replacement persona.
-            runtime_identity, runtime_identity_trace = _runtime_identity_result(
-                strict_persona_context["identity_response"],
-            )
-        else:
-            runtime_identity, runtime_identity_trace = await _resolve_runtime_identity(
-                runtime=runtime,
-                request_id=request_id,
-                owner_id=payload["owner_id"],
-                conversation_id=conversation_id,
-                surface=surface,
-                runtime_session_id=runtime_session_trace.get("runtime_session_id"),
-            )
+        runtime_identity, runtime_identity_trace = await _resolve_runtime_identity(
+            runtime=runtime,
+            request_id=request_id,
+            owner_id=payload["owner_id"],
+            conversation_id=conversation_id,
+            surface=surface,
+            runtime_session_id=runtime_session_trace.get("runtime_session_id"),
+        )
         world_state, world_state_trace = await _resolve_world_state(
             runtime=runtime,
             request_id=request_id,
@@ -12122,20 +11362,8 @@ async def orchestrate_chat(
             surface=surface,
             runtime_session_id=runtime_session_trace.get("runtime_session_id"),
             active_persona_id=runtime_identity_trace.get("active_persona_id"),
-            **({"strict_scope": strict_context_scope}
-               if strict_world_state_authority_enabled else {}),
         )
         world_state_claim_refs = world_state_trace.pop("world_state_claim_refs", [])
-        if (strict_relationship_retrieval_enabled and not strict_world_state_authority_enabled
-                and world_state_trace.get("active_persona_id") != (
-            strict_context_scope["active_persona_id"]
-        )):
-            # This remains an optional legacy consumer, never strict world-state authority.
-            world_state, world_state_claim_refs = None, []
-            world_state_trace = {
-                "attempted": world_state_trace.get("attempted", False), "status": "failed",
-                "included": False, "omission_reason": "world_state_persona_unverified",
-            }
         if persona_containment_enabled:
             relationship_context = mandatory_policy.relationship_context
             relationship_context_trace = mandatory_policy.relationship_trace
@@ -12166,17 +11394,6 @@ async def orchestrate_chat(
         if non_executing_conversation:
             capability_registry_trace = _capability_registry_base_trace(
                 enabled=capability_registry_enabled, reason="non_executing_conversation",
-            )
-        elif strict_capability_information_enabled:
-            capability_registry_trace = _capability_registry_base_trace(
-                enabled=True, reason="strict_information_not_selected",
-            )
-        elif (strict_world_state_authority_enabled and pending_continuation is not None
-              and _strict_world_state_capability_reason(
-                  capability_by_id(pending_continuation.capability_id), world_state_claim_refs,
-              ) is not None):
-            capability_registry_trace = _capability_registry_base_trace(
-                enabled=capability_registry_enabled, reason="validated_world_state_required",
             )
         elif pending_continuation is not None:
             capability_registry_messages, capability_registry_trace = (
@@ -12210,8 +11427,6 @@ async def orchestrate_chat(
                 active_persona_id=runtime_identity_trace.get("active_persona_id"),
                 current_user_text=last_user_text,
                 interaction_governance_trace=interaction_governance_trace,
-                world_state_authority_claims=(world_state_claim_refs
-                                              if strict_world_state_authority_enabled else None),
             )
             )
         if timing_stop_response is not None:
@@ -12789,22 +12004,6 @@ async def orchestrate_chat(
                 and isinstance(matched_capability_id, str)
                 else None
             )
-            blocked_world_capabilities = {}
-            if strict_world_state_authority_enabled:
-                candidates = production_capability_registry()
-                blocked_world_capabilities = {
-                    entry.capability_id: reason for entry in candidates
-                    if (reason := _strict_world_state_capability_reason(
-                        entry, world_state_claim_refs,
-                    )) is not None
-                }
-                allowed_capability_ids = [entry.capability_id for entry in candidates
-                                          if entry.capability_id not in blocked_world_capabilities
-                                          and (allowed_capability_ids is None
-                                               or entry.capability_id in allowed_capability_ids)]
-                world_state_trace["downstream_capability_blocked"] = bool(
-                    blocked_world_capabilities
-                )
             (
                 capability_descriptors,
                 capability_exposure_trace,
@@ -12824,10 +12023,6 @@ async def orchestrate_chat(
                 connector_registry=connector_registry,
                 allowed_capability_ids=allowed_capability_ids,
             )
-            if blocked_world_capabilities:
-                capability_exposure_trace["world_state_blocked_reasons"] = (
-                    blocked_world_capabilities
-                )
 
         provider_profile = profile
         if (registry.get(selected_model, {}).get("tools") is not True
@@ -13776,7 +12971,6 @@ async def orchestrate_chat(
         if (mcp_catalog is not None and read_unavailable_reason is None and not local_only
                 and not persona_containment_enabled and mandatory_policy.containment_policy is None
                 and not non_executing_conversation and not explicit_pause
-                and not strict_capability_information_enabled
                 and runtime is not None
                 and runtime_session_trace.get("runtime_session_id")
                 and turn_state_trace.get("runtime_turn_id")

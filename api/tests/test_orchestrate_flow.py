@@ -41408,1388 +41408,34 @@ async def test_receipt_trace_does_not_copy_current_or_recent_private_input(tmp_p
     assert "intervention_text" not in str(policy) and "digest" not in str(policy)
 
 
-class StrictInformationRuntime(EnforceInterruptRuntime):
-    def __init__(
-        self,
-        *,
-        reason="matched",
-        persona="technical_architect",
-        proposal=None,
-        mutation=None,
-        failure=None,
-        **kwargs,
-    ):
-        super().__init__(**kwargs)
-        self.information_reason = reason
-        self.selected_persona = persona
-        self.proposal = proposal
-        self.mutation = mutation
-        self.information_failure = failure
-        self.selection_committed = False
-        self.strict_forbidden_calls = []
-        self.containment_committed = False
-        self.strict_identity = None
-        self.strict_scope = None
-
-    def _response(self, stage, response):
-        if self.information_failure and self.information_failure[0] == stage:
-            raise self.information_failure[1]
-        if self.mutation and self.mutation[0] == stage:
-            target = response
-            for key in self.mutation[1][:-1]:
-                target = target[key]
-            target[self.mutation[1][-1]] = self.mutation[2]
-        return response
-
-    async def evaluate_interaction_governance(self, **kwargs):
-        self.strict_scope = {
-            key: kwargs[key]
-            for key in (
-                "request_id",
-                "owner_id",
-                "conversation_id",
-                "surface",
-                "runtime_session_id",
-                "runtime_turn_id",
-            )
-        }
-        response = await super().evaluate_interaction_governance(**kwargs)
-        response = {**self.strict_scope, "result": copy.deepcopy(response["result"])}
-        return self._response("governance", response)
-
-    async def resolve_identity(self, **kwargs):
-        if kwargs.get("persona_selection_mode") != "strict":
-            return await super().resolve_identity(**kwargs)
-        from test_runtime_client import _strict_identity_fixture
-
-        assert self.interaction_governance_calls, "selection cannot precede persisted governance"
-        assert {key: kwargs[key] for key in self.strict_scope} == self.strict_scope
-        assert "expected_thread_revision" not in kwargs  # A prior-return snapshot is not current.
-        self.identity_calls.append(kwargs)
-        self.call_order.append("strict_selection")
-        self.strict_identity = _strict_identity_fixture(
-            self.strict_scope,
-            persona=self.selected_persona,
-            proposal=self.proposal,
-        )
-        self.selection_committed = True
-        return self._response("identity", copy.deepcopy(self.strict_identity))
-
-    async def evaluate_persona_containment(self, **kwargs):
-        if kwargs.get("persona_selection_mode") != "strict":
-            return await super().evaluate_persona_containment(**kwargs)
-        from test_runtime_client import _strict_containment_fixture
-
-        assert self.selection_committed, "containment cannot manufacture selection"
-        selection = self.strict_identity["persona_selection"]
-        assert kwargs["persona_selection_ref"] == selection["selection_ref"]
-        assert kwargs["expected_thread_revision"] == selection["thread_revision"]
-        assert kwargs["active_persona_id"] == self.selected_persona
-        assert "persona_scope_hint" not in kwargs and "requested_persona_id" not in kwargs
-        self.persona_containment_calls.append(kwargs)
-        self.call_order.append("strict_containment")
-        self.containment_committed = True
-        return self._response("containment", _strict_containment_fixture(self.strict_identity))
-
-    async def _information(self, kwargs, discovery):
-        from test_runtime_client import _strict_capability_fixture
-
-        assert self.selection_committed and self.containment_committed
-        assert kwargs["persona_selection_mode"] == "strict"
-        assert {key: kwargs[key] for key in self.strict_scope} == self.strict_scope
-        assert kwargs["active_persona_id"] == self.selected_persona
-        assert (
-            kwargs["expected_thread_revision"]
-            == self.strict_identity["persona_selection"]["thread_revision"]
-        )
-        assert (
-            kwargs["persona_selection_ref"]
-            == self.strict_identity["persona_selection"]["selection_ref"]
-        )
-        calls = self.capability_discovery_calls if discovery else self.capability_match_calls
-        calls.append(kwargs)
-        self.call_order.append("strict_information")
-        return self._response(
-            "capability",
-            _strict_capability_fixture(
-                self.strict_identity,
-                discovery=discovery,
-                reason=self.information_reason,
-            ),
-        )
-
-    async def match_capability(self, **kwargs):
-        if kwargs.get("persona_selection_mode") != "strict":
-            raise AssertionError("strict information must not downgrade to legacy matching")
-        return await self._information(kwargs, False)
-
-    async def discover_capabilities(self, **kwargs):
-        if kwargs.get("persona_selection_mode") != "strict":
-            raise AssertionError("strict information must not downgrade to legacy discovery")
-        return await self._information(kwargs, True)
-
-    async def complete_turn(self, **kwargs):
-        response = await super().complete_turn(**kwargs)
-        response["runtime_session"].update(
-            {
-                key: self.strict_scope[key]
-                for key in (
-                    "runtime_session_id",
-                    "owner_id",
-                    "conversation_id",
-                    "surface",
-                )
-            }
-        )
-        response["runtime_turn"]["runtime_session_id"] = kwargs["runtime_session_id"]
-        return self._response("completion", response)
-
-    async def authorize_capability(self, **kwargs):
-        self.strict_forbidden_calls.append("authorization")
-        raise AssertionError("informational policy cannot authorize execution")
-
-    async def record_capability_confirmation(self, **kwargs):
-        self.strict_forbidden_calls.append("confirmation")
-        raise AssertionError("information cannot consume a confirmation challenge")
-
-
-class InformationOnlyMemory(FakeMemoryStore):
-    async def resolve_profile(self, **kwargs):
-        raise AssertionError("information must precede legacy profile/context consumption")
-
-    async def retrieve_bundle(self, **kwargs):
-        raise AssertionError("information must not retrieve protected memory")
-
-
-class DurableInformationMemory(InformationOnlyMemory):
-    """Model BMS's provisional assistant cleanup independently of append logs."""
-
-    def __init__(self, runtime, fail_at=None):
-        super().__init__()
-        self.runtime = runtime
-        self.fail_at = fail_at
-        self.retained_assistant = None
-        self.trace_committed = False
-        self.persistence_attempts = []
-
-    async def add_message(self, **kwargs):
-        self.persistence_attempts.append(kwargs["role"])
-        if self.fail_at == kwargs["role"]:
-            raise RuntimeError("PRIVATE-PERSISTENCE")
-        acknowledgement = await super().add_message(**kwargs)
-        if kwargs["role"] == "assistant":
-            self.retained_assistant = {**kwargs, **acknowledgement}
-        return acknowledgement
-
-    async def create_trace(self, **kwargs):
-        self.persistence_attempts.append("trace")
-        self.runtime.call_order.append("trace_persistence")
-        if self.fail_at == "trace":
-            raise RuntimeError("PRIVATE-TRACE")
-        response = await super().create_trace(**kwargs)
-        self.trace_committed = True
-        return response
-
-    async def transition_work(self, **kwargs):
-        state = kwargs["state"]
-        self.runtime.call_order.append(f"work:{state}")
-        if state == "completed":
-            assert self.trace_committed
-            assert kwargs["assistant_message_id"] == self.retained_assistant["message_id"]
-            for key in ("owner_id", "conversation_id"):
-                assert self.retained_assistant[key] == self.work[key]
-            assert self.retained_assistant["metadata"]["request_id"] == self.work["request_id"]
-        response = await super().transition_work(**kwargs)
-        if state == "failed":
-            self.retained_assistant = None
-        return response
-
-
-def _assert_information_barriers(out, runtime, provider, memory):
-    assert out["selected_model"] == "not_called"
-    assert out["sources"] == []
-    assert not provider.calls
-    assert not runtime.capability_authority_calls
-    assert not runtime.capability_flow_calls
-    assert not runtime.strict_forbidden_calls
-    assert not runtime.world_state_calls
-    assert not runtime.relationship_calls
-    assert not runtime.claim_calibration_calls
-    assert not memory.retrieve_calls
-    assert not memory.claim_record_calls
-    assert len(runtime.turn_complete_calls) == 1
-    assert len(memory.trace_calls) == 1
-    assert [message["role"] for message in memory.added_messages] == ["user", "assistant"]
-    assert memory.added_messages[-1]["content"] == out["answer"]
-    trace = memory.trace_calls[-1]["payload"]
-    _assert_bms_trace_create_shape(trace)
-    info = trace["retrieval"]["prompt_assembly"]["capability_information"]
-    assert info["requested"] is True and info["mode"] == "strict"
-    assert info["action_dispatch"] == "suppressed"
-    assert "PRIVATE-" not in json.dumps(trace)
-    assert "current_user_text" not in info and "recent_messages" not in info
-    assert "artifact_access_policy" not in info and "allowed_memory_domains" not in info
-    return info
-
-
-async def _run_information_turn(tmp_path, *, runtime=None, memory=None, payload=None, **options):
-    return await _run_timing_turn(
-        tmp_path,
-        runtime=runtime or StrictInformationRuntime(),
-        memory=memory or InformationOnlyMemory(),
-        payload=payload
-        or _base_payload(
-            conversation_id="conv-1",
-            surface="dev",
-            messages=[
-                {
-                    "role": "user",
-                    "content": "Read runtime world state. PRIVATE-INPUT",
-                }
-            ],
-        ),
-        capability_registry_enabled=True,
-        persona_containment_enabled=True,
-        strict_capability_information_enabled=True,
-        **options,
-    )
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("discovery", [False, True])
-async def test_strict_capability_information_same_turn_order(tmp_path, discovery):
-    payload = _base_payload(
-        conversation_id="conv-1",
-        surface="dev",
-        messages=[
-            {
-                "role": "user",
-                "content": "What can you do?" if discovery else "Read runtime world state.",
-            }
-        ],
-    )
-    out, runtime, provider, memory = await _run_information_turn(tmp_path, payload=payload)
-    info = _assert_information_barriers(out, runtime, provider, memory)
-    assert out["status"] == "ok"
-    assert "Read runtime world state" in out["answer"]
-    assert "no action was taken" in out["answer"]
-    assert info["status"] == "validated"
-    assert info["selection_status"] == info["containment_status"] == "validated"
-    assert info["operation"] == ("discovery" if discovery else "match")
-    order = [
-        runtime.call_order.index(key)
-        for key in (
-            "start_turn",
-            "interaction_governance",
-            "strict_selection",
-            "strict_containment",
-            "strict_information",
-            "timing",
-            "assistant_persistence",
-            "complete_turn:completed",
-        )
-    ]
-    assert order == sorted(order) and len(set(order)) == len(order)
-    assert (
-        len(runtime.capability_discovery_calls if discovery else runtime.capability_match_calls)
-        == 1
-    )
-    assert len(runtime.timing_calls) == 1
-    assert memory.work["state"] == "completed"
-
-
-@pytest.mark.asyncio
-async def test_strict_information_precedes_protected_reads(tmp_path, monkeypatch):
-    import services.orchestrate as service
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("information cannot reach providers, protected context or executors")
-
-    for name in (
-        "authorize_and_execute_capability",
-        "filter_capability_descriptors_for_exposure",
-        "_resolve_world_state",
-        "_resolve_relationship_context",
-        "_resolve_mandatory_retrieval_policy",
-        "_resolve_capability_registry_context",
-        "restore_pending_action_request",
-    ):
-        monkeypatch.setattr(service, name, forbidden)
-    out, runtime, provider, memory = await _run_information_turn(tmp_path)
-    assert out["status"] == "ok"
-    _assert_information_barriers(out, runtime, provider, memory)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("proposal", ["technical_architect", "personal_companion"])
-async def test_advisory_proposal_does_not_change_information_persona(tmp_path, proposal):
-    runtime = StrictInformationRuntime(proposal=proposal)
-    payload = _base_payload(
-        conversation_id="conv-1",
-        surface="dev",
-        active_persona_id="home_operator",
-        requested_persona_id="home_operator",
-        persona_scope_hint="supportive_listener",
-        messages=[{"role": "user", "content": "Read runtime world state."}],
-    )
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path, runtime=runtime, payload=payload
-    )
-    info = _assert_information_barriers(out, runtime, provider, memory)
-    assert out["status"] == "ok"
-    assert info["active_persona_id"] == "technical_architect"
-    assert info["proposal_status"] == "advisory"
-    assert info["contextual_activation"] is False
-    for call in runtime.capability_match_calls + runtime.persona_containment_calls:
-        assert call["active_persona_id"] == "technical_architect"
-        assert "requested_persona_id" not in call and "persona_scope_hint" not in call
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "surface,reason",
-    [
-        ("web", "persona_not_allowed"),
-        ("unregistered", "surface_not_allowed"),
-        ("unknown", "surface_not_allowed"),
-    ],
-)
-async def test_strict_information_denial_exposes_no_descriptor(tmp_path, surface, reason):
-    runtime = StrictInformationRuntime(reason=reason, persona="general_assistant")
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path,
-        runtime=runtime,
-        payload=_base_payload(
-            conversation_id="conv-1",
-            surface=surface,
-            messages=[{"role": "user", "content": "Read world state."}],
-        ),
-    )
-    info = _assert_information_barriers(out, runtime, provider, memory)
-    assert out["status"] == "ok"
-    assert info["information_outcome"] == "denied" and info["capability_count"] == 0
-    assert "runtime.world_state.read" not in out["answer"]
-    assert "Read runtime world state" not in out["answer"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stage,field",
-    [
-        ("identity", key)
-        for key in (
-            "request_id",
-            "owner_id",
-            "conversation_id",
-            "surface",
-            "runtime_session_id",
-            "runtime_turn_id",
-            "active_persona_id",
-            "selection_ref",
-        )
-    ]
-    + [
-        ("containment", key)
-        for key in (
-            "request_id",
-            "owner_id",
-            "conversation_id",
-            "surface",
-            "runtime_session_id",
-            "runtime_turn_id",
-            "active_persona_id",
-            "selection_ref",
-            "thread_revision",
-        )
-    ],
-)
-async def test_strict_response_binding_mismatch_fails_closed(tmp_path, stage, field):
-    mutation = (stage, ("persona_selection", field), 99 if field == "thread_revision" else "wrong")
-    runtime = StrictInformationRuntime(mutation=mutation)
-    out, runtime, provider, memory = await _run_information_turn(tmp_path, runtime=runtime)
-    info = _assert_information_barriers(out, runtime, provider, memory)
-    assert out["status"] == "failed"
-    assert info["status"] == "failed"
-    assert runtime.capability_match_calls == []
-    if stage == "identity":
-        assert runtime.persona_containment_calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["governance", "identity", "containment", "capability"])
-@pytest.mark.parametrize("kind", ["timeout", "conflict", "malformed"])
-async def test_strict_information_dependency_failure_never_downgrades(tmp_path, stage, kind):
-    if kind == "malformed":
-        mutation = (stage, ("result",) if stage == "governance" else ("selection_contract",), None)
-        runtime = StrictInformationRuntime(mutation=mutation)
-    else:
-        request = httpx.Request("POST", "http://runtime.local/policy")
-        error = (
-            httpx.ReadTimeout("PRIVATE-DEPENDENCY")
-            if kind == "timeout"
-            else httpx.HTTPStatusError(
-                "PRIVATE-DEPENDENCY", request=request, response=httpx.Response(409, request=request)
-            )
-        )
-        runtime = StrictInformationRuntime(failure=(stage, error))
-    out, runtime, provider, memory = await _run_information_turn(tmp_path, runtime=runtime)
-    info = _assert_information_barriers(out, runtime, provider, memory)
-    assert out["status"] == "failed"
-    assert info["status"] == "failed"
-    assert all(
-        call.get("persona_selection_mode") == "strict"
-        for call in (
-            runtime.identity_calls
-            + runtime.persona_containment_calls
-            + runtime.capability_match_calls
-        )
-    )
-    assert len(runtime.capability_match_calls) <= 1
-    assert memory.work["state"] == "failed"
-
-
-@pytest.mark.asyncio
-async def test_strict_confirmation_input_does_not_consume_challenge(tmp_path, monkeypatch):
-    import services.orchestrate as service
-
-    challenge = {
-        "challenge_ref": "PRIVATE-CHALLENGE",
-        "capability_id": "jellyfin_restart",
-        "target": "jellyfin",
-        "argument_digest": "PRIVATE-DIGEST",
-        "confirmed": True,
-        "challenge_expires_at": "2099-01-01T00:00:00+00:00",
-    }
-    before = copy.deepcopy(challenge)
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("strict input cannot restore or consume a legacy confirmation")
-
-    monkeypatch.setattr(service, "restore_pending_action_request", forbidden)
-    runtime = StrictInformationRuntime()
-    memory = DurableInformationMemory(runtime)
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path,
-        runtime=runtime,
-        memory=memory,
-        payload=_base_payload(
-            conversation_id="conv-1", surface="dev", capability_confirmation=challenge
-        ),
-    )
-    info = _assert_information_barriers(out, runtime, provider, memory)
-    assert challenge == before
-    assert out["status"] == "failed"
-    assert info["information_outcome"] == "confirmation_rejected"
-    assert not runtime.identity_calls and not runtime.capability_match_calls
-    assert not runtime.execution_receipt_calls
-    assert not runtime.persona_containment_calls and "timing" not in runtime.call_order
-    assert info["status"] == "failed"  # Refusal is never relabeled authorized.
-    assert info["reason_code"] == "strict_confirmation_unavailable"
-    assert info["selection_status"] == info["containment_status"] == "not_requested"
-    assert info["response_status"] == "committed"
-    assert memory.trace_calls[0]["payload"]["status"] == "failed"
-    assert memory.work["state"] == "completed" and memory.work["failure_code"] is None
-    assert memory.retained_assistant["content"] == out["answer"]
-    assert memory.work["assistant_message_id"] == memory.retained_assistant["message_id"]
-    assert runtime.turn_complete_calls[0]["turn_status"] == "completed"
-    order = [runtime.call_order.index(key) for key in (
-        "assistant_persistence", "complete_turn:completed", "trace_persistence", "work:completed",
-    )]
-    assert order == sorted(order) and len(set(order)) == len(order)
-    assert [state for state, _ in memory.work_calls] == ["create", "running", "completed"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("confirmation", [False, True])
-@pytest.mark.parametrize(
-    "failure", ["user", "assistant", "trace", "completion_timeout", "completion_mismatch",
-                "governance"],
-)
-async def test_strict_information_true_failure_cleans_provisional_response(
-    tmp_path, confirmation, failure,
-):
-    runtime = StrictInformationRuntime()
-    memory = DurableInformationMemory(runtime, fail_at=failure)
-    if failure == "completion_timeout":
-        runtime.information_failure = ("completion", httpx.ReadTimeout("PRIVATE-COMPLETION"))
-    elif failure == "completion_mismatch":
-        runtime.mutation = ("completion", ("runtime_session", "owner_id"), "PRIVATE-WRONG")
-    elif failure == "governance":
-        runtime.information_failure = ("governance", httpx.ReadTimeout("PRIVATE-GOVERNANCE"))
-    payload = _base_payload(conversation_id="conv-1", surface="dev")
-    if confirmation:
-        payload["capability_confirmation"] = {
-            "challenge_ref": "unissued-challenge", "capability_id": "jellyfin_restart",
-            "argument_digest": "unverified-digest", "confirmed": True,
-        }
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path, runtime=runtime, memory=memory, payload=payload,
-    )
-    assert out["status"] == "failed"
-    assert memory.work["state"] == "failed" and memory.work["assistant_message_id"] is None
-    assert memory.retained_assistant is None
-    assert [state for state, _ in memory.work_calls] == ["create", "running", "failed"]
-    assert memory.persistence_attempts.count("user") == 1
-    assert memory.persistence_attempts.count("assistant") == 1
-    assert memory.persistence_attempts.count("trace") == 1
-    assert len(runtime.turn_complete_calls) == 1
-    assert not provider.calls and not runtime.strict_forbidden_calls
-    assert not runtime.capability_authority_calls and not runtime.capability_flow_calls
-    assert not runtime.world_state_calls and not runtime.relationship_calls
-    assert not memory.retrieve_calls and not runtime.execution_receipt_calls
-    if confirmation:
-        assert not runtime.identity_calls and not runtime.capability_match_calls
-    assert "PRIVATE-" not in json.dumps(out)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "policy", ["ask_clarifying_question", "pause_or_wait", "close_turn", "answer_now"]
-)
-async def test_strict_information_timing_interrupt_and_completion(tmp_path, policy):
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path,
-        policy=policy,
-        interrupt_policy_mode="enforce",
-    )
-    info = _assert_information_barriers(out, runtime, provider, memory)
-    assert len(runtime.timing_calls) == 1
-    if policy == "answer_now":
-        assert out["answer"] == runtime.intervention_text
-        assert info["information_outcome"] == "interrupt_displaced"
-        assert len(runtime.execution_receipt_calls) == 1
-        assert runtime.call_order.index("complete_turn:completed") < runtime.call_order.index(
-            "interrupt_execution_receipt"
-        )
-    else:
-        assert not runtime.execution_receipt_calls
-        assert info["information_outcome"] == "timing_displaced"
-        assert out["status"] == ("failed" if policy == "close_turn" else "degraded")
-
-
-@pytest.mark.asyncio
-async def test_strict_information_gate_disabled_preserves_legacy(tmp_path):
+async def test_ordinary_chat_uses_runtime_identity(tmp_path):
     out, runtime, provider, memory = await _run_timing_turn(
         tmp_path,
         payload=_base_payload(conversation_id="conv-1", surface="dev"),
-        strict_capability_information_enabled=False,
     )
     assert out["answer"] == "hello" and len(provider.calls) == 1
-    assert not any(
-        call.get("persona_selection_mode") == "strict" for call in runtime.identity_calls
-    )
-    assert (
-        "capability_information"
-        not in memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
-    )
-
-
-@pytest.mark.asyncio
-async def test_noncapability_turn_is_not_claimed_strict_and_exposes_no_executable_tools(tmp_path):
-    runtime = StrictInformationRuntime(reason="no_registered_capability")
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path,
-        runtime=runtime,
-        memory=FakeMemoryStore(),
-        payload=_base_payload(
-            conversation_id="conv-1",
-            surface="dev",
-            messages=[
-                {
-                    "role": "user",
-                    "content": "What is 2+2?",
-                }
-            ],
-        ),
-    )
-    assert out["answer"] == "hello" and len(provider.calls) == 1
-    assert not provider.calls[0].get("tools")
-    assert len(runtime.capability_match_calls) == 1
-    assert not runtime.capability_authority_calls and not runtime.capability_flow_calls
-    prompt = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
-    assert prompt["turn_state"]["capability_information"]["information_outcome"] == "not_selected"
-    assert prompt["turn_state"]["capability_information"]["protected_consumer_authority"] == (
-        "legacy_unbound"
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("reason", ["matched", "persona_not_allowed", "surface_not_allowed"])
-async def test_strict_information_has_zero_execution_calls(tmp_path, reason, monkeypatch):
-    import services.orchestrate as service
-
-    attempted = []
-
-    def forbidden(*args, **kwargs):
-        attempted.append("executor_or_descriptor")
-        raise AssertionError("no information turn may enter execution")
-
-    monkeypatch.setattr(service, "authorize_and_execute_capability", forbidden)
-    monkeypatch.setattr(service, "filter_capability_descriptors_for_exposure", forbidden)
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path,
-        runtime=StrictInformationRuntime(reason=reason),
-    )
-    assert out["status"] == "ok"
-    _assert_information_barriers(out, runtime, provider, memory)
-    assert attempted == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stage,field,value",
-    [
-        ("containment", ("result", "active_persona_id"), "home_operator"),
-        ("containment", ("result", "allowed_tool_domains"), None),
-        ("containment", ("result", "artifact_access_policy"), None),
-        ("containment", ("result", "cross_scope_access_allowed"), True),
-        ("capability", ("request_id",), "old-request:capability-match"),
-        ("capability", ("owner_id",), "other-owner"),
-        ("capability", ("conversation_id",), "other-conversation"),
-        ("capability", ("surface",), "web"),
-        ("capability", ("active_persona_id",), "home_operator"),
-        ("capability", ("persona_selection_ref",), "psel_" + "2" * 32),
-        ("capability", ("result", "action_taken"), True),
-        ("capability", ("result", "capability_matched"), 1),
-        ("capability", ("result", "capability"), {"private": "PRIVATE-CONTENT"}),
-    ],
-)
-async def test_strict_information_rejects_inconsistent_containment_or_capability(
-    tmp_path,
-    stage,
-    field,
-    value,
-):
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path,
-        runtime=StrictInformationRuntime(mutation=(stage, field, value)),
-    )
-    info = _assert_information_barriers(out, runtime, provider, memory)
-    assert out["status"] == "failed"
-    assert info["status"] == "failed"
-    if stage == "containment":
-        assert runtime.capability_match_calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["assistant", "trace", "completion"])
-async def test_strict_information_terminal_failures_do_not_replay(tmp_path, failure):
-    runtime, memory = StrictInformationRuntime(), InformationOnlyMemory()
-    attempts = []
-    if failure == "completion":
-        runtime.information_failure = ("completion", httpx.ReadTimeout("PRIVATE-COMPLETION"))
-    elif failure == "assistant":
-        original = memory.add_message
-
-        async def append(**kwargs):
-            attempts.append(kwargs["role"])
-            if kwargs["role"] == "assistant":
-                raise httpx.ReadTimeout("PRIVATE-PERSISTENCE")
-            return await original(**kwargs)
-
-        memory.add_message = append
-    else:
-
-        async def trace(**kwargs):
-            attempts.append("trace")
-            raise httpx.ReadTimeout("PRIVATE-TRACE")
-
-        memory.create_trace = trace
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path, runtime=runtime, memory=memory
-    )
-    assert out["status"] == "failed"
-    assert not provider.calls and not runtime.strict_forbidden_calls
-    assert len(runtime.turn_complete_calls) == 1
-    assert not runtime.execution_receipt_calls
-    assert "PRIVATE-" not in json.dumps(out)
-    assert attempts.count("assistant") == int(failure == "assistant")
-    assert attempts.count("trace") == int(failure == "trace")
-
-
-@pytest.mark.asyncio
-async def test_strict_information_durable_order_before_work_completion(tmp_path):
-    runtime, memory = StrictInformationRuntime(), InformationOnlyMemory()
-    original_trace, original_transition = memory.create_trace, memory.transition_work
-
-    async def trace(**kwargs):
-        runtime.call_order.append("trace_persistence")
-        return await original_trace(**kwargs)
-
-    async def transition(**kwargs):
-        if kwargs["state"] == "completed":
-            runtime.call_order.append("work_completion")
-        return await original_transition(**kwargs)
-
-    memory.create_trace, memory.transition_work = trace, transition
-    out, runtime, provider, memory = await _run_information_turn(
-        tmp_path, runtime=runtime, memory=memory
-    )
-    assert out["status"] == "ok"
-    _assert_information_barriers(out, runtime, provider, memory)
-    order = [
-        runtime.call_order.index(key)
-        for key in (
-            "assistant_persistence",
-            "complete_turn:completed",
-            "trace_persistence",
-            "work_completion",
-        )
-    ]
-    assert order == sorted(order) and len(set(order)) == len(order)
-
-
-class StrictRelationshipRuntime(StrictInformationRuntime):
-    def __init__(self, *, empty=False, relationship_error=None, relationship_mutation=None,
-                 barrier=None, **kwargs):
-        kwargs.setdefault("restraint_response", _allowed_restraint_response())
-        super().__init__(reason="no_registered_capability", **kwargs)
-        self.empty = empty
-        self.relationship_error = relationship_error
-        self.relationship_mutation = relationship_mutation
-        self.barrier = barrier
-        self.relationship_records = []
-
-    async def resolve_identity(self, **kwargs):
-        assert kwargs.get("persona_selection_mode") == "strict", "no replacement legacy identity"
-        return await super().resolve_identity(**kwargs)
-
-    async def relationship_select(self, **kwargs):
-        from test_runtime_client import _strict_relationship_fixture
-
-        assert self.selection_committed and self.containment_committed
-        selection = self.strict_identity["persona_selection"]
-        assert {key: kwargs[key] for key in self.strict_scope} == self.strict_scope
-        assert kwargs["persona_selection_mode"] == "strict"
-        assert kwargs["persona_selection_ref"] == selection["selection_ref"]
-        assert kwargs["expected_thread_revision"] == selection["thread_revision"]
-        assert kwargs["active_persona_id"] == selection["active_persona_id"]
-        self.relationship_calls.append(kwargs)
-        self.call_order.append("strict_relationship")
-        if self.relationship_error:
-            raise self.relationship_error
-        response = _strict_relationship_fixture(self.strict_identity, empty=self.empty)
-        if self.relationship_mutation:
-            target = response
-            field, value = self.relationship_mutation
-            for key in field[:-1]:
-                target = target[key]
-            target[field[-1]] = value
-        self.relationship_records.append(copy.deepcopy(response))
-        if self.barrier:
-            entered, release = self.barrier
-            entered.set()
-            await release.wait()
-        return response
-
-    async def world_state_resolve(self, **kwargs):
-        assert kwargs["active_persona_id"] == self.selected_persona
-        return await super().world_state_resolve(**kwargs)
-
-
-class RelationshipPolicyMemory(FakeMemoryStore):
-    def __init__(self, runtime):
-        super().__init__()
-        self.runtime = runtime
-
-    async def retrieve_bundle(self, **kwargs):
-        assert self.runtime.relationship_records
-        policy = kwargs["containment_policy"]
-        expected = self.runtime.relationship_records[-1]["retrieval_scope_projection"]
-        assert policy["relationship_scope_projection"] == expected
-        self.runtime.call_order.append("contained_retrieval")
-        return await super().retrieve_bundle(**kwargs)
-
-
-async def _run_relationship_turn(tmp_path, *, runtime=None, memory=None, payload=None, **options):
-    runtime = runtime or StrictRelationshipRuntime()
-    return await _run_timing_turn(
-        tmp_path, runtime=runtime, memory=memory or RelationshipPolicyMemory(runtime),
-        payload=payload or _base_payload(
-            conversation_id="conv-1", surface="dev",
-            messages=[{"role": "user", "content": "What do we know about this project?"}],
-        ),
-        persona_containment_enabled=True, strict_relationship_retrieval_enabled=True,
-        **options,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("empty", [False, True])
-@pytest.mark.parametrize("both", [False, True])
-async def test_strict_relationship_sequence_and_shared_information_authority(tmp_path, empty, both):
-    runtime = StrictRelationshipRuntime(empty=empty)
-    out, runtime, provider, memory = await _run_relationship_turn(
-        tmp_path, runtime=runtime, strict_capability_information_enabled=both,
-        capability_registry_enabled=both,
-    )
-    assert out["status"] == "ok" and len(provider.calls) == 1
-    order = [runtime.call_order.index(key) for key in (
-        "start_turn", "interaction_governance", "strict_selection", "strict_containment",
-        "strict_relationship", "contained_retrieval", "answer_generation", "assistant_persistence",
-        "complete_turn:completed",
-    )]
-    assert order == sorted(order) and len(set(order)) == len(order)
-    assert len(runtime.identity_calls) == len(runtime.persona_containment_calls) == 1
-    assert len(runtime.relationship_calls) == len(memory.retrieve_calls) == 1
-    assert not runtime.capability_authority_calls and not runtime.capability_flow_calls
-    info = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
-    authority = info["turn_state"]["relationship_authority"]
-    assert authority["status"] == authority["relationship_status"] == "validated"
-    assert authority["active_persona_id"] == info["runtime_identity"]["active_persona_id"]
-    selection = runtime.strict_identity["persona_selection"]
-    request = runtime.relationship_calls[0]
-    for key in runtime.strict_scope:
-        assert request[key] == selection[key]
-    assert request["expected_thread_revision"] == selection["thread_revision"]
-    assert authority["selection_ref"] == request["persona_selection_ref"]
-    assert memory.work["state"] == "completed"
-    assert memory.added_messages[-1]["content"] == out["answer"]
-    assert info["relationship_context"]["selection_contract"] == "strict_turn"
-    projection = memory.retrieve_calls[0]["containment_policy"]["relationship_scope_projection"]
-    assert projection["applied"] is not empty
-
-
-@pytest.mark.asyncio
-async def test_strict_relationship_await_barrier_prevents_early_retrieval(tmp_path):
-    import asyncio
-
-    entered, release = asyncio.Event(), asyncio.Event()
-    runtime = StrictRelationshipRuntime(barrier=(entered, release))
-    memory = RelationshipPolicyMemory(runtime)
-    provider = FakeLiteLLM()
-    task = asyncio.create_task(_run_relationship_turn(
-        tmp_path, runtime=runtime, memory=memory, provider=provider,
-    ))
-    try:
-        await entered.wait()
-        assert memory.retrieve_calls == provider.calls == []
-        assert runtime.turn_complete_calls == []
-        release.set()
-        out, _, _, _ = await task
-        assert out["status"] == "ok" and len(memory.retrieve_calls) == 1
-    finally:
-        if not task.done():
-            task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("proposal", ["technical_architect", "personal_companion"])
-async def test_strict_relationship_advisory_and_caller_persona_do_not_replace_authority(
-    tmp_path, proposal,
-):
-    runtime = StrictRelationshipRuntime(proposal=proposal)
-    payload = _base_payload(conversation_id="conv-1", surface="dev",
-                            active_persona_id="home_operator", requested_persona_id="home_operator")
-    out, runtime, _, memory = await _run_relationship_turn(
-        tmp_path, runtime=runtime, payload=payload,
-    )
-    assert out["status"] == "ok"
-    assert runtime.relationship_calls[0]["active_persona_id"] == "technical_architect"
-    assert runtime.world_state_calls[0]["active_persona_id"] == "technical_architect"
-    assert len(runtime.identity_calls) == 1
-    assert memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]["runtime_identity"][
-        "active_persona_id"
-    ] == "technical_architect"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage,field", [
-    (stage, key) for stage in ("identity", "containment")
-    for key in ("request_id", "owner_id", "conversation_id", "surface", "runtime_session_id",
-                "runtime_turn_id", "active_persona_id", "selection_ref", "thread_revision")
-])
-async def test_strict_relationship_binding_failure_prevents_all_consumers(tmp_path, stage, field):
-    mutation = (stage, ("persona_selection", field), 99 if field == "thread_revision" else "wrong")
-    runtime = StrictRelationshipRuntime(mutation=mutation)
-    out, runtime, provider, memory = await _run_relationship_turn(tmp_path, runtime=runtime)
-    assert out["status"] == "failed" and out["selected_model"] == "not_called"
-    assert memory.retrieve_calls == memory.profile_calls == provider.calls == []
-    assert runtime.world_state_calls == runtime.relationship_calls == []
-    assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
-    assert memory.work["state"] == "failed"
-    assert all(item["role"] == "user" for item in memory.added_messages)
-    assert len(runtime.turn_complete_calls) == 1
-    assert runtime.turn_complete_calls[0]["turn_status"] == "abandoned"
-    _assert_bms_trace_create_shape(memory.trace_calls[0]["payload"])
-    assert "wrong" not in json.dumps(out)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["governance", "identity", "containment", "relationship"])
-@pytest.mark.parametrize("kind", ["timeout", "transport", "conflict", "malformed"])
-async def test_strict_relationship_dependency_failure_has_no_legacy_escape(tmp_path, stage, kind):
-    runtime = StrictRelationshipRuntime()
-    if kind == "malformed":
-        if stage == "relationship":
-            runtime.relationship_mutation = (("selection_contract",), "legacy_unbound")
-        else:
-            runtime.mutation = (stage, ("result",) if stage == "governance"
-                                else ("selection_contract",), None)
-    else:
-        error = {"timeout": httpx.ReadTimeout("PRIVATE-ERROR"),
-                 "transport": httpx.ConnectError("PRIVATE-ERROR"),
-                 "conflict": _http_status_error(409)}[kind]
-        if stage == "relationship":
-            runtime.relationship_error = error
-        else:
-            runtime.information_failure = (stage, error)
-    out, runtime, provider, memory = await _run_relationship_turn(tmp_path, runtime=runtime)
-    assert out["status"] == "failed" and memory.work["state"] == "failed"
-    assert memory.retrieve_calls == memory.profile_calls == provider.calls == []
-    assert runtime.world_state_calls == []
-    assert not runtime.capability_authority_calls and not runtime.capability_flow_calls
-    assert len(runtime.identity_calls) <= 1 and len(runtime.relationship_calls) <= 1
-    assert "PRIVATE-" not in json.dumps(memory.trace_calls + [out])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("field,value", [
-    (("persona_selection_ref",), "psel_" + "0" * 32),
-    (("trace", "active_persona_id"), "home_operator"),
-    (("retrieval_scope_projection", "relationship_ids"), ["PRIVATE-RELATIONSHIP"]),
-    (("retrieval_scope_projection", "applied"), False),
-    (("trace", "selected_relationship_count"), True),
-])
-async def test_strict_relationship_invalid_projection_never_reaches_retrieval(
-    tmp_path, field, value,
-):
-    runtime = StrictRelationshipRuntime(relationship_mutation=(field, value))
-    out, runtime, provider, memory = await _run_relationship_turn(tmp_path, runtime=runtime)
-    assert out["status"] == "failed"
-    assert memory.retrieve_calls == provider.calls == []
-    assert len(runtime.relationship_calls) == 1
-    assert "PRIVATE-" not in json.dumps(memory.trace_calls + [out])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("confirmation", [False, True])
-async def test_strict_relationship_gate_preserves_information_early_returns(tmp_path, confirmation):
-    runtime = StrictRelationshipRuntime()
-    runtime.information_reason = "matched"
-    payload = _base_payload(conversation_id="conv-1", surface="dev")
-    if confirmation:
-        payload["capability_confirmation"] = {"confirmed": True, "challenge_ref": "unissued"}
-    out, runtime, provider, memory = await _run_relationship_turn(
-        tmp_path, runtime=runtime, payload=payload, strict_capability_information_enabled=True,
-        capability_registry_enabled=True,
-    )
-    _assert_information_barriers(out, runtime, provider, memory)
-    assert memory.work["state"] == "completed"
-    assert runtime.relationship_calls == memory.retrieve_calls == []
-    assert len(runtime.identity_calls) == (0 if confirmation else 1)
-    assert len(runtime.persona_containment_calls) == (0 if confirmation else 1)
-
-
-@pytest.mark.asyncio
-async def test_relationship_rollout_disabled_keeps_legacy_flow(tmp_path):
-    out, runtime, provider, memory = await _run_timing_turn(
-        tmp_path, persona_containment_enabled=True, strict_relationship_retrieval_enabled=False,
-    )
-    assert out["status"] == "ok" and len(provider.calls) == 1
-    assert "relationship_authority" not in memory.trace_calls[0]["payload"]["retrieval"][
-        "prompt_assembly"
-    ]["turn_state"]
-    assert all("persona_selection_mode" not in call for call in runtime.relationship_calls)
-
-
-@pytest.mark.parametrize("missing", ["runtime", "governance", "containment"])
-def test_strict_relationship_setting_requires_its_dependencies(missing):
-    from pydantic import ValidationError
-    from settings import Settings
-
-    values = dict(ORCH_API_KEY="key", MEMORY_STORE_BASE_URL="http://memory",
-                  MEMORY_STORE_API_KEY="key", LITELLM_BASE_URL="http://provider",
-                  COGNITIVE_RUNTIME_BASE_URL="http://runtime",
-                  COGNITIVE_RUNTIME_INTERACTION_GOVERNANCE_ENABLED=True,
-                  COGNITIVE_RUNTIME_PERSONA_CONTAINMENT_ENABLED=True,
-                  STRICT_RELATIONSHIP_RETRIEVAL_ENABLED=True)
-    field = {"runtime": "COGNITIVE_RUNTIME_BASE_URL",
-             "governance": "COGNITIVE_RUNTIME_INTERACTION_GOVERNANCE_ENABLED",
-             "containment": "COGNITIVE_RUNTIME_PERSONA_CONTAINMENT_ENABLED"}[missing]
-    values[field] = None if missing == "runtime" else False
-    with pytest.raises(ValidationError, match="strict relationship retrieval requires"):
-        Settings(_env_file=None, **values)
-
-
-@pytest.mark.asyncio
-async def test_strict_relationship_ignores_different_legacy_world_persona(tmp_path):
-    runtime = StrictRelationshipRuntime()
-    runtime.world_state_response = copy.deepcopy(runtime.world_state_response)
-    runtime.world_state_response["trace"]["active_persona_id"] = "home_operator"
-    runtime.world_state_response["prompt_content"] = "PRIVATE-OTHER-PERSONA"
-    out, runtime, provider, memory = await _run_relationship_turn(tmp_path, runtime=runtime)
-    assert out["status"] == "ok" and len(runtime.identity_calls) == 1
-    assert runtime.world_state_calls[0]["active_persona_id"] == "technical_architect"
-    assert "persona_selection_mode" not in runtime.world_state_calls[0]  # No strict migration.
-    assert "PRIVATE-" not in json.dumps(provider.calls + memory.trace_calls + [out])
-    trace = memory.trace_calls[0]["payload"]["retrieval"]["prompt_assembly"]
+    assert runtime.identity_calls == [{
+        "request_id": "rid-timing-flow", "owner_id": "owner", "conversation_id": "conv-1",
+        "surface": "dev", "runtime_session_id": "rtsession_1",
+    }]
+    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
     assert trace["runtime_identity"]["active_persona_id"] == "technical_architect"
-    assert trace["world_state"]["included"] is False
-    assert trace["world_state"]["omission_reason"] == "world_state_persona_unverified"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_relationship_gate_only_uses_server_setting(monkeypatch, enabled):
-    import main
-    from fastapi.testclient import TestClient
-    from models import ChatRequest
-    from settings import Settings
-
-    defaults = Settings(_env_file=None, ORCH_API_KEY="key", MEMORY_STORE_BASE_URL="http://memory",
-                        MEMORY_STORE_API_KEY="key", LITELLM_BASE_URL="http://provider")
-    assert defaults.strict_relationship_retrieval_enabled is False
-    payload = {"owner_id": "owner", "surface": "web",
-               "messages": [{"role": "user", "content": "hello"}],
-               "strict_relationship_retrieval_enabled": not enabled}
-    assert "strict_relationship_retrieval_enabled" not in ChatRequest(**payload).model_dump()
-    calls = []
-
-    async def fake(**kwargs):
-        calls.append(kwargs)
-        return {"request_id": kwargs["request_id"], "conversation_id": "conv-1",
-                "profile_name": "unresolved", "selected_model": "not_called", "answer": "hello",
-                "status": "ok", "sources": []}
-
-    monkeypatch.setattr(main, "orchestrate_chat", fake)
-    monkeypatch.setattr(main, "settings", main.settings.model_copy(
-        update={"strict_relationship_retrieval_enabled": enabled},
-    ))
-    response = TestClient(main.app).post(
-        "/v1/chat", headers={"X-API-Key": main.settings.orch_api_key}, json=payload,
-    )
-    assert response.status_code == 200
-    assert calls[0]["strict_relationship_retrieval_enabled"] is enabled
-    assert "strict_relationship_retrieval_enabled" not in calls[0]["payload"]
-
-
-class StrictWorldStateRuntime(StrictRelationshipRuntime):
-    def __init__(self, *, world_failure=None, world_mutation=None, world_empty=False, **kwargs):
-        super().__init__(**kwargs)
-        self.capability_authorization_calls = []
-        self.world_failure, self.world_mutation, self.world_empty = (
-            world_failure, world_mutation, world_empty,
-        )
-
-    async def authorize_capability_exposure_batch(self, *, candidates):
-        return await _fixture_exposure_batch(self, candidates)
-
-    async def authorize_capability(self, **kwargs):
-        self.capability_authorization_calls.append(kwargs)
-        return {"result": {"allowed": True, "decision_code": "allowed",
-                           "reason_codes": ["allowed"], "relationship_ids_used": [],
-                           "world_state_claim_ids_used": []}}
-
-    async def match_capability(self, **kwargs):
-        if kwargs.get("persona_selection_mode") == "strict":
-            return await super().match_capability(**kwargs)
-        return await FakeRuntime.match_capability(self, **kwargs)
-
-    async def relationship_select(self, **kwargs):
-        if kwargs.get("persona_selection_mode") == "strict":
-            return await super().relationship_select(**kwargs)
-        assert kwargs["active_persona_id"] == self.selected_persona
-        return await FakeRuntime.relationship_select(self, **kwargs)
-
-    async def world_state_resolve(self, **kwargs):
-        from test_runtime_client import _strict_world_state_fixture
-
-        assert self.selection_committed and self.containment_committed
-        expected = self.strict_identity["persona_selection"]
-        assert {key: kwargs[key] for key in self.strict_scope} == self.strict_scope
-        assert kwargs["persona_selection_mode"] == "strict"
-        assert kwargs["persona_selection_ref"] == expected["selection_ref"]
-        assert kwargs["expected_thread_revision"] == expected["thread_revision"]
-        assert kwargs["active_persona_id"] == expected["active_persona_id"]
-        self.world_state_calls.append(kwargs)
-        self.call_order.append("strict_world_state")
-        if self.world_failure:
-            raise self.world_failure
-        response = _strict_world_state_fixture(self.strict_identity, empty=self.world_empty)
-        if self.selected_persona == "general_assistant":
-            response = _strict_world_state_fixture(self.strict_identity, empty=True)
-            response["trace"]["allowed_domains"] = [
-                "active_task", "pending_action", "runtime_surface",
-            ]
-        if self.world_mutation:
-            target = response
-            for key in self.world_mutation[0][:-1]:
-                target = target[key]
-            target[self.world_mutation[0][-1]] = self.world_mutation[1]
-        return response
-
-
-async def _run_world_state_turn(tmp_path, *, runtime=None, memory=None, **options):
-    runtime = runtime or StrictWorldStateRuntime()
-    options.setdefault("payload", _base_payload(
-        conversation_id="conv-1", surface="dev",
-        messages=[{"role": "user", "content": "What do we know about this project?"}],
-    ))
-    return await _run_timing_turn(
-        tmp_path, runtime=runtime, memory=memory or FakeMemoryStore(),
-        persona_containment_enabled=True, strict_world_state_authority_enabled=True, **options,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("relationship,information", [(False, False), (True, False),
-                                                      (False, True), (True, True)])
-@pytest.mark.parametrize("empty", [False, True])
-async def test_strict_world_state_shared_turn_sequence_and_gate_combinations(
-    tmp_path, relationship, information, empty,
-):
-    runtime = StrictWorldStateRuntime(world_empty=empty)
-    out, runtime, provider, memory = await _run_world_state_turn(
-        tmp_path, runtime=runtime, strict_relationship_retrieval_enabled=relationship,
-        strict_capability_information_enabled=information, capability_registry_enabled=information,
+async def test_contained_chat_uses_ordinary_relationship_payload(tmp_path):
+    out, runtime, provider, memory = await _run_timing_turn(
+        tmp_path, persona_containment_enabled=True,
     )
     assert out["status"] == "ok" and len(provider.calls) == 1
-    assert len(runtime.identity_calls) == len(runtime.persona_containment_calls) == 1
-    order = [runtime.call_order.index(step) for step in (
-        "start_turn", "interaction_governance", "strict_selection", "strict_containment",
-        "strict_world_state", "answer_generation", "assistant_persistence",
-        "complete_turn:completed",
-    )]
-    assert order == sorted(order) and len(set(order)) == len(order)
-    assert memory.retrieve_calls and len(runtime.world_state_calls) == 1
-    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
-    assert trace["world_state"]["authority_status"] == "validated"
-    assert trace["world_state"]["outcome"] == ("valid_empty" if empty else "validated")
-    prompt = str(provider.calls)
-    assert ("VALIDATED-BRANCH" in prompt) is not empty
-    assert memory.work["state"] == "completed"
-    assert runtime.turn_complete_calls[-1]["turn_status"] == "completed"
-    assert memory.added_messages[-1]["content"] == out["answer"]
-    assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("surface,proposal", [("dev", "personal_companion"),
-                                             ("web", "technical_architect"),
-                                             ("unknown", "technical_architect")])
-async def test_strict_world_state_proposals_and_surface_restrictions(tmp_path, surface, proposal):
-    persona = "technical_architect" if surface == "dev" else "general_assistant"
-    runtime = StrictWorldStateRuntime(persona=persona, proposal=proposal)
-    out, runtime, provider, memory = await _run_world_state_turn(
-        tmp_path, runtime=runtime, payload=_base_payload(conversation_id="conv-1", surface=surface),
-    )
-    assert out["status"] == "ok"
-    assert runtime.world_state_calls[0]["active_persona_id"] == persona
-    assert runtime.strict_identity["persona_selection"]["contextual_activation"] is False
-    assert ("VALIDATED-BRANCH" in str(provider.calls)) == (surface == "dev")
-    assert memory.work["state"] == "completed"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure,mutation", [
-    (httpx.ReadTimeout("PRIVATE"), None),
-    (httpx.ConnectError("PRIVATE"), None),
-    (httpx.HTTPStatusError("PRIVATE", request=httpx.Request("POST", "http://runtime"),
-                           response=httpx.Response(409)), None),
-    (None, (("selection_contract",), "legacy_unbound")),
-    (None, (("persona_selection_ref",), "wrong")),
-    (None, (("trace", "included_claim_count"), 8)),
-    (None, (("included_claims", 0, "owner_id"), "other-owner")),
-    (None, (("prompt_content",), "PRIVATE-WORLD")),
-])
-async def test_strict_world_state_optional_omission_has_no_content_or_claim_leak(
-    tmp_path, failure, mutation,
-):
-    runtime = StrictWorldStateRuntime(world_failure=failure, world_mutation=mutation)
-    out, runtime, provider, memory = await _run_world_state_turn(tmp_path, runtime=runtime)
-    assert out["status"] == "ok" and len(provider.calls) == 1
-    assert len(runtime.world_state_calls) == 1  # No legacy retry.
-    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
-    assert trace["world_state"]["authority_status"] == "unverified"
-    assert trace["world_state"]["outcome"] == "omitted_optional_context"
-    assert trace["world_state"]["included"] is False
-    assert "VALIDATED-BRANCH" not in str(provider.calls)
-    assert "PRIVATE" not in str(trace) and "PRIVATE-WORLD" not in out["answer"]
-    assert all(not c.get("selected_world_state_claim_ids")
-               for c in runtime.capability_authorization_calls)
-    assert memory.work["state"] == "completed" and memory.retrieve_calls
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage,field", [
-    (stage, key) for stage in ("identity", "containment")
-    for key in ("request_id", "owner_id", "conversation_id", "surface", "runtime_session_id",
-                "runtime_turn_id", "selection_ref", "thread_revision", "active_persona_id")
-])
-async def test_strict_world_state_mandatory_authority_failure_stops_protected_consumers(
-    tmp_path, stage, field,
-):
-    runtime = StrictWorldStateRuntime(mutation=(
-        stage, ("persona_selection", field), 99 if field == "thread_revision" else "wrong",
-    ))
-    out, runtime, provider, memory = await _run_world_state_turn(tmp_path, runtime=runtime)
-    assert out["status"] == "failed" and provider.calls == []
-    assert memory.retrieve_calls == []
-    assert runtime.world_state_calls == runtime.relationship_calls == []
-    assert not runtime.capability_authority_calls and not runtime.capability_flow_calls
-    assert not any(m["role"] == "assistant" for m in memory.added_messages)
-    assert memory.work["state"] == "failed"
-    assert runtime.turn_complete_calls[-1]["turn_status"] == "abandoned"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("confirmation", [False, True])
-async def test_strict_world_state_preserves_information_early_return(tmp_path, confirmation):
-    runtime = StrictWorldStateRuntime()
-    runtime.information_reason = "matched"
-    payload = _base_payload(conversation_id="conv-1", surface="dev")
-    if confirmation:
-        payload["capability_confirmation"] = {"confirmed": True, "challenge_ref": "unissued"}
-    out, runtime, provider, memory = await _run_world_state_turn(
-        tmp_path, runtime=runtime, payload=payload, strict_relationship_retrieval_enabled=True,
-        strict_capability_information_enabled=True, capability_registry_enabled=True,
-    )
-    assert out["status"] == ("failed" if confirmation else "ok")
-    assert not provider.calls and not runtime.world_state_calls and not runtime.relationship_calls
-    assert memory.work["state"] == "completed"
-    assert not runtime.strict_forbidden_calls
-
-
-@pytest.mark.parametrize("missing", ["cognitive_runtime_base_url",
-                                      "cognitive_runtime_interaction_governance_enabled",
-                                      "cognitive_runtime_persona_containment_enabled"])
-def test_strict_world_state_setting_requires_dependencies(missing):
-    from settings import Settings
-
-    values = dict(ORCH_API_KEY="key", MEMORY_STORE_BASE_URL="http://memory",
-                  MEMORY_STORE_API_KEY="m", LITELLM_BASE_URL="http://provider",
-                  COGNITIVE_RUNTIME_BASE_URL="http://runtime",
-                  COGNITIVE_RUNTIME_INTERACTION_GOVERNANCE_ENABLED=True,
-                  COGNITIVE_RUNTIME_PERSONA_CONTAINMENT_ENABLED=True,
-                  STRICT_WORLD_STATE_AUTHORITY_ENABLED=True)
-    values[missing.upper()] = None if missing.endswith("url") else False
-    with pytest.raises(ValueError, match="strict world state"):
-        Settings(_env_file=None, **values)
-
-
-@pytest.mark.asyncio
-async def test_strict_world_state_read_executor_cannot_reenter_legacy_authority(tmp_path):
-    provider = FakeLiteLLM(completion=_tool_completion("runtime_world_state_read", {}))
-    out, runtime, provider, memory = await _run_world_state_turn(
-        tmp_path, provider=provider,
-    )
-    trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]["capabilities"]
-    assert trace["executor_call_count"] == 0 and trace["dispatch_completed"] is False
-    assert len(runtime.world_state_calls) == 1
-    assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
-    assert all(call["capability_id"] != "runtime.world_state.read"
-               for call in runtime.capability_authorization_calls)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_world_state_gate_only_uses_server_setting(monkeypatch, enabled):
-    import main
-    from fastapi.testclient import TestClient
-    from models import ChatRequest
-    from settings import Settings
-
-    defaults = Settings(_env_file=None, ORCH_API_KEY="key", MEMORY_STORE_BASE_URL="http://memory",
-                        MEMORY_STORE_API_KEY="key", LITELLM_BASE_URL="http://provider")
-    assert defaults.strict_world_state_authority_enabled is False
-    payload = {"owner_id": "owner", "surface": "web",
-               "messages": [{"role": "user", "content": "hello"}],
-               "strict_world_state_authority_enabled": not enabled}
-    assert "strict_world_state_authority_enabled" not in ChatRequest(**payload).model_dump()
-    calls = []
-
-    async def fake(**kwargs):
-        calls.append(kwargs)
-        return {"request_id": kwargs["request_id"], "conversation_id": "conv-1",
-                "profile_name": "unresolved", "selected_model": "not_called", "answer": "hello",
-                "status": "ok", "sources": []}
-
-    monkeypatch.setattr(main, "orchestrate_chat", fake)
-    monkeypatch.setattr(main, "settings", main.settings.model_copy(
-        update={"strict_world_state_authority_enabled": enabled},
-    ))
-    response = TestClient(main.app).post(
-        "/v1/chat", headers={"X-API-Key": main.settings.orch_api_key}, json=payload,
-    )
-    assert response.status_code == 200
-    assert calls[0]["strict_world_state_authority_enabled"] is enabled
-    assert "strict_world_state_authority_enabled" not in calls[0]["payload"]
-
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["governance", "identity", "containment"])
-@pytest.mark.parametrize("error", ["malformed", "timeout", "conflict"])
-async def test_strict_world_state_mandatory_dependency_failure_never_downgrades(
-    tmp_path, stage, error,
-):
-    runtime = StrictWorldStateRuntime()
-    if error == "malformed":
-        runtime.mutation = (
-            stage, ("result",) if stage == "governance" else ("persona_selection",), {},
-        )
-    else:
-        runtime.information_failure = (stage, httpx.ReadTimeout("PRIVATE") if error == "timeout"
-                                       else _http_status_error(409))
-    out, runtime, provider, memory = await _run_world_state_turn(tmp_path, runtime=runtime)
-    assert out["status"] == "failed" and provider.calls == memory.retrieve_calls == []
-    assert runtime.world_state_calls == runtime.relationship_calls == []
-    assert memory.work["state"] == "failed"
-    assert runtime.turn_complete_calls[-1]["turn_status"] == "abandoned"
-    assert "PRIVATE" not in json.dumps(out) and not runtime.strict_forbidden_calls
-
-
-@pytest.mark.asyncio
-async def test_strict_world_state_missing_claims_prevent_registry_authority_and_flow():
-    from services.orchestrate import _resolve_capability_registry_context
-
-    runtime = FakeRuntime(capability_match_response=_capability_match_response(
-        capability_id="jellyfin_restart", display_name="Restart Jellyfin",
-        domain="media_operations",
-    ))
-
-    async def forbidden_barrier():
-        raise AssertionError("must block before action policy materialization")
-
-    messages, trace = await _resolve_capability_registry_context(
-        runtime=runtime, enabled=True, request_id="request", owner_id="owner",
-        conversation_id="conversation", surface="dev", runtime_session_id="session",
-        runtime_turn_id="turn", active_persona_id="technical_architect",
-        current_user_text="What would happen if you restart Jellyfin?",
-        world_state_authority_claims=[], timing_barrier=forbidden_barrier,
-    )
-    assert messages == [] and trace["reason"] == "validated_world_state_required"
-    assert trace["match"]["capability"] is None and trace["match"]["matched"] is False
-    assert not trace["context_included"]
-    assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
-
-
-@pytest.mark.asyncio
-async def test_strict_world_state_unavailable_bound_persona_stops_before_protected_retrieval(
-    tmp_path,
-):
-    class MissingBoundPersona(StrictWorldStateRuntime):
-        async def resolve_identity(self, **kwargs):
-            response = await super().resolve_identity(**kwargs)
-            response["persona_selection"].update(
-                selection_source="conservative_fallback",
-                selection_reason="bound_persona_unavailable",
-            )
-            response["surface_binding"]["default_persona_id"] = "missing_registry_persona"
-            self.strict_identity = copy.deepcopy(response)
-            return response
-
-    out, runtime, provider, memory = await _run_world_state_turn(
-        tmp_path, runtime=MissingBoundPersona(persona="general_assistant"),
-    )
-    assert out["status"] == "failed" and provider.calls == memory.retrieve_calls == []
-    assert runtime.world_state_calls == runtime.relationship_calls == []
-    assert memory.work["state"] == "failed"
+    assert len(runtime.relationship_calls) == 1
+    assert runtime.relationship_calls[0] == {
+        "request_id": "rid-timing-flow", "owner_id": "owner", "conversation_id": "conv-1",
+        "surface": "vscode", "runtime_session_id": "rtsession_1",
+        "active_persona_id": runtime.persona_containment_response["result"]["active_persona_id"],
+    }
+    assert len(runtime.persona_containment_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -42797,11 +41443,11 @@ async def test_strict_world_state_unavailable_bound_persona_stops_before_protect
     "governance", "identity", "containment", "relationship", "world",
 ])
 @pytest.mark.parametrize("cancel", [False, True], ids=["release", "cancel"])
-async def test_strict_context_pending_decision_blocks_downstream_and_preserves_cancellation(
+async def test_pending_context_decision_blocks_downstream_and_preserves_cancellation(
     tmp_path, monkeypatch, stage, cancel, evidence_request_tasks,
 ):
-    runtime = StrictWorldStateRuntime()
-    memory = RelationshipPolicyMemory(runtime)
+    runtime = CapabilityRuntime()
+    memory = FakeMemoryStore()
     provider = FakeLiteLLM()
     entered, release = asyncio.Event(), asyncio.Event()
     methods = {
@@ -42811,7 +41457,6 @@ async def test_strict_context_pending_decision_blocks_downstream_and_preserves_c
         "relationship": "relationship_select",
         "world": "world_state_resolve",
     }
-    decisions = list(methods)
 
     def hold_response(decision, method):
         async def wrapped(**kwargs):
@@ -42848,9 +41493,12 @@ async def test_strict_context_pending_decision_blocks_downstream_and_preserves_c
 
     monkeypatch.setattr(orchestrate_service, "authorize_and_execute_capability", forbidden_dispatch)
     run_request, children = evidence_request_tasks
-    task = asyncio.create_task(run_request(_run_world_state_turn(
+    task = asyncio.create_task(run_request(_run_timing_turn(
         tmp_path, runtime=runtime, memory=memory, provider=provider,
-        strict_relationship_retrieval_enabled=True, capability_registry_enabled=True,
+        persona_containment_enabled=True, capability_registry_enabled=True,
+        payload=_base_payload(conversation_id="conv-1", surface="dev", messages=[
+            {"role": "user", "content": "Restart Jellyfin."},
+        ]),
     )))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
@@ -42859,12 +41507,10 @@ async def test_strict_context_pending_decision_blocks_downstream_and_preserves_c
             runtime.persona_containment_calls, runtime.relationship_calls,
             runtime.world_state_calls,
         )]
-        assert counts == [
-            int(index <= decisions.index(stage)) for index in range(len(decisions))
-        ]
-        # Contained BMS retrieval precedes the optional world-state pass today.
-        assert len(memory.retrieve_calls) == (1 if stage == "world" else 0)
-        assert provider.calls == []
+        assert all(count in {0, 1} for count in counts)
+        retrieval_count = len(memory.retrieve_calls)
+        work_states = [state for state, _ in memory.work_calls]
+        assert runtime.capability_match_calls == provider.calls == []
         assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
         assert runtime.capability_authorization_calls == dispatch == []
         assert runtime.turn_complete_calls == memory.trace_calls == []
@@ -42885,12 +41531,10 @@ async def test_strict_context_pending_decision_blocks_downstream_and_preserves_c
                 runtime.persona_containment_calls, runtime.relationship_calls,
                 runtime.world_state_calls,
             )] == counts
-            assert len(memory.retrieve_calls) == (1 if stage == "world" else 0)
+            assert len(memory.retrieve_calls) == retrieval_count
             assert runtime.capability_authorization_calls == []
             assert memory.work["state"] == "failed"
-            assert [state for state, _ in memory.work_calls] == [
-                "create", *(["running"] if stage == "world" else []), "failed",
-            ]
+            assert [state for state, _ in memory.work_calls] == work_states + ["failed"]
             assert memory.work["assistant_message_id"] is None
             assert runtime.turn_complete_calls == memory.trace_calls == provider.calls == []
             assert not any(message["role"] == "assistant" for message in memory.added_messages)
@@ -42899,12 +41543,8 @@ async def test_strict_context_pending_decision_blocks_downstream_and_preserves_c
             out, _, _, _ = await task
             assert out["status"] == "ok" and len(provider.calls) == 1
             order = runtime.call_order
-            chain = ["start_turn", "returned:governance", "strict_selection",
-                     "returned:identity", "strict_containment", "returned:containment",
-                     "strict_relationship", "returned:relationship", "contained_retrieval",
-                     "strict_world_state", "returned:world", "answer_generation",
-                     "assistant_persistence", "complete_turn:completed", "trace_persisted",
-                     "work:completed"]
+            chain = [f"returned:{stage}", "answer_generation", "assistant_persistence",
+                     "complete_turn:completed", "trace_persisted", "work:completed"]
             positions = [order.index(step) for step in chain]
             assert positions == sorted(set(positions))
             assert len(runtime.identity_calls) == len(runtime.persona_containment_calls) == 1
@@ -42926,17 +41566,23 @@ async def test_strict_context_pending_decision_blocks_downstream_and_preserves_c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("policy", ["answer_now", "yield_to_user", "close_turn"])
-async def test_strict_context_history_response_skips_later_world_state(tmp_path, policy):
-    runtime = StrictWorldStateRuntime(world_failure=AssertionError("unnecessary world-state call"))
-    out, runtime, provider, memory = await _run_world_state_turn(
-        tmp_path, runtime=runtime, policy=policy, strict_relationship_retrieval_enabled=True,
+async def test_history_response_skips_unnecessary_world_state(tmp_path, policy, monkeypatch):
+    runtime = FakeRuntime()
+
+    async def unnecessary_world_read(**kwargs):
+        pytest.fail("history response requested unnecessary world state")
+
+    monkeypatch.setattr(runtime, "world_state_resolve", unnecessary_world_read)
+    out, runtime, provider, memory = await _run_timing_turn(
+        tmp_path, runtime=runtime, policy=policy, persona_containment_enabled=True,
         claim_record_capture_enabled=True, evidence_acquisition_enabled=True,
         payload=_base_payload(conversation_id="conv-1", surface="dev", messages=[
             {"role": "user", "content": "What did you check?"},
         ]),
     )
     assert out["selected_model"] == "not_called" and provider.calls == []
-    assert len(runtime.identity_calls) == len(runtime.persona_containment_calls) == 1
+    assert runtime.identity_calls == []
+    assert len(runtime.persona_containment_calls) == 1
     assert len(runtime.relationship_calls) == len(runtime.timing_calls) == 1
     assert runtime.world_state_calls == []
     assert runtime.capability_authority_calls == runtime.capability_flow_calls == []
@@ -42951,8 +41597,8 @@ async def test_strict_context_history_response_skips_later_world_state(tmp_path,
         assert memory.added_messages[-1]["content"] == out["answer"]
     order = runtime.call_order
     positions = [order.index(step) for step in (
-        "start_turn", "interaction_governance", "strict_selection", "strict_containment",
-        "strict_relationship", "timing",
+        "start_turn", "interaction_governance", "persona_containment",
+        "relationship_context", "timing",
         "complete_turn:abandoned" if failed else "complete_turn:completed",
     )]
     assert positions == sorted(set(positions))
@@ -43387,7 +42033,7 @@ def _forbid_conversation_actions(monkeypatch, runtime):
 
     for name in (
         "parse_pending_action_confirmation", "restore_pending_action_request",
-        "_resolve_strict_capability_information", "_resolve_capability_registry_context",
+        "_resolve_capability_registry_context",
         "_resolve_capability_continuation_policy", "filter_capability_descriptors_for_exposure",
         "validate_and_digest_capability_request", "authorize_and_execute_capability",
         "_attempt_capability_follow_up", "_compose_action_summary", "JellyfinActionConnector",
@@ -43402,10 +42048,9 @@ def _forbid_conversation_actions(monkeypatch, runtime):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict_information", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
 async def test_non_executing_conversation_isolates_every_action_boundary(
-    tmp_path, monkeypatch, strict_information, fallback,
+    tmp_path, monkeypatch, fallback,
 ):
     runtime = _processing_feedback_runtime()
     forbidden = _forbid_conversation_actions(monkeypatch, runtime)
@@ -43414,8 +42059,7 @@ async def test_non_executing_conversation_isolates_every_action_boundary(
     out, _, _, _ = await _run_timing_turn(
         tmp_path, runtime=runtime, memory=memory, provider=provider,
         payload=_processing_feedback_payload(), non_executing_conversation=True,
-        capability_registry_enabled=True, strict_capability_information_enabled=strict_information,
-        configured_fallback=fallback,
+        capability_registry_enabled=True, configured_fallback=fallback,
         privacy_context_enabled=True, on_processing_eligible=cues.append,
     )
     assert forbidden == []
@@ -43447,8 +42091,8 @@ async def test_non_executing_command_refusal_is_durable_and_not_global_unsupport
         tmp_path, runtime=runtime, memory=memory, payload=_processing_feedback_payload(
             messages=[{"role": "user", "content": "Restart Jellyfin."}],
         ), policy="acknowledge_then_answer", non_executing_conversation=True,
-        capability_registry_enabled=True, strict_capability_information_enabled=True,
-        privacy_context_enabled=True, on_processing_eligible=cues.append,
+        capability_registry_enabled=True, privacy_context_enabled=True,
+        on_processing_eligible=cues.append,
     )
     assert forbidden == provider.calls == cues == []
     assert out["answer"] == orchestrate_service._CONVERSATION_ONLY_REFUSAL
@@ -43804,9 +42448,8 @@ class PauseRuntime(FakeRuntime):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict_enabled", [False, True])
 async def test_explicit_pause_is_bound_durable_and_never_enters_cognition(
-    tmp_path, monkeypatch, strict_enabled,
+    tmp_path, monkeypatch,
 ):
     memory = PauseMemory()
     runtime = PauseRuntime()
@@ -43827,9 +42470,6 @@ async def test_explicit_pause_is_bound_durable_and_never_enters_cognition(
         payload=_base_payload(conversation_id="conv-1", session_transition="pause"),
         interaction_governance_enabled=True, restraint_enabled=True,
         privacy_context_enabled=True, capability_registry_enabled=True,
-        strict_capability_information_enabled=strict_enabled,
-        strict_relationship_retrieval_enabled=strict_enabled,
-        strict_world_state_authority_enabled=strict_enabled,
     )
     assert result["status"] == "ok"
     assert result["answer"] == "Paused. Send another message whenever you're ready to continue."

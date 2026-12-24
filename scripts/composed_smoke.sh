@@ -88,29 +88,6 @@ if [ "${DISTINCT_CLIENT_MEMORY_ONLY:-}" = "1" ]; then
   export COMPOSED_PERSONA_CONTAINMENT_ENABLED=true
 fi
 
-if [ "${STRICT_CAPABILITY_INFORMATION_ONLY:-}" = "1" ]; then
-  # Disposable, server-configured opt-in; ordinary smoke behavior stays disabled.
-  export COMPOSED_STRICT_CAPABILITY_INFORMATION_ENABLED=true
-  export COMPOSED_CAPABILITY_REGISTRY_ENABLED=true
-  export COMPOSED_PERSONA_CONTAINMENT_ENABLED=true
-  export COMPOSED_RESTRAINT_ENABLED=true
-fi
-
-if [ "${STRICT_RELATIONSHIP_RETRIEVAL_ONLY:-}" = "1" ]; then
-  shopt -s inherit_errexit
-  export COMPOSED_STRICT_RELATIONSHIP_RETRIEVAL_ENABLED=true
-  export COMPOSED_PERSONA_CONTAINMENT_ENABLED=true
-  export COMPOSED_RESTRAINT_ENABLED=true
-  export COMPOSED_INDEX_ASSISTANT_MESSAGES=true
-fi
-
-if [ "${STRICT_WORLD_STATE_AUTHORITY_ONLY:-}" = "1" ]; then
-  shopt -s inherit_errexit
-  export COMPOSED_STRICT_WORLD_STATE_AUTHORITY_ENABLED=true
-  export COMPOSED_PERSONA_CONTAINMENT_ENABLED=true COMPOSED_RESTRAINT_ENABLED=true
-  export COMPOSED_INDEX_ASSISTANT_MESSAGES=true
-fi
-
 cleanup() {
   local status="$?"
   if [ -n "$SCENE_ORCHESTRATOR" ]; then
@@ -4927,604 +4904,39 @@ run_transport_latency_regression() {
   provider_post /fixture/reset '{}'
 }
 
-# Read actual committed authority, not a CO trace's claim of strict success.
-# Completed turns are inspected as historical evidence, never reused as authority.
-strict_information_records() {
-  local scope="$1" trace="$2" persona="$3" proposal="$4" operation="$5" valid="$6"
-  local retrieval_at="${7:-}"
-  docker compose -f "$COMPOSE" exec -T runtime python - \
-    "$scope" "$trace" "$persona" "$proposal" "$operation" "$valid" "$retrieval_at" <<'PYCODE'
-import json
-import sqlite3
-import sys
-from datetime import datetime
-
-from models import PersonaContainmentAuthority, PersonaSelectionDecision
-from services.capability_authorization import _CAPABILITY_REGISTRY, _eligible_reason
-
-scope, info = map(json.loads, sys.argv[1:3])
-persona, proposal, operation, valid, retrieval_at = sys.argv[3:]
-with sqlite3.connect("file:/data/runtime_state.sqlite3?mode=ro", uri=True) as conn:
-    conn.row_factory = sqlite3.Row
-    session = conn.execute(
-        "SELECT * FROM conversation_runtime_sessions WHERE runtime_session_id=?",
-        (scope["runtime_session_id"],),
-    ).fetchone()
-    for key in ("owner_id", "conversation_id", "surface"):
-        assert session[key] == scope[key], "session_binding"
-    turn = conn.execute(
-        "SELECT * FROM conversation_runtime_turns WHERE runtime_turn_id=?",
-        (scope["runtime_turn_id"],),
-    ).fetchone()
-    assert turn["runtime_session_id"] == scope["runtime_session_id"], "turn_binding"
-    handled_refusal = info.get("information_outcome") == "confirmation_rejected"
-    assert turn["turn_status"] == ("completed" if valid == "true" or handled_refusal else "abandoned")
-    rows = conn.execute(
-        "SELECT * FROM conversation_runtime_events WHERE runtime_turn_id=? ORDER BY id",
-        (scope["runtime_turn_id"],),
-    ).fetchall()
-    def events(kind):
-        return [(r, json.loads(r["event_payload_json"])) for r in rows if r["event_type"] == kind]
-    started, = events("turn_started")
-    assert started[1]["request_id"] == scope["request_id"], "admitted_request"
-    assert len(events("turn_completed")) == 1, "terminal_count"
-    for kind in ("action_authority_evaluated", "action_flow_evaluated",
-                 "confirmation_challenge_evaluated"):
-        assert not events(kind), "forbidden_action_or_confirmation"
-    exposure = events("capability_authorization_evaluated")
-    if operation in {"relationship", "world_state"} and valid == "true":
-        # Ordinary chat may expose its existing read/draft tools. Exposure is
-        # neither execution nor a new strict action-authorization claim.
-        for _, decision in exposure:
-            assert decision["capability_id"] in {
-                "runtime.world_state.read", "runtime.relationship_context.read", "draft.local_message",
-            }
-            assert decision["operation_class"] in {"read", "draft"}
-            assert decision["confirmation_state"] == "not_required"
-            assert decision["challenge_ref"] is None
-    else:
-        assert not exposure, "forbidden_capability_authorization"
-    table = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='capability_confirmation_challenges'"
-    ).fetchone()
-    if table:
-        assert conn.execute(
-            "SELECT count(*) FROM capability_confirmation_challenges WHERE owner_id=? AND conversation_id=?",
-            (scope["owner_id"], scope["conversation_id"]),
-        ).fetchone()[0] == 0, "challenge_mutation"
-    governance, = events("interaction_governance_evaluated")
-    assert governance[1]["request_id"] == scope["request_id"], "governance_request"
-    expected = []
-    if valid == "true":
-        selection_row, selection_payload = events("persona_selection_resolved")[0]
-        assert len(events("persona_selection_resolved")) == 1
-        selection = PersonaSelectionDecision.model_validate(selection_payload, strict=True)
-        containment_row, containment_payload = events("persona_containment_evaluated")[0]
-        assert len(events("persona_containment_evaluated")) == 1
-        containment = PersonaContainmentAuthority.model_validate(
-            containment_payload["strict_containment"], strict=True,
-        )
-        for key, value in scope.items():
-            assert getattr(selection, key) == value, "selection_binding"
-            assert getattr(containment, key) == value, "containment_binding"
-        assert selection.governance_event_ref == governance[0]["event_id"]
-        assert selection.thread_revision == containment.thread_revision == info["thread_revision"]
-        thread = conn.execute(
-            "SELECT revision FROM conversation_runtime_threads WHERE owner_id=? AND conversation_id=?",
-            (scope["owner_id"], scope["conversation_id"]),
-        ).fetchone()
-        assert thread["revision"] == selection.thread_revision + 1, "terminal_revision"
-        assert selection.selection_ref == containment.persona_selection_ref == info["selection_ref"]
-        assert selection.active_persona_id == containment.result.active_persona_id == persona
-        assert containment_payload["active_persona_id"] == info["active_persona_id"] == persona
-        assert not selection.contextual_activation and not selection.explicit_selection_verified
-        if proposal != "any":
-            assert selection.proposed_persona_id == proposal, "expected_governance_proposal"
-            assert selection.proposal_status == "advisory", "advisory_only"
-        assert governance[0]["id"] < selection_row["id"] < containment_row["id"]
-        assert containment_row["id"] < events("turn_completed")[0][0]["id"]
-        if retrieval_at:
-            # Same-host service timestamps corroborate ordering, not latency spans.
-            assert datetime.fromisoformat(containment_row["created_at"]) < (
-                datetime.fromisoformat(retrieval_at)
-            ) < datetime.fromisoformat(events("turn_completed")[0][0]["created_at"])
-        with sqlite3.connect("file:/data/companion_contracts.sqlite3?mode=ro", uri=True) as contracts:
-            binding = contracts.execute(
-                "SELECT default_persona_id FROM surface_bindings WHERE surface_id=?",
-                (scope["surface"],),
-            ).fetchone()
-            surface = scope["surface"] if binding else "unknown"
-            if not binding:
-                binding = contracts.execute(
-                    "SELECT default_persona_id FROM surface_bindings WHERE surface_id='unknown'"
-                ).fetchone()
-            assert binding[0] == persona, "surface_bound_persona"
-        if operation not in {"relationship", "world_state"}:
-            records = [item.record for item in _CAPABILITY_REGISTRY]
-            if operation == "match":
-                records = [r for r in records if r.capability_id == "runtime.world_state.read"]
-                assert len(records) == 1, "registered_fixture"
-            expected = [r.display_name for r in records if _eligible_reason(
-                r, surface=surface, active_persona_id=persona,
-            ) is None]
-            assert info["capability_count"] == len(expected), "registry_ceiling"
-        assert len(events("timing_evaluated")) == 1, "mandatory_timing"
-    else:
-        assert not events("persona_selection_resolved")
-        assert not events("persona_containment_evaluated")
-        assert not events("timing_evaluated")
-    print(json.dumps({"examples": expected, "exposure_decisions": len(exposure), "authority_records_verified": True,
-                      "actions": 0, "challenges": 0, "terminal_events": 1}))
-PYCODE
-}
-
-# Access logs establish which real HTTP seams ran. No bodies or private logs
-# leave this helper. In particular the read executor would call world-state.
-strict_information_http_counts() {
-  docker compose -f "$COMPOSE" logs --no-color runtime bms | python3 -c '
+# Summarize runtime-owned access records for ordinary read and action checks.
+runtime_http_counts() {
+  docker compose -f "$COMPOSE" logs --no-color runtime | python3 -c '
 import collections, hashlib, json, re, sys
-paths = ["/v1/runtime/identity/resolve", "/v1/runtime/persona-containment/evaluate",
-         "/v1/capabilities/match", "/v1/capabilities/discover",
-         "/v1/world-state/resolve", "/v1/relationships/select",
-         "/v1/capabilities/authorize", "/v1/capabilities/authority",
-         "/v1/capabilities/flow", "/v1/capabilities/confirm",
-         "/v1/profiles/resolve", "/v1/internal/recall/select",
-         "/v1/internal/episodes/retrieve", "/v1/internal/immediate-history/resolve"]
 text = sys.stdin.read()
-counts = {p: len(re.findall(r"\"POST " + re.escape(p) + r" HTTP/", text)) for p in paths}
-counts["protected_memory_retrieval"] = len(re.findall(r"\"POST /v2/conversations/[^ /]+/retrieve HTTP/", text))
-counts["identity_conflicts"] = len(re.findall(r"\"POST /v1/runtime/identity/resolve HTTP/[^\"]+\" 409", text))
-counts["world_state_conflicts"] = len(re.findall(r"\"POST /v1/world-state/resolve HTTP/[^\"]+\" 409", text))
-if len(sys.argv) > 1:
-    # CR owns these completed-request access records. Preserve a prefix digest
-    # so missing/rotated logs cannot masquerade as a valid before/after delta.
-    access = []
-    for line in text.splitlines():
-        service, separator, message = line.partition("|")
-        if not separator or not service.strip().startswith("runtime"):
-            continue
-        candidate = re.fullmatch(r"\s*INFO:\s+\S+\s+-\s*(.*)", message)
-        if candidate is None:
-            continue
-        match = re.fullmatch(
-            r"\"([A-Z]+) ([^ \"\x00-\x20]+) HTTP/[0-9]\.[0-9]\" ([1-5][0-9]{2})(?: [^\r\n]*)?",
-            candidate[1])
-        assert match is not None, "incomplete or malformed CR access log"
-        access.append(" ".join(match.groups()))
-    assert access, "missing CR service access logs"
-    digest = lambda rows: hashlib.sha256(json.dumps(rows).encode()).hexdigest()
-    baseline = json.loads(sys.argv[1])
-    counts["runtime_access"] = {
-        "count": len(access), "digest": digest(access),
-        "prefix_digest": digest(access[:baseline.get("count", 0)]),
-        "operations": dict(collections.Counter(access)),
-    }
-print(json.dumps(counts))' "${@}"
+counts = {}
+# CR owns these completed-request access records. Preserve a prefix digest
+# so missing/rotated logs cannot masquerade as a valid before/after delta.
+access = []
+for line in text.splitlines():
+    service, separator, message = line.partition("|")
+    if not separator or not service.strip().startswith("runtime"):
+        continue
+    candidate = re.fullmatch(r"\s*INFO:\s+\S+\s+-\s*(.*)", message)
+    if candidate is None:
+        continue
+    match = re.fullmatch(
+        r"\"([A-Z]+) ([^ \"\x00-\x20]+) HTTP/[0-9]\.[0-9]\" ([1-5][0-9]{2})(?: [^\r\n]*)?",
+        candidate[1])
+    assert match is not None, "incomplete or malformed CR access log"
+    access.append(" ".join(match.groups()))
+assert access, "missing CR service access logs"
+digest = lambda rows: hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+baseline = json.loads(sys.argv[1])
+counts["runtime_access"] = {
+    "count": len(access), "digest": digest(access),
+    "prefix_digest": digest(access[:baseline.get("count", 0)]),
+    "operations": dict(collections.Counter(access)),
+}
+print(json.dumps(counts))' "$1"
 }
 
-strict_information_binding_fixture() {
-  local mode="$1" original="${2:-null}"
-  docker compose -f "$COMPOSE" exec -T runtime python - "$mode" "$original" <<'PYCODE'
-import json
-import sqlite3
-import sys
-
-mode, snapshot = sys.argv[1:]
-with sqlite3.connect("file:/data/companion_contracts.sqlite3?mode=rw", uri=True) as conn:
-    conn.row_factory = sqlite3.Row
-    def row():
-        return dict(conn.execute("SELECT * FROM surface_bindings WHERE surface_id='dev'").fetchone())
-    if mode == "corrupt":
-        original = row()
-        assert original["surface_type"] == "developer_surface"
-        assert conn.execute(
-            "UPDATE surface_bindings SET surface_type='' WHERE surface_id='dev' AND surface_type=?",
-            (original["surface_type"],),
-        ).rowcount == 1
-        assert row() != original
-        print(json.dumps(original, sort_keys=True))
-    else:
-        original = json.loads(snapshot)
-        assert conn.execute(
-            "UPDATE surface_bindings SET surface_type=? WHERE surface_id='dev' AND surface_type=''",
-            (original["surface_type"],),
-        ).rowcount == 1
-        assert row() == original, "exact_fixture_restore"
-PYCODE
-}
-
-run_strict_information_case() {
-  local tag="$1" surface="$2" persona="$3" proposal="$4" operation="$5" text="$6"
-  local valid="${7:-true}" confirmation='null'
-  local owner="strict-info-$tag-owner" client="strict-info-$tag-client"
-  local conversation response request answer trace info session turn scope records expected before after
-  local work result retained=1
-  if [ "$tag" = confirmation ]; then
-    confirmation='{"challenge_ref":"disposable-unissued-challenge","capability_id":"jellyfin_restart","argument_digest":"fixture-digest","confirmed":true}'
-  fi
-  conversation="$(create_conversation "$owner" "$client")"
-  configure_surface_permission "$owner" "$surface" true true false
-  provider_post /fixture/reset '{}'
-  before="$(strict_information_http_counts)"
-  response="$(co_post "$(jq -nc --arg owner "$owner" --arg client "$client" \
-    --arg conversation "$conversation" --arg surface "$surface" --arg text "$text" \
-    --argjson confirmation "$confirmation" '{owner_id:$owner,client_id:$client,
-      conversation_id:$conversation,surface:$surface,messages:[{role:"user",content:$text}],
-      capability_confirmation:$confirmation}')")"
-  after="$(strict_information_http_counts)"
-  request="$(jq -er .request_id <<<"$response")"
-  answer="$(jq -er .answer <<<"$response")"
-  jq -e '.selected_model=="not_called" and .sources==[]' <<<"$response" >/dev/null
-  trace="$(fetch_trace "$request")"
-  info="$(jq -ce .retrieval.prompt_assembly.capability_information <<<"$trace")"
-  jq -e '.mode=="strict" and .requested==true and .action_dispatch=="suppressed"
-    and .provider_dispatch=="suppressed" and .protected_consumer_authority=="not_requested"
-    and .assistant_persistence=="succeeded" and .runtime_completion=="succeeded"' <<<"$info" >/dev/null
-  session="$(jq -er .retrieval.prompt_assembly.runtime_session.runtime_session_id <<<"$trace")"
-  turn="$(jq -er .retrieval.prompt_assembly.turn_state.runtime_turn_id <<<"$trace")"
-  scope="$(jq -nc --arg request "$request" --arg owner "$owner" --arg conversation "$conversation" \
-    --arg surface "$surface" --arg session "$session" --arg turn "$turn" \
-    '{request_id:$request,owner_id:$owner,conversation_id:$conversation,surface:$surface,
-      runtime_session_id:$session,runtime_turn_id:$turn}')"
-  records="$(strict_information_records "$scope" "$info" "$persona" "$proposal" "$operation" "$valid")"
-  if [ "$valid" = true ]; then
-    jq -e '.status=="validated" and .selection_status=="validated"
-      and .containment_status=="validated" and .contextual_activation==false
-      and .response_status=="committed"' <<<"$info" >/dev/null
-    expected="$(jq -er 'if (.examples|length)>0 then
-      "Available capability information: " + (.examples|join(", ")) + ". This is information only; no action was taken."
-      else "No eligible capability information is available here. No action was taken." end' <<<"$records")"
-    # Preserve stronger timing outcomes instead of weakening policy for a fixture.
-    if [ "$(jq -r .information_outcome <<<"$info")" = timing_displaced ]; then
-      [[ "$tag" = dev_timing || "$tag" = technical_proposal ]]
-      jq -e '.status=="degraded"' <<<"$response" >/dev/null
-      jq -e '.retrieval.prompt_assembly.runtime_timing.result.timing_policy
-        | IN("ask_clarifying_question","pause_or_wait","yield_to_user","close_turn")' <<<"$trace" >/dev/null
-      test "$answer" != "$expected"
-    else
-      test "$tag" != dev_timing
-      test "$answer" = "$expected"
-      jq -e '.status=="ok"' <<<"$response" >/dev/null
-    fi
-  elif [ "$tag" = confirmation ]; then
-    jq -e '.status=="failed"' <<<"$response" >/dev/null
-    test "$answer" = "This capability information path cannot accept action confirmation. No action was taken."
-    jq -e '.information_outcome=="confirmation_rejected" and .selection_status=="not_requested"
-      and .containment_status=="not_requested" and .reason_code=="strict_confirmation_unavailable"
-      and .status=="failed" and .response_status=="committed"' <<<"$info" >/dev/null
-  else
-    jq -e '.status=="failed"' <<<"$response" >/dev/null
-    test "$answer" = "Capability information is unavailable. No action was taken."
-    jq -e '.status=="failed" and .selection_status=="failed" and .containment_status=="not_requested"
-      and .reason_code=="authority_conflict" and .response_status=="failed"' <<<"$info" >/dev/null
-    retained=0
-  fi
-  # An executor or legacy downgrade would cross one of these HTTP barriers.
-  jq -en --argjson before "$before" --argjson after "$after" --arg tag "$tag" \
-    --arg operation "$operation" --argjson valid "$valid" '
-    all($after|keys[]; ($after[.]-$before[.]) ==
-      (if .=="/v1/runtime/identity/resolve" then (if $tag=="confirmation" then 0 else 1 end)
-       elif .=="/v1/runtime/persona-containment/evaluate" then (if $valid then 1 else 0 end)
-       elif .==("/v1/capabilities/"+$operation) then (if $valid then 1 else 0 end)
-       elif .=="identity_conflicts" then (if $valid or $tag=="confirmation" then 0 else 1 end)
-       else 0 end))' >/dev/null
-  jq -e '.calls==[]' <<<"$(fetch_provider_calls "$request")" >/dev/null
-  test "$(psql_exec -At -c "SELECT count(*) FROM work_items WHERE owner_id='$owner' AND request_id='$request';")" = 1
-  work="$(psql_exec -At -c "SELECT work_id FROM work_items WHERE owner_id='$owner' AND request_id='$request';")"
-  result="$(co_work_result "$owner" "$conversation" "$work")"
-  assert_public_work "$result" "$work" "$conversation" "$request"
-  if [ "$retained" = 1 ]; then
-    assert_persisted_answer_matches "$conversation" "$request" "$answer"
-    assert_request_persistence_counts "$conversation" "$request" 0
-    jq -e --arg answer "$answer" '.state=="completed" and .result.answer==$answer' <<<"$result" >/dev/null
-    assert_exact_canonical_result "$result"
-  else
-    # Genuine failed work must retain BMS's existing provisional-message cleanup.
-    jq -e '.state=="failed" and .failure_code=="dependency_unavailable" and .result==null' <<<"$result" >/dev/null
-    test "$(psql_exec -At -c "SELECT count(*) FROM messages WHERE conversation_id='$conversation' AND role='assistant';")" = 0
-    test "$(psql_exec -At -c "SELECT count(*) FROM traces WHERE conversation_id='$conversation' AND request_id='$request';")" = 1
-    test "$(psql_exec -At -c "SELECT count(*) FROM claim_records WHERE conversation_id='$conversation' AND request_id='$request';")" = 0
-  fi
-  test "$(psql_exec -At -c "SELECT count(*) FROM messages WHERE conversation_id='$conversation' AND role='user';")" = 1
-  jq -e '.state=="idle" and .active_runtime_turn_id==null' \
-    <<<"$(runtime_thread_snapshot "$owner" "$conversation")" >/dev/null
-  # Strict structural trace contains neither descriptors nor private input/policy.
-  jq -e --arg text "$text" '((tojson|contains($text))|not)
-    and all(keys[]; IN("mode","requested","status","selection_status","containment_status",
-      "information_outcome","action_dispatch","provider_dispatch","reason_code",
-      "protected_consumer_authority","selection_ref","active_persona_id","thread_revision",
-      "proposal_status","contextual_activation","operation","capability_count",
-      "assistant_persistence","runtime_completion","response_status"))' <<<"$info" >/dev/null
-  echo "Strict capability information $tag: durable_records_verified=true authority_status=$(jq -r .status <<<"$info") outcome=$(jq -r .information_outcome <<<"$info") work=$(jq -r .state <<<"$result") providers=0 actions=0 challenges=0 assistant_messages=$retained traces=1 claims=0 terminal_events=1 idle=true"
-}
-
-run_strict_capability_information_scenario() {
-  run_strict_information_case dev_match dev technical_architect any match 'What does read runtime world state do?'
-  run_strict_information_case dev_timing dev technical_architect any match 'Read runtime world state.'
-  run_strict_information_case web_match web general_assistant any match 'What does read runtime world state do?'
-  run_strict_information_case unknown_match unknown general_assistant any match 'What does read runtime world state do?'
-  run_strict_information_case unregistered_match unregistered_surface general_assistant any match 'What does read runtime world state do?'
-  run_strict_information_case technical_proposal web general_assistant technical_architect match 'This keeps failing!! Read runtime world state.'
-  run_strict_information_case supportive_proposal dev technical_architect personal_companion match 'Read runtime world state. That was wrong in the report.'
-  run_strict_information_case dev_discovery dev technical_architect any discover 'What can you do?'
-  run_strict_information_case web_discovery web general_assistant any discover 'What can you do?'
-  run_strict_information_case confirmation dev technical_architect any match 'What does read runtime world state do?' false
-  (
-    # Restore only our changed field, including on assertion failure; parent trap
-    # still owns disposal of the entire isolated composition.
-    original="$(strict_information_binding_fixture corrupt)"
-    trap 'strict_information_binding_fixture restore "$original" >/dev/null' EXIT
-    run_strict_information_case malformed_binding dev technical_architect any match 'What does read runtime world state do?' false
-  )
-  echo "Strict capability information matrix: actual_services=true selection_containment_bound=true advisory_only=true discovery_bounded=true timing_precedence=true confirmation_rejected=true malformed_fail_closed=true fixture_restored=true executors=0 latency_benchmark=false"
-}
-
-# Register real relationship policy and canonical memory through their owners.
-strict_relationship_seed() {
-  local owner="$1" client="$2" memory_conversation="$3" empty="$4" fixture='[]'
-  local kind scope sensitivity mentionability personas label text entity relationship message row
-  if [ "$empty" = true ]; then echo '[]'; return; fi
-  for kind in project operations personal persona restricted suppressed; do
-    scope=project_context sensitivity=medium mentionability=mentionable personas='[]'
-    label="PRIVATE-RELATIONSHIP-$kind" text="PRIVATE-RELATIONSHIP-$kind"
-    case "$kind" in
-      project) label='Permitted project anchor'; text='Allowed relationship note: the project repository is ready.' ;;
-      operations) scope=operations_context; label='OPERATIONS-RELATIONSHIP-NOTE'; text="$label" ;;
-      personal) scope=personal_context ;;
-      persona) personas='["personal_companion"]' ;;
-      restricted) sensitivity=restricted ;;
-      suppressed) mentionability=suppress_by_default ;;
-    esac
-    relationship="rel-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
-    for entity in "$relationship-subject" "$relationship-object"; do
-      cr_post /v1/relationships/entities/upsert "$(jq -nc --arg owner "$owner" \
-        --arg entity "$entity" --arg entity_label "$label" --arg conversation "$memory_conversation" '{request_id:"fixture-register",
-          owner_id:$owner,conversation_id:$conversation,surface:"dev",entity:{entity_id:$entity,entity_type:"project",
-          canonical_label:$entity_label,domain:"project",source_type:"trusted_config",source_ref:"fixture"}}')" >/dev/null
-    done
-    cr_post /v1/relationships/edges/upsert "$(jq -nc --arg owner "$owner" \
-      --arg relationship "$relationship" --arg scope "$scope" --arg sensitivity "$sensitivity" --arg conversation "$memory_conversation" \
-      --arg mentionability "$mentionability" --argjson personas "$personas" '{
-        request_id:"fixture-register",owner_id:$owner,conversation_id:$conversation,surface:"dev",edge:{
-          relationship_id:$relationship,subject_entity_id:($relationship+"-subject"),
-          object_entity_id:($relationship+"-object"),relationship_type:"uses",
-          relationship_scope:$scope,source_type:"trusted_config",source_refs_json:["fixture"],
-          confidence:0.95,status:"active",sensitivity_level:$sensitivity,
-          mentionability:$mentionability,allowed_persona_scopes_json:$personas}}')" >/dev/null
-    # Every record has the same permitted general domain and medium sensitivity.
-    # Denials below must therefore come from relationship filtering, not this tag.
-    message="$(bms_post "/v1/conversations/$memory_conversation/messages" "$(jq -nc \
-      --arg owner "$owner" --arg client "$client" --arg text "$text" \
-      --arg relationship "$relationship" --arg scope "$scope" '{owner_id:$owner,
-        client_id:$client,role:"assistant",content:$text,policy_metadata:{
-          memory_domains:["general"],sensitivity:"medium",content_class:"document",
-          relationship_ids:[$relationship],relationship_scopes:[$scope]}}')" | jq -er .message_id)"
-    insert_memory_item "$owner" message "$message" active
-    row="$(jq -nc --arg kind "$kind" --arg relationship "$relationship" --arg message "$message" \
-      --arg text "$text" '{kind:$kind,relationship:$relationship,message:$message,text:$text}')"
-    fixture="$(jq -nc --argjson fixture "$fixture" --argjson row "$row" '$fixture+[$row]')"
-  done
-  echo "$fixture"
-}
-
-run_strict_relationship_case() {
-  local tag="$1" surface="$2" persona="$3" proposal="$4" text="$5" empty="${6:-false}" valid="${7:-true}"
-  local owner="strict-rel-$tag-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" client="strict-rel-client"
-  local conversation memory_conversation fixture response request answer trace authority session turn scope
-  local before after work result calls records expected_ids expected_relationships expected_answer bms_record='' response_file pid
-  local advisory_stop=false retrieved=false bms_verified=false
-  conversation="$(create_conversation "$owner" "$client")"
-  # Containment may narrow owner retrieval to this conversation. Seed inside
-  # that existing ceiling rather than weakening it to reach another thread.
-  memory_conversation="$conversation"
-  configure_surface_permission "$owner" "$surface" true true false
-  fixture="$(strict_relationship_seed "$owner" "$client" "$memory_conversation" "$empty")"
-  expected_ids="$(jq -c --arg surface "$surface" '[.[] | select(.kind=="project" or (.kind=="operations" and $surface=="dev")) | .message] | sort' <<<"$fixture")"
-  expected_relationships="$(jq -c --arg surface "$surface" '[.[] | select(.kind=="project" or (.kind=="operations" and $surface=="dev")) | .relationship] | sort' <<<"$fixture")"
-  expected_answer='Allowed relationship note: the project repository is ready.'
-  if [ "$empty" = true ]; then expected_answer='No retained relationship context was found.'; fi
-  provider_post /fixture/reset '{}'
-  provider_post /fixture/next-answer "$(jq -nc --arg answer "$expected_answer" '{answer:$answer}')"
-  if [ "$valid" = true ]; then
-    # Observe BMS's actual committed retrieval diagnostic before CO replaces it
-    # with final trace data. This is an inspection window, never a latency sample.
-    provider_post /fixture/delay-next-primary '{"delay_ms":5000}'
-  fi
-  before="$(strict_information_http_counts)"
-  response_file="$COMPOSED_SMOKE_TMP/relationship-$tag.json"
-  co_post "$(jq -nc --arg owner "$owner" --arg client "$client" --arg conversation "$conversation" \
-    --arg surface "$surface" --arg text "$text" '{owner_id:$owner,client_id:$client,
-      conversation_id:$conversation,surface:$surface,messages:[{role:"user",content:$text}],
-      sensitivity:"private",retrieval:{k:8,min_score:0,scope:"owner",time_window:"all",retrieval_mode:"balanced"}}')" >"$response_file" &
-  pid=$!
-  if [ "$valid" = true ]; then
-    for _ in $(seq 1 100); do
-      bms_record="$(psql_exec -At -c "SELECT json_build_object('request_id',request_id,'created_at',created_at,'retrieval',retrieval_json) FROM traces WHERE owner_id='$owner' AND conversation_id='$conversation' AND surface='bms-retrieval';")"
-      if [ -n "$bms_record" ]; then break; fi
-      if ! kill -0 "$pid" 2>/dev/null; then break; fi
-      sleep 0.05
-    done
-  fi
-  wait "$pid"
-  response="$(cat "$response_file")"
-  after="$(strict_information_http_counts)"
-  request="$(jq -er .request_id <<<"$response")"
-  answer="$(jq -er .answer <<<"$response")"
-  trace="$(fetch_trace "$request")"
-  authority="$(jq -ce .retrieval.prompt_assembly.turn_state.relationship_authority <<<"$trace")"
-  session="$(jq -er .retrieval.prompt_assembly.runtime_session.runtime_session_id <<<"$trace")"
-  turn="$(jq -er .retrieval.prompt_assembly.turn_state.runtime_turn_id <<<"$trace")"
-  scope="$(jq -nc --arg request "$request" --arg owner "$owner" --arg conversation "$conversation" \
-    --arg surface "$surface" --arg session "$session" --arg turn "$turn" \
-    '{request_id:$request,owner_id:$owner,conversation_id:$conversation,surface:$surface,
-      runtime_session_id:$session,runtime_turn_id:$turn}')"
-  calls="$(fetch_provider_calls "$request")"
-  jq -nc --arg tag "$tag" --argjson response "$response" --argjson calls "$calls" \
-    --arg expected "$expected_answer" '{check:"relationship_response",case:$tag,status:$response.status,
-      provider_called:($response.selected_model!="not_called"),answer_matches:($response.answer==$expected),
-      provider_calls:($calls.calls|length)}'
-  retrieved="$(jq -nr --argjson before "$before" --argjson after "$after" \
-    '$after.protected_memory_retrieval-$before.protected_memory_retrieval==1')"
-  jq -nc --arg tag "$tag" --argjson before "$before" --argjson after "$after" \
-    '{check:"relationship_http",case:$tag,counts:($after|with_entries(.value-=$before[.key]))}'
-  if [[ "$tag" = technical || "$tag" = supportive ]] && \
-      jq -e '.status=="degraded" and .selected_model=="not_called"' <<<"$response" >/dev/null; then
-    # Advisory classification may truthfully select a stronger server-owned
-    # timing outcome. It must not be weakened merely to exercise a provider.
-    advisory_stop=true
-  fi
-  if [ "$advisory_stop" = true ]; then
-    jq -e '.status=="validated" and .selection_status=="validated"
-      and .containment_status=="validated" and .relationship_status=="validated"
-      and .contextual_activation==false' <<<"$authority" >/dev/null
-    jq -e '.retrieval.prompt_assembly.runtime_timing.result.timing_policy |
-      IN("ask_clarifying_question","pause_or_wait","yield_to_user","close_turn")' <<<"$trace" >/dev/null
-    records="$(strict_information_records "$scope" "$authority" "$persona" "$proposal" relationship true)"
-    jq -e '.calls==[]' <<<"$calls" >/dev/null
-    if [ -n "$bms_record" ]; then
-      jq -e '.retrieval.reason_codes|index("mandatory_containment_applied")!=null' <<<"$bms_record" >/dev/null
-      bms_verified=true
-    fi
-    jq -en --argjson fixture "$fixture" --arg answer "$answer" --argjson trace "$trace" '
-      all($fixture[] | select(.kind!="project"); . as $item |
-        (($answer|contains($item.text))|not) and (($trace|tojson|contains($item.text))|not))' >/dev/null
-    assert_persisted_answer_matches "$conversation" "$request" "$answer"
-    assert_request_persistence_counts "$conversation" "$request" 0
-  elif [ "$valid" = true ]; then
-    jq -e '.status=="ok" and .selected_model!="not_called"' <<<"$response" >/dev/null
-    test "$answer" = "$expected_answer"
-    jq -e '.status=="validated" and .relationship_status=="validated"
-      and .selection_status=="validated" and .containment_status=="validated"
-      and .contextual_activation==false' <<<"$authority" >/dev/null
-    # Captured directly from BMS, not CO. It proves BMS received mandatory policy.
-    test -n "$bms_record"
-    jq -e --arg request "$request" '.request_id==$request
-      and .retrieval.status=="ok" and (.retrieval.reason_codes|index("mandatory_containment_applied"))!=null' <<<"$bms_record" >/dev/null
-    bms_verified=true
-    records="$(strict_information_records "$scope" "$authority" "$persona" "$proposal" relationship true \
-      "$(jq -er .created_at <<<"$bms_record")")"
-    jq -c --argjson ids "$expected_ids" --argjson relationships "$expected_relationships" --arg persona "$persona" '{
-      check:"relationship_consumer",recent_count:(.retrieval.bundle.recent|length),expected_count:($ids|length),
-      recent_equal:(([.retrieval.bundle.recent[].message_id]|sort)==$ids),
-      persona_equal:(.retrieval.prompt_assembly.runtime_identity.active_persona_id==$persona),
-      strict_contract:(.retrieval.prompt_assembly.relationship_context.selection_contract=="strict_turn"),
-      relationships_equal:((.retrieval.prompt_assembly.relationship_context.relationship_edges_used|sort)==$relationships),
-      projection_equal:((.retrieval.prompt_assembly.retrieval_dispatch.relationship_scope_projection.relationship_ids|sort)==$relationships),
-      retrieval_issued:.retrieval.prompt_assembly.retrieval_dispatch.bms_retrieval_call_issued,
-      suppression_reason:.retrieval.prompt_assembly.retrieval_dispatch.suppression_or_dependency_reason,
-      restraint_policy:.retrieval.prompt_assembly.restraint.restraint_policy,
-      result_boundary:.retrieval.prompt_assembly.result_boundary}' <<<"$trace"
-    jq -c '{check:"bms_retrieval",canonical_used:.retrieval.canonical_used,
-      reasons:.retrieval.reason_codes,provenance:.retrieval.provenance_summary,
-      validation:.retrieval.validation}' <<<"$bms_record"
-    jq -e --argjson ids "$expected_ids" --argjson relationships "$expected_relationships" --arg persona "$persona" '
-      ([.retrieval.bundle.recent[].message_id]|sort)==$ids
-      and (.retrieval.bundle.semantic|length)==0
-      and .retrieval.prompt_assembly.runtime_identity.active_persona_id==$persona
-      and .retrieval.prompt_assembly.relationship_context.selection_contract=="strict_turn"
-      and .retrieval.prompt_assembly.relationship_context.persona_selection_ref==.retrieval.prompt_assembly.turn_state.relationship_authority.selection_ref
-      and (.retrieval.prompt_assembly.relationship_context.relationship_edges_used|sort)==$relationships
-      and .retrieval.prompt_assembly.retrieval_dispatch.bms_retrieval_call_issued==true
-      and (.retrieval.prompt_assembly.retrieval_dispatch.relationship_scope_projection.relationship_ids|sort)==$relationships
-      and .retrieval.prompt_assembly.retrieval_dispatch.relationship_projection_applied==($relationships|length>0)' <<<"$trace" >/dev/null
-    jq -e --argjson fixture "$fixture" --argjson ids "$expected_ids" '
-      ([.retrieval.bundle.recent[].message_id,.retrieval.bundle.semantic[].message_id]|unique) as $retained |
-      all($fixture[]; . as $item | (($retained|index($item.message))!=null)==(($ids|index($item.message))!=null))
-      and .retrieval.prompt_assembly.result_boundary.input_counts==.retrieval.prompt_assembly.result_boundary.retained_counts
-      and .retrieval.prompt_assembly.result_boundary.omission_counts_by_reason=={}
-      and .retrieval.prompt_assembly.capabilities.executor_call_count==0
-      and .retrieval.prompt_assembly.capabilities.dispatch_completed==false' <<<"$trace" >/dev/null
-    jq -e '.calls|length==1 and all(.[]; .kind=="chat" and .tool_count<=3 and .status=="ok")' <<<"$calls" >/dev/null
-    jq -en --argjson fixture "$fixture" --argjson ids "$expected_ids" --argjson calls "$calls" \
-      --argjson trace "$trace" --arg answer "$answer" '
-      ($calls.calls[0].normalized_messages|map(.content)|join("\n")) as $prompt |
-      all($fixture[]; . as $item | if ($ids|index($item.message)) then ($prompt|contains($item.text))
-        else (($prompt|contains($item.text))|not) and (($answer|contains($item.text))|not)
-          and (($trace|tojson|contains($item.text))|not) end)' >/dev/null
-    assert_persisted_answer_matches "$conversation" "$request" "$answer"
-    assert_request_persistence_counts "$conversation" "$request" 0
-  else
-    jq -e '.status=="failed" and .selected_model=="not_called" and .sources==[]' <<<"$response" >/dev/null
-    test "$answer" = 'Relationship context is unavailable. No action was taken.'
-    jq -e '.status=="failed" and .selection_status=="failed"
-      and .containment_status=="not_requested" and .relationship_status=="not_requested"
-      and .runtime_completion=="succeeded"' <<<"$authority" >/dev/null
-    records="$(strict_information_records "$scope" "$authority" "$persona" any relationship false)"
-    jq -e '.calls==[]' <<<"$calls" >/dev/null
-    test "$(psql_exec -At -c "SELECT count(*) FROM messages WHERE conversation_id='$conversation' AND role='assistant';")" = 0
-    test "$(psql_exec -At -c "SELECT count(*) FROM traces WHERE conversation_id='$conversation' AND request_id='$request';")" = 1
-  fi
-  # Actual HTTP counts prove no second selection, legacy retry or action path.
-  jq -en --argjson before "$before" --argjson after "$after" --argjson valid "$valid" \
-    --argjson both "${COMPOSED_STRICT_CAPABILITY_INFORMATION_ENABLED:-false}" \
-    --argjson advisory_stop "$advisory_stop" --argjson retrieved "$retrieved" \
-    --argjson exposures "$(jq .exposure_decisions <<<"$records")" '
-    ($after["/v1/runtime/identity/resolve"]-$before["/v1/runtime/identity/resolve"])==1
-    and ($after.identity_conflicts-$before.identity_conflicts)==(if $valid then 0 else 1 end)
-    and ($after["/v1/runtime/persona-containment/evaluate"]-$before["/v1/runtime/persona-containment/evaluate"])==(if $valid then 1 else 0 end)
-    and ($after["/v1/relationships/select"]-$before["/v1/relationships/select"])==(if $valid then 1 else 0 end)
-    and ($after.protected_memory_retrieval-$before.protected_memory_retrieval)==(if $retrieved then 1 else 0 end)
-    and ($after["/v1/capabilities/match"]-$before["/v1/capabilities/match"])==(if $valid and $both then 1 else 0 end)
-    and ($after["/v1/capabilities/authorize"]-$before["/v1/capabilities/authorize"])==$exposures
-    and (if $advisory_stop then ($after["/v1/world-state/resolve"]-$before["/v1/world-state/resolve"]|IN(0,1))
-      else ($after["/v1/world-state/resolve"]-$before["/v1/world-state/resolve"])==(if $valid then 1 else 0 end) end)
-    and all(["/v1/capabilities/authority","/v1/capabilities/flow","/v1/capabilities/confirm"][]; $after[.] == $before[.])
-    and (if $valid then true else all(["/v1/profiles/resolve","/v1/internal/recall/select",
-      "/v1/internal/episodes/retrieve","/v1/internal/immediate-history/resolve"][]; $after[.] == $before[.]) end)' >/dev/null
-  work="$(psql_exec -At -c "SELECT work_id FROM work_items WHERE owner_id='$owner' AND request_id='$request';")"
-  result="$(co_work_result "$owner" "$conversation" "$work")"
-  assert_public_work "$result" "$work" "$conversation" "$request"
-  if [ "$valid" = true ]; then
-    jq -e --arg answer "$answer" '.state=="completed" and .result.answer==$answer' <<<"$result" >/dev/null
-    assert_exact_canonical_result "$result"
-  else
-    jq -e '.state=="failed" and .result==null and .failure_code=="dependency_unavailable"' <<<"$result" >/dev/null
-  fi
-  jq -e '.state=="idle" and .active_runtime_turn_id==null' <<<"$(runtime_thread_snapshot "$owner" "$conversation")" >/dev/null
-  echo "Strict relationship $tag: authority_records_verified=true eligible_scope_only=true bms_policy_verified=$bms_verified timing_stop=$advisory_stop providers=$(jq '.calls|length' <<<"$calls") actions=0 challenges=0 no_downgrade=true work=$(jq -r .state <<<"$result") idle=true"
-}
-
-run_strict_relationship_scenario() {
-  run_strict_relationship_case authorized dev technical_architect any 'What do you remember about this project?'
-  run_strict_relationship_case web web general_assistant any 'What do you remember about this project?'
-  run_strict_relationship_case unknown unregistered_surface general_assistant any 'What do you remember about this project?'
-  run_strict_relationship_case empty dev technical_architect any 'What do you remember about this project?' true
-  run_strict_relationship_case technical web general_assistant technical_architect 'This server keeps failing!! What do you remember about this project?'
-  run_strict_relationship_case supportive dev technical_architect personal_companion 'What do you remember about this project? I got this wrong.'
-  (
-    original="$(strict_information_binding_fixture corrupt)"
-    trap 'strict_information_binding_fixture restore "$original" >/dev/null' EXIT
-    run_strict_relationship_case malformed dev technical_architect any 'What do you remember about this project?' true false
-  )
-  export COMPOSED_STRICT_CAPABILITY_INFORMATION_ENABLED=true COMPOSED_CAPABILITY_REGISTRY_ENABLED=true
-  docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
-  wait_for_http http://127.0.0.1:14361/healthz
-  run_strict_relationship_case both dev technical_architect any 'What do you remember about this project?'
-  run_strict_information_case dev_match dev technical_architect any match 'What does read runtime world state do?'
-  run_strict_information_case confirmation dev technical_architect any match 'What does read runtime world state do?' false
-  # Exercise the ordinary default-disabled policy after the focused opt-in.
-  export COMPOSED_STRICT_RELATIONSHIP_RETRIEVAL_ENABLED=false COMPOSED_STRICT_CAPABILITY_INFORMATION_ENABLED=false
-  export COMPOSED_CAPABILITY_REGISTRY_ENABLED=false COMPOSED_PERSONA_CONTAINMENT_ENABLED=false COMPOSED_RESTRAINT_ENABLED=false
-  docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
-  wait_for_http http://127.0.0.1:14361/healthz
-  local owner="strict-rel-legacy" conversation response request trace diagnostics
-  conversation="$(create_conversation "$owner" legacy-client)"
-  configure_surface_permission "$owner" dev true true false
-  provider_post /fixture/reset '{}'
-  response="$(co_post "$(jq -nc --arg owner "$owner" --arg conversation "$conversation" '{owner_id:$owner,
-    conversation_id:$conversation,surface:"dev",messages:[{role:"user",content:"What does this function do?"}]}')")"
-  jq -e '.status=="ok"' <<<"$response" >/dev/null
-  request="$(jq -er .request_id <<<"$response")"
-  trace="$(fetch_trace "$request")"
-  jq -e '.retrieval.prompt_assembly.turn_state.relationship_authority==null' <<<"$trace" >/dev/null
-  diagnostics="$(fetch_runtime_diagnostics "$(jq -er .retrieval.prompt_assembly.runtime_session.runtime_session_id <<<"$trace")")"
-  jq -e '[.events[]|select(.event_type=="persona_selection_resolved")]|length==0' <<<"$diagnostics" >/dev/null
-  assert_persisted_answer_matches "$conversation" "$request" "$(jq -er .answer <<<"$response")"
-  echo 'Strict relationship matrix: actual_services=true authority_ordered=true scope_restricted=true empty_valid=true advisory_only=true malformed_fail_closed=true fixture_restored=true both_gates=true refusal_durable=true default_legacy=true actions=0 contextual_activation=false latency_benchmark=false'
-}
-
-# Bounded disposable world-state records; values are neutral test sentinels.
-strict_world_state_seed() {
+world_state_read_seed() {
   local owner="$1" conversation="$2" kind domain value freshness sensitivity entity attribute body
   local result='[]' response
   for kind in project repository secret stale expired conflict_a conflict_b health; do
@@ -5553,33 +4965,6 @@ strict_world_state_seed() {
       '.+[{kind:$kind,value:$value,id:$claim.world_state_claim_id}]' <<<"$result")"
   done
   echo "$result"
-}
-
-# Corrupt only a disposable owner's row, then restore the entire row exactly.
-strict_world_state_fixture() {
-  docker compose -f "$COMPOSE" exec -T runtime python - "$1" "$2" "${3:-null}" <<'PYCODE'
-import json, sqlite3, sys
-mode, owner, original = sys.argv[1:]
-with sqlite3.connect('/data/runtime_state.sqlite3') as db:
-    db.row_factory = sqlite3.Row
-    if mode == 'corrupt':
-        row = dict(db.execute("SELECT * FROM runtime_world_state_claims WHERE owner_id=? "
-                              "AND entity_id='fixture-repository'", (owner,)).fetchone())
-        assert row['freshness_state'] == 'fresh'
-        db.execute("UPDATE runtime_world_state_claims SET freshness_state='invalid_fixture' "
-                   "WHERE owner_id=? AND world_state_claim_id=?", (owner,row['world_state_claim_id']))
-        print(json.dumps(row))
-    else:
-        row = json.loads(original)
-        assert row['owner_id'] == owner
-        db.execute("UPDATE runtime_world_state_claims SET freshness_state=? WHERE owner_id=? "
-                   "AND world_state_claim_id=? AND freshness_state='invalid_fixture'",
-                   (row['freshness_state'],owner,row['world_state_claim_id']))
-        restored = dict(db.execute("SELECT * FROM runtime_world_state_claims WHERE owner_id=? "
-                                   "AND world_state_claim_id=?",(owner,row['world_state_claim_id'])).fetchone())
-        assert restored == row, 'fixture_restoration'
-        print('{"fixture_restored":true}')
-PYCODE
 }
 
 # Supplemental attribution at the existing CR HTTP boundary, never execution
@@ -5801,13 +5186,13 @@ run_world_state_read_case() (
   local observation="$COMPOSED_SMOKE_TMP/world-read-$tag.jsonl"
   conversation="$(create_conversation "$owner" world-read-client)"
   configure_surface_permission "$owner" "$surface" true true false
-  fixture="$(strict_world_state_seed "$owner" "$conversation")"
+  fixture="$(world_state_read_seed "$owner" "$conversation")"
   before="$(world_state_read_records "$owner" "$conversation" '')"
   provider_post /fixture/reset '{}'
   # Preparation only holds a matching call; it cannot produce a proposal until
   # admitted BMS work supplies the server-owned request ID and that call is bound.
   provider_post /fixture/next-answer "$(jq -nc --arg text "$text" '{world_state_read:{expected_user_text:$text}}')"
-  service_before="$(strict_information_http_counts '{}' | jq -ce .runtime_access)"
+  service_before="$(runtime_http_counts '{}' | jq -ce .runtime_access)"
   world_state_read_observer "$owner" "$conversation" >"$observation" &
   observer_pid=$!
   for _ in $(seq 1 100); do
@@ -5861,7 +5246,7 @@ run_world_state_read_case() (
   test "$request" = "$bound_request"
   # A real health response is a log-flush barrier after completed-turn response.
   curl -fsS --max-time 2 -H 'X-API-Key: smoke-runtime-key' http://127.0.0.1:14371/healthz >/dev/null
-  service_after="$(strict_information_http_counts "$service_before" | jq -ce .runtime_access)"
+  service_after="$(runtime_http_counts "$service_before" | jq -ce .runtime_access)"
   trace="$(fetch_trace "$request")"; calls="$(fetch_provider_calls "$request")"
   diagnostics="$(curl -fsS --max-time 2 http://127.0.0.1:14381/fixture/diagnostics | \
     jq -c --argjson held "$diagnostics" '{read_fixture:$held.read_fixture,events:.events,
@@ -6061,12 +5446,9 @@ else:
     assert not at("/v1/capabilities/exposure-batch") and not at("/v1/capabilities/authorize")
     assert not summaries or all(e["event_payload_json"]["execution_status"] != "executed" for e in summaries)
     assert "was executed" not in response["answer"]
-    if tag == "denied":
-        assert match["result"]["capability_matched"] is False
-        assert "surface_not_allowed" in match["result"]["reason_codes"]
-    else:
-        assert assembly["capability_registry"]["reason"] == "strict_world_state_context_only"
-        assert context_reads[0]["read"]["selection_contract"] == "strict_turn"
+    assert tag == "denied"
+    assert match["result"]["capability_matched"] is False
+    assert "surface_not_allowed" in match["result"]["reason_codes"]
 for item in (response, trace, calls):
     assert all(sentinel not in json.dumps(item) for sentinel in (
         "WORLD_FIXTURE_secret", "WORLD_FIXTURE_expired", "WORLD_FIXTURE_health",
@@ -6670,12 +6052,12 @@ check_simulated_confirmation_turn() (
     exit "$code"
   }
   trap 'confirmation_failure "$?"' ERR
-  before="$(strict_information_http_counts '{}' | jq -ce .runtime_access)"
+  before="$(runtime_http_counts '{}' | jq -ce .runtime_access)"
   check_stage=co_result
   report="$(simulated_confirmation_turn "$owner" "$conversation" "$mode" "$pending")"
   check_stage=service_snapshot
   curl -fsS http://127.0.0.1:14371/healthz >/dev/null
-  after="$(strict_information_http_counts "$before" | jq -ce .runtime_access)"
+  after="$(runtime_http_counts "$before" | jq -ce .runtime_access)"
   check_stage=cr_durable_records
   records="$(simulated_confirmation_records "$owner" "$conversation" "$report")"
   request="$(jq -er .request_id <<<"$report")"
@@ -6807,8 +6189,6 @@ PYCHECKCONFIRM
 
 run_simulated_confirmation_scenario() (
   set -Eeuo pipefail
-  test "${COMPOSED_STRICT_WORLD_STATE_AUTHORITY_ENABLED:-false}" = false
-  test "${COMPOSED_STRICT_CAPABILITY_INFORMATION_ENABLED:-false}" = false
   local tag owner conversation claim envelope
   local rejected_owner rejected_conversation rejected_envelope
   local original_before original_after snapshot
@@ -6873,9 +6253,7 @@ run_world_state_read_scenario() (
   local saved_registry="${COMPOSED_CAPABILITY_REGISTRY_ENABLED:-false}"
   local saved_persona="${COMPOSED_PERSONA_CONTAINMENT_ENABLED:-false}"
   local saved_restraint="${COMPOSED_RESTRAINT_ENABLED:-false}"
-  # Qualify the existing default executable contract, never downgrade strict
-  # world-state authority to obtain execution. Strict mode is a zero-execution control.
-  test "${COMPOSED_STRICT_WORLD_STATE_AUTHORITY_ENABLED:-false}" = false
+  # Exercise ordinary authorized reads and the surface denial with zero execution.
   export COMPOSED_CAPABILITY_REGISTRY_ENABLED=true
   export COMPOSED_PERSONA_CONTAINMENT_ENABLED=true COMPOSED_RESTRAINT_ENABLED=true
   docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
@@ -6883,181 +6261,12 @@ run_world_state_read_scenario() (
   docker compose -f "$COMPOSE" exec -T provider python -m unittest -v tools.composed_provider_stub.ProviderFixtureTests
   run_world_state_read_case allowed dev 1 technical_architect
   run_world_state_read_case denied web 0 general_assistant
-  export COMPOSED_STRICT_WORLD_STATE_AUTHORITY_ENABLED=true
-  docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
-  wait_for_http http://127.0.0.1:14361/healthz
-  run_world_state_read_case strict dev 0 technical_architect
-  export COMPOSED_STRICT_WORLD_STATE_AUTHORITY_ENABLED=false
   export COMPOSED_CAPABILITY_REGISTRY_ENABLED="$saved_registry"
   export COMPOSED_PERSONA_CONTAINMENT_ENABLED="$saved_persona" COMPOSED_RESTRAINT_ENABLED="$saved_restraint"
   docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
   wait_for_http http://127.0.0.1:14361/healthz
   provider_post /fixture/reset '{}'
 )
-
-run_strict_world_state_case() (
-  local tag="$1" surface="$2" persona="$3" proposal="${4:-any}" empty="${5:-false}"
-  local owner="strict-world-$tag-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
-  local conversation fixture='[]' response request answer trace authority session turn scope calls records
-  local auxiliary before after work result original text='What do we know about this project?' omitted=false
-  conversation="$(create_conversation "$owner" strict-world-client)"
-  configure_surface_permission "$owner" "$surface" true true false
-  if [ "$empty" != true ]; then fixture="$(strict_world_state_seed "$owner" "$conversation")"; fi
-  if [ "$tag" = malformed_context ]; then
-    original="$(strict_world_state_fixture corrupt "$owner")"
-    trap 'strict_world_state_fixture restore "$owner" "$original" >/dev/null' EXIT
-    omitted=true
-  fi
-  if [ "$tag" = technical ]; then text='This server keeps failing!! What do you remember about this project?'; fi
-  if [ "$tag" = supportive ]; then text='What do you remember about this project? I got this wrong.'; fi
-  if [ "$tag" = required_claims ]; then text='What would happen if you restart Jellyfin?'; fi
-  provider_post /fixture/reset '{}'
-  provider_post /fixture/next-answer '{"answer":"The bounded context was considered. No action was taken."}'
-  before="$(strict_information_http_counts)"
-  response="$(co_post "$(jq -nc --arg owner "$owner" --arg conversation "$conversation" \
-    --arg surface "$surface" --arg text "$text" '{owner_id:$owner,client_id:"strict-world-client",
-      conversation_id:$conversation,surface:$surface,messages:[{role:"user",content:$text}],
-      sensitivity:"private"}')")"
-  request="$(jq -er .request_id <<<"$response")"; answer="$(jq -er .answer <<<"$response")"
-  trace="$(fetch_trace "$request")"; calls="$(fetch_provider_calls "$request")"
-  after="$(strict_information_http_counts)"
-  authority="$(jq -ce '.retrieval.prompt_assembly.turn_state |
-    .relationship_authority // .world_state_authority' <<<"$trace")"
-  session="$(jq -er .retrieval.prompt_assembly.runtime_session.runtime_session_id <<<"$trace")"
-  turn="$(jq -er .retrieval.prompt_assembly.turn_state.runtime_turn_id <<<"$trace")"
-  scope="$(jq -nc --arg request "$request" --arg owner "$owner" --arg conversation "$conversation" \
-    --arg surface "$surface" --arg session "$session" --arg turn "$turn" \
-    '{request_id:$request,owner_id:$owner,conversation_id:$conversation,surface:$surface,
-      runtime_session_id:$session,runtime_turn_id:$turn}')"
-  if [ "$tag" = malformed_authority ]; then
-    jq -e '.status=="failed" and .selected_model=="not_called"' <<<"$response" >/dev/null
-    records="$(strict_information_records "$scope" "$authority" "$persona" any world_state false)"
-    jq -e '.calls==[]' <<<"$calls" >/dev/null
-    test "$(psql_exec -At -c "SELECT count(*) FROM messages WHERE conversation_id='$conversation' AND role='assistant';")" = 0
-    jq -en --argjson a "$after" --argjson b "$before" '
-      $a.identity_conflicts-$b.identity_conflicts==1
-      and $a.protected_memory_retrieval==$b.protected_memory_retrieval
-      and $a["/v1/world-state/resolve"]==$b["/v1/world-state/resolve"]' >/dev/null
-  else
-    jq -e '.status|IN("ok","degraded")' <<<"$response" >/dev/null
-    records="$(strict_information_records "$scope" "$authority" "$persona" "$proposal" world_state true)"
-    # Catalog-backed classification is distinct from response generation. The
-    # existing fixture contract proves a bounded, tool-free closed-schema call.
-    auxiliary="$(jq '[.calls[] | select(.kind=="semantic_interpreter")]|length' <<<"$calls")"
-    test "$auxiliary" -le 1
-    assert_semantic_interpreter_calls "$calls" "$auxiliary"
-    jq -e 'all(.calls[]; .kind=="semantic_interpreter" or .kind=="chat")' <<<"$calls" >/dev/null
-    # Stronger existing timing stops remain authoritative for advisory requests.
-    if jq -e '.selected_model=="not_called"' <<<"$response" >/dev/null; then
-      jq -e '.retrieval.prompt_assembly.runtime_timing.result.timing_policy |
-        IN("ask_clarifying_question","pause_or_wait","yield_to_user","close_turn")' <<<"$trace" >/dev/null
-      jq -e '[.calls[] | select(.kind=="chat")]|length==0' <<<"$calls" >/dev/null
-    else
-      jq -e '[.calls[] | select(.kind=="chat")]|length==1' <<<"$calls" >/dev/null
-      if [ "$omitted" = true ]; then
-        jq -e '.retrieval.prompt_assembly.world_state | .mode=="strict"
-          and .authority_status=="unverified" and .outcome=="omitted_optional_context"
-          and .included==false' <<<"$trace" >/dev/null
-        jq -en --argjson a "$after" --argjson b "$before" '
-          $a.world_state_conflicts-$b.world_state_conflicts==1
-          and $a["/v1/world-state/resolve"]-$b["/v1/world-state/resolve"]==1' >/dev/null
-      else
-        jq -e --arg persona "$persona" --arg surface "$surface" --argjson empty "$empty" '
-          .retrieval.prompt_assembly.world_state | .mode=="strict"
-          and .authority_status=="validated" and .active_persona_id==$persona
-          and .included_claim_count==(if $empty then 0 elif $persona=="technical_architect" then 4
-            elif $surface=="web" then 1 else 0 end)' <<<"$trace" >/dev/null
-      fi
-      jq -en --argjson fixture "$fixture" --argjson calls "$calls" --argjson trace "$trace" \
-        --arg answer "$answer" --arg surface "$surface" --argjson omitted "$omitted" '
-        ($calls.calls|map(.normalized_messages[]?.content)|join("\n")) as $prompt |
-        all($fixture[]; . as $item |
-          (if $omitted or ([$item.kind]|inside(["secret","expired","health","conflict_a","conflict_b"]))
-             or ($surface!="dev" and ($surface!="web" or $item.kind!="project"))
-           then (($prompt|contains($item.value))|not) else ($prompt|contains($item.value)) end)
-          and (($trace|tojson|contains($item.value))|not)
-          and (($answer|contains($item.value))|not))' >/dev/null
-      jq -e '.retrieval.prompt_assembly.capabilities.executor_call_count==0
-        and .retrieval.prompt_assembly.capabilities.dispatch_completed==false' <<<"$trace" >/dev/null
-      if [ "$tag" = required_claims ]; then
-        jq -e '.retrieval.prompt_assembly.capability_registry.reason=="validated_world_state_required"' <<<"$trace" >/dev/null
-      fi
-    fi
-    assert_persisted_answer_matches "$conversation" "$request" "$answer"
-    assert_request_persistence_counts "$conversation" "$request" 0
-  fi
-  jq -en --argjson a "$after" --argjson b "$before" --arg tag "$tag" '
-    $a["/v1/runtime/identity/resolve"]-$b["/v1/runtime/identity/resolve"]==1
-    and $a["/v1/runtime/persona-containment/evaluate"]-$b["/v1/runtime/persona-containment/evaluate"]==(if $tag=="malformed_authority" then 0 else 1 end)
-    and all(["/v1/capabilities/authority","/v1/capabilities/flow","/v1/capabilities/confirm"][]; $a[.] == $b[.])' >/dev/null
-  work="$(psql_exec -At -c "SELECT work_id FROM work_items WHERE owner_id='$owner' AND request_id='$request';")"
-  result="$(co_work_result "$owner" "$conversation" "$work")"
-  assert_public_work "$result" "$work" "$conversation" "$request"
-  if [ "$tag" = malformed_authority ]; then
-    jq -e '.state=="failed" and .result==null' <<<"$result" >/dev/null
-  else
-    jq -e --arg answer "$answer" '.state=="completed" and .result.answer==$answer' <<<"$result" >/dev/null
-    assert_exact_canonical_result "$result"
-  fi
-  jq -e '.state=="idle" and .active_runtime_turn_id==null' <<<"$(runtime_thread_snapshot "$owner" "$conversation")" >/dev/null
-  echo "Strict world state $tag: records_checked=true optional_omitted=$omitted providers=$(jq '.calls|length' <<<"$calls") classifiers=${auxiliary:-0} actions=0 challenges=0 work=$(jq -r .state <<<"$result") idle=true"
-)
-
-run_strict_world_state_scenario() {
-  run_strict_world_state_case developer dev technical_architect
-  run_strict_world_state_case web web general_assistant
-  run_strict_world_state_case unknown unregistered_surface general_assistant
-  run_strict_world_state_case empty dev technical_architect any true
-  run_strict_world_state_case technical web general_assistant technical_architect
-  run_strict_world_state_case supportive dev technical_architect personal_companion
-  run_strict_world_state_case malformed_context dev technical_architect
-  (
-    local original
-    original="$(strict_information_binding_fixture corrupt)"
-    trap 'strict_information_binding_fixture restore "$original" >/dev/null' EXIT
-    run_strict_world_state_case malformed_authority dev technical_architect any true
-  )
-  export COMPOSED_CAPABILITY_REGISTRY_ENABLED=true
-  docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
-  wait_for_http http://127.0.0.1:14361/healthz
-  run_strict_world_state_case required_claims dev technical_architect any true
-  export COMPOSED_STRICT_RELATIONSHIP_RETRIEVAL_ENABLED=true
-  docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
-  wait_for_http http://127.0.0.1:14361/healthz
-  run_strict_world_state_case relationship dev technical_architect
-  export COMPOSED_STRICT_CAPABILITY_INFORMATION_ENABLED=true
-  docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
-  wait_for_http http://127.0.0.1:14361/healthz
-  run_strict_world_state_case all dev technical_architect
-  run_strict_information_case dev_match dev technical_architect any match 'What does read runtime world state do?'
-  run_strict_information_case confirmation dev technical_architect any match 'What does read runtime world state do?' false
-  # Default-disabled compatibility, without changing historical focused suites.
-  export COMPOSED_STRICT_WORLD_STATE_AUTHORITY_ENABLED=false
-  export COMPOSED_STRICT_RELATIONSHIP_RETRIEVAL_ENABLED=false
-  export COMPOSED_STRICT_CAPABILITY_INFORMATION_ENABLED=false COMPOSED_CAPABILITY_REGISTRY_ENABLED=false
-  export COMPOSED_PERSONA_CONTAINMENT_ENABLED=false COMPOSED_RESTRAINT_ENABLED=false
-  docker compose -f "$COMPOSE" up -d --force-recreate --no-deps orchestrator >/dev/null
-  wait_for_http http://127.0.0.1:14361/healthz
-  local owner="strict-world-legacy" conversation response request trace diagnostics work result
-  conversation="$(create_conversation "$owner" legacy-client)"
-  configure_surface_permission "$owner" dev true true false
-  provider_post /fixture/reset '{}'
-  response="$(co_post "$(jq -nc --arg owner "$owner" --arg conversation "$conversation" \
-    '{owner_id:$owner,conversation_id:$conversation,surface:"dev",
-      messages:[{role:"user",content:"What does this function do?"}]}')")"
-  jq -e '.status=="ok"' <<<"$response" >/dev/null
-  request="$(jq -er .request_id <<<"$response")"; trace="$(fetch_trace "$request")"
-  jq -e '.retrieval.prompt_assembly.turn_state | .world_state_authority==null
-    and .relationship_authority==null and .capability_information==null' <<<"$trace" >/dev/null
-  diagnostics="$(fetch_runtime_diagnostics "$(jq -er .retrieval.prompt_assembly.runtime_session.runtime_session_id <<<"$trace")")"
-  jq -e '[.events[]|select(.event_type=="persona_selection_resolved")]|length==0' <<<"$diagnostics" >/dev/null
-  assert_persisted_answer_matches "$conversation" "$request" "$(jq -er .answer <<<"$response")"
-  work="$(psql_exec -At -c "SELECT work_id FROM work_items WHERE owner_id='$owner' AND request_id='$request';")"
-  result="$(co_work_result "$owner" "$conversation" "$work")"
-  jq -e '.state=="completed"' <<<"$result" >/dev/null
-  assert_exact_canonical_result "$result"
-  echo 'Strict world state matrix: actual_services=true current_authority=true contextual_activation=false no_legacy_retry=true fixtures_restored=true default_legacy=true latency_benchmark=false'
-}
 
 scene_runtime_snapshot() {
   docker compose -f "$COMPOSE" exec -T runtime python - "$1" "$2" <<'PY'
@@ -8853,27 +8062,6 @@ fi
 
 if [ "${WORLD_STATE_READ_ONLY:-}" = "1" ]; then
   run_world_state_read_scenario
-  exit 0
-fi
-
-if [ "${STRICT_WORLD_STATE_AUTHORITY_ONLY:-}" = "1" ]; then
-  set -E
-  trap 'echo "Strict world state assertion failed: line=$LINENO" >&2' ERR
-  run_strict_world_state_scenario
-  exit 0
-fi
-
-if [ "${STRICT_RELATIONSHIP_RETRIEVAL_ONLY:-}" = "1" ]; then
-  set -E
-  trap 'echo "Strict relationship assertion failed: line=$LINENO" >&2' ERR
-  run_strict_relationship_scenario
-  exit 0
-fi
-
-if [ "${STRICT_CAPABILITY_INFORMATION_ONLY:-}" = "1" ]; then
-  set -E
-  trap 'echo "Strict information assertion failed: line=$LINENO" >&2' ERR
-  run_strict_capability_information_scenario
   exit 0
 fi
 
