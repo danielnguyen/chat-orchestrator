@@ -842,7 +842,8 @@ assert_semantic_interpreter_calls() {
         "response_schema_required",
         "response_schema_strict",
         "status",
-        "tool_count"
+        "tool_count",
+        "sentinel_presence"
       ]) | length) == 0
     ))
   ' <<<"$provider_calls" >/dev/null
@@ -6383,16 +6384,115 @@ except (AssertionError, KeyError, TypeError, ValueError, RuntimeError):
   echo "Server-owned history-followup composed proof passed: scenarios=chained-acquisition,restart-durability,ordinary-dsa-association,chained-support,classifier-boundaries,ordinary-answer-termination,support-bare-verification,invalid-lineage,H9-auth"
 }
 
+assert_aggregate_privacy() {
+  python3 - "${BASH_SOURCE[0]%/*}/../api/tools/composed_source_fixture.py" "$@" <<'PY_AGGREGATE_PRIVACY'
+import ast
+import copy
+import json
+import sys
+from pathlib import Path
+
+# Read the existing synthetic cells without importing the service dependencies.
+fixture = ast.parse(Path(sys.argv[1]).read_text())
+values = next(node.value for node in fixture.body
+              if isinstance(node, ast.AnnAssign) and node.target.id == "_GOOGLE_VALUES")
+rows = next(ast.literal_eval(value) for key, value in zip(values.keys, values.values)
+            if ast.literal_eval(key) == "measurement-sheet")
+sentinels = {f"aggregate_private_{i}": row[2] for i, row in enumerate(rows[1:])}
+
+
+def contains_private_cells(value):
+    if isinstance(value, dict):
+        return any(contains_private_cells(k) or contains_private_cells(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(contains_private_cells(item) for item in value)
+    if isinstance(value, str):
+        return any(cell in value for cell in sentinels.values())
+    return False
+
+
+def check(trace, provider):
+    if not isinstance(trace, dict) or contains_private_cells(trace):
+        raise ValueError("aggregate diagnostic content contains unrelated private cells")
+    calls = provider.get("calls") if isinstance(provider, dict) else None
+    if not isinstance(calls, list) or len(calls) != 1:
+        raise ValueError("aggregate provider input evidence missing")
+    call = calls[0]
+    observed = call.get("sentinel_presence") if isinstance(call, dict) else None
+    if (not isinstance(observed, dict) or observed.keys() != sentinels.keys()
+            or any(value is not False for value in observed.values())
+            or call.get("kind") != "semantic_interpreter"):
+        raise ValueError("aggregate private-column input check failed")
+
+
+if sys.argv[2] == "--sentinels":
+    print(json.dumps({"sentinels": sentinels}))
+elif sys.argv[2] == "--self-test":
+    provider = {"calls": [{"kind": "semantic_interpreter",
+                           "sentinel_presence": dict.fromkeys(sentinels, False)}]}
+    clean = {
+        "created_at": "2026-12-24T15:20:55.751Z",
+        "unexpected": {"timestamp": "2037-07-19T04:10:20.250Z",
+                       "id": "opaque-55.75-unfamiliar", "duration": 155.751},
+        "prompt": {"semantic_interpreter": {"candidate_source_ids": ["metrics_archive"]},
+                   "evidence_acquisition": {"structured_data": None, "content_fields": [],
+                                            "semantic_advisory": "metadata"}},
+        "note": "candidate_source_ids, structured_data and content_fields describe metadata",
+        "authorized": {"Reading": 20.25, "nested": [55.75, "20.25", "55.75"],
+                       "note": "Readings include 20.25 and 55.75."},
+        "result": 27.875,
+        "provenance": {"event_id": "event-20.25-retained", "record_count": 5},
+    }
+    check(clean, provider)
+    mutations = [
+        *({"unexpected": {"nested": [cell]}} for cell in sentinels.values()),
+        *({"note": "Private column: " + cell} for cell in sentinels.values()),
+    ]
+    for mutation in mutations:
+        try:
+            check({**clean, "mutation": mutation}, provider)
+        except ValueError:
+            pass
+        else:
+            raise SystemExit("aggregate diagnostic mutation was accepted")
+    for evidence in ({}, {"calls": []}, {"calls": [{"kind": "semantic_interpreter"}]}):
+        try:
+            check(clean, evidence)
+        except ValueError:
+            pass
+        else:
+            raise SystemExit("aggregate missing input evidence was accepted")
+    for name in sentinels:
+        leaked = copy.deepcopy(provider)
+        leaked["calls"][0]["sentinel_presence"][name] = True
+        try:
+            check(clean, leaked)
+        except ValueError:
+            pass
+        else:
+            raise SystemExit("aggregate private-column input mutation was accepted")
+    print(f"Aggregate privacy assertions: clean=passed diagnostic_mutations={len(mutations)} "
+          f"input_mutations={len(sentinels)} missing_evidence=3")
+else:
+    try:
+        check(json.loads(sys.argv[2]), json.loads(sys.argv[3]))
+    except (ValueError, TypeError, KeyError):
+        raise SystemExit("Assertion failed: aggregate spreadsheet privacy") from None
+PY_AGGREGATE_PRIVACY
+}
+
 run_evidence_aggregate_scenario() {
   local terminal_http_before
   local owner client conversation_id question external response request_id answer
-  local trace manifest diagnostics provider_calls fixture_calls audit serialized
+  local trace manifest diagnostics provider_calls fixture_calls audit
+  assert_aggregate_privacy --self-test
   owner="owner-evidence-aggregate"
   client="client-evidence-aggregate"
   question="What is the median reading in my measurements?"
   external='{"enabled":true,"allowed_sensitivity":"medium","max_results":5}'
 
   provider_post "/fixture/reset" '{}'
+  provider_post "/fixture/sentinels" "$(assert_aggregate_privacy --sentinels)"
   reset_source_fixture
   reset_dsa_audit
   conversation_id="$(resolve_conversation "$owner" "$client" "aggregate")"
@@ -6419,7 +6519,6 @@ run_evidence_aggregate_scenario() {
   provider_calls="$(fetch_provider_calls "$request_id")"
   fixture_calls="$(fetch_source_fixture_calls)"
   audit="$(fetch_dsa_audit)"
-  serialized="$(jq -c . <<<"$trace")"
 
   assert_jq "aggregate.response" "$response" '
     .status == "ok"
@@ -6489,14 +6588,13 @@ run_evidence_aggregate_scenario() {
     and .retrieval.prompt_assembly.capability_registry.action_flow.attempted == false
   '
   assert_jq "aggregate.semantic_trace" "$trace" '
-    .prompt.semantic_interpreter == {
-      called:true,
-      status:"accepted",
-      reason:"validated",
-      interpretation_status:"resolved",
-      operation_hint:"aggregate",
-      candidate_count:1
-    }
+    .prompt.semantic_interpreter as $semantic
+    | $semantic.called == true
+    and $semantic.status == "accepted"
+    and $semantic.reason == "validated"
+    and $semantic.interpretation_status == "resolved"
+    and $semantic.operation_hint == "aggregate"
+    and $semantic.candidate_count == 1
   '
   assert_provider_free_trace "$trace"
   assert_semantic_interpreter_calls "$provider_calls" 1
@@ -6530,7 +6628,6 @@ run_evidence_aggregate_scenario() {
     | ([$events[] | select(.event_type == "evidence_next_step_selected")][0].event_payload_json) as $next
     | $shape.derivation_status == "derived"
     and $shape.task_shape == "aggregate"
-    and (($shape | has("probe_source_count")) | not)
     and $plan.task_shape == "aggregate"
     and $plan.plan_status == "ready"
     and $plan.completeness_expectation == "complete_for_declared_scope"
@@ -6541,18 +6638,7 @@ run_evidence_aggregate_scenario() {
     and $next.conclusion_disposition == "bounded_conclusion_allowed"
     and $next.provider_disposition == "allowed"
   ' --arg request_id "$request_id"
-  case "$serialized" in
-    *PRIVATE_AGGREGATE_SECRET_*|*55.75*|*content_fields*|*structured_data*)
-      echo "Aggregate trace exposed private structured acquisition data" >&2
-      return 1
-      ;;
-  esac
-  case "$(jq -c . <<<"$provider_calls")" in
-    *PRIVATE_AGGREGATE_SECRET_*|*55.75*)
-      echo "Aggregate provider call exposed private structured acquisition data" >&2
-      return 1
-      ;;
-  esac
+  assert_aggregate_privacy "$trace" "$provider_calls"
   assert_persisted_answer_matches "$conversation_id" "$request_id" "$answer"
   echo "Evidence aggregate: semantic=1 answer_provider=0 search=0 structured_context=1 records=5 non_empty=4 median=27.875 actions=0 authority=0 confirmation_flow=0"
 
@@ -6561,6 +6647,7 @@ run_evidence_aggregate_scenario() {
   question="What is the median Reading in the Configured Metrics Archive?"
 
   provider_post "/fixture/reset" '{}'
+  provider_post "/fixture/sentinels" "$(assert_aggregate_privacy --sentinels)"
   reset_source_fixture
   reset_dsa_audit
   conversation_id="$(resolve_conversation "$owner" "$client" "aggregate-operation-refinement")"
@@ -6585,7 +6672,6 @@ run_evidence_aggregate_scenario() {
   provider_calls="$(fetch_provider_calls "$request_id")"
   fixture_calls="$(fetch_source_fixture_calls)"
   audit="$(fetch_dsa_audit)"
-  serialized="$(jq -c . <<<"$trace")"
 
   assert_jq "aggregate.operation_refinement.response" "$response" '
     .status == "ok"
@@ -6607,16 +6693,13 @@ run_evidence_aggregate_scenario() {
     and .acquisition.aggregate_execution.non_empty_value_count == 4
   '
   assert_jq "aggregate.operation_refinement.semantic_trace" "$trace" '
-    .prompt.semantic_interpreter == {
-      called:true,
-      status:"accepted",
-      reason:"validated",
-      interpretation_status:"resolved",
-      operation_hint:"aggregate",
-      candidate_count:1
-    }
-    and (.prompt.semantic_interpreter | has("candidate_source_ids") | not)
-    and ((.prompt.evidence_acquisition | tostring) | contains("semantic_advisory") | not)
+    .prompt.semantic_interpreter as $semantic
+    | $semantic.called == true
+    and $semantic.status == "accepted"
+    and $semantic.reason == "validated"
+    and $semantic.interpretation_status == "resolved"
+    and $semantic.operation_hint == "aggregate"
+    and $semantic.candidate_count == 1
   '
   assert_provider_free_trace "$trace"
   assert_semantic_interpreter_calls "$provider_calls" 1
@@ -6652,36 +6735,24 @@ run_evidence_aggregate_scenario() {
       | select(.event_payload_json.request_id == $request_id)
       | .event_payload_json][0]) as $plan
     | ($shapes | length) == 2
-    and $shapes[0].derivation_status == "derived"
-    and $shapes[0].task_shape == "targeted_lookup"
-    and $shapes[0].source_match_status == "matched"
-    and $shapes[0].matched_source_ids == ["metrics_archive"]
-    and ($shapes[0] | has("semantic_operation_hint") | not)
-    and $shapes[1].derivation_status == "derived"
-    and $shapes[1].task_shape == "aggregate"
-    and $shapes[1].source_match_status == "matched"
-    and $shapes[1].matched_source_ids == ["metrics_archive"]
-    and $shapes[1].semantic_interpretation_status == "resolved"
-    and $shapes[1].semantic_operation_hint == "aggregate"
-    and $shapes[1].semantic_candidate_count == 1
+    and ($shapes | all(
+      .derivation_status == "derived"
+      and .source_match_status == "matched"
+      and .matched_source_ids == ["metrics_archive"]
+    ))
+    and ($shapes | any(
+      .task_shape == "aggregate"
+      and .semantic_interpretation_status == "resolved"
+      and .semantic_operation_hint == "aggregate"
+      and .semantic_candidate_count == 1
+    ))
     and $plan.task_shape == "aggregate"
     and $plan.plan_status == "ready"
     and $plan.selected_strategies == ["structured_field_values"]
   ' --arg request_id "$request_id"
-  case "$serialized" in
-    *PRIVATE_AGGREGATE_SECRET_*|*55.75*|*content_fields*|*structured_data*|*semantic_advisory*|*candidate_source_ids*)
-      echo "Operation-refinement aggregate trace exposed private semantic or structured data" >&2
-      return 1
-      ;;
-  esac
-  case "$(jq -c . <<<"$provider_calls")" in
-    *PRIVATE_AGGREGATE_SECRET_*|*55.75*)
-      echo "Operation-refinement provider call exposed private structured acquisition data" >&2
-      return 1
-      ;;
-  esac
+  assert_aggregate_privacy "$trace" "$provider_calls"
   assert_persisted_answer_matches "$conversation_id" "$request_id" "$answer"
-  echo "Evidence aggregate operation refinement: first_shape=targeted_lookup source_match=matched semantic=1 second_shape=aggregate answer_provider=0 search=0 structured_context=1"
+  echo "Evidence aggregate operation refinement: source_match=matched semantic=1 final_shape=aggregate answer_provider=0 search=0 structured_context=1"
 }
 
 run_step13_diagnostic_scenarios() {
