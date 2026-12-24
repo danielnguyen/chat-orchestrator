@@ -1200,8 +1200,9 @@ async def test_local_save_never_executes_mismatched_runtime_binding(operation):
 
 
 @pytest.mark.asyncio
-async def test_local_save_uncertainty_without_preview_cannot_prepare_replacement():
-    from services.mcp_actions import _SAVE_UNKNOWN, LOCAL_SAVE_TOOL
+@pytest.mark.parametrize('report', ['saved', 'rejected', 'uncertain'])
+async def test_local_save_uncertainty_without_preview_cannot_prepare_replacement(report):
+    from services.mcp_actions import _SAVE_REJECTED, _SAVE_UNKNOWN, _SAVED, LOCAL_SAVE_TOOL
 
     backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
     runtime, memory = backend.client(), storage.client()
@@ -1210,7 +1211,9 @@ async def test_local_save_uncertainty_without_preview_cannot_prepare_replacement
     try:
         action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
         await action.recover(text='Try the same save again', recent=[
-            {'role': 'assistant', 'content': _SAVE_UNKNOWN},
+            {'role': 'assistant', 'content': {
+                'saved': _SAVED, 'rejected': _SAVE_REJECTED, 'uncertain': _SAVE_UNKNOWN,
+            }[report]},
         ])
         assert action.answer is None
         await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})

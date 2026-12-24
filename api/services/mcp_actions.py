@@ -36,6 +36,7 @@ LOCAL_SAVE_DESCRIPTOR = {"type": "function", "function": {
 _SAVE_UNKNOWN = "I could not verify the save. Its outcome is uncertain. I have not retried it."
 _SAVE_REJECTED = "The memory store rejected this save. I have not reported it as saved."
 _SAVED = "Saved the confirmed fact in shared memory."
+_SAVE_REPORTS = (_SAVED, _SAVE_REJECTED, _SAVE_UNKNOWN)
 
 
 def local_descriptor(arguments):
@@ -83,16 +84,16 @@ def recovery_reference(assistants):
     # Only canonical owner/conversation history reaches this adapter. A preview
     # must have been persisted before its exact text can authorize dispatch.
     # Keep its opaque handle, never reconstruct arguments from presentation text.
-    save_unknown = False
+    save_reported = False
     for item in sorted(assistants, key=lambda item: item.get("created_at", ""), reverse=True):
         content = item.get("content", "")
         if content == _UNKNOWN:
             return "unknown"
-        save_unknown |= content == _SAVE_UNKNOWN
+        save_reported |= content in _SAVE_REPORTS
         match = _PREVIEW_REFERENCE.match(content)
         if match:
             return match[1]
-    return "unknown" if save_unknown else None
+    return "unknown" if save_reported else None
 
 
 def terminal_reported(assistants, reference, terminal):
@@ -243,7 +244,7 @@ class MCPActions:
         if retained_reference == "unknown":
             self.blocked = True
             local_unknown = (
-                any(item.get("content") == _SAVE_UNKNOWN for item in assistants)
+                any(item.get("content") in _SAVE_REPORTS for item in assistants)
                 and not any(item.get("content") == _UNKNOWN for item in assistants)
             )
             self.answer = (
@@ -257,7 +258,7 @@ class MCPActions:
              and callable(getattr(self.runtime, "mcp_proposal", None)))
             or (kind == "other" and retained_reference is not None and any(
                 terminal_reported(assistants, retained_reference, terminal)
-                for terminal in (_SAVED, _SAVE_REJECTED, _SAVE_UNKNOWN)
+                for terminal in _SAVE_REPORTS
             ))
         ):
             # Reports suppress repeated interruptions, never authorize a write.
