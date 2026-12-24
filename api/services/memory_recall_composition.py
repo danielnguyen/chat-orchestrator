@@ -86,8 +86,14 @@ def admit_verified_saves(
                 or any(not isinstance(ref, dict) or _source_ref(ref) is None for ref in refs)):
             continue
         if "semantic" in paths:
-            if (not isinstance(score, (int, float)) or isinstance(score, bool)
-                    or not -1 <= score <= 1 or not math.isfinite(score)):
+            if not isinstance(score, (int, float)) or isinstance(score, bool):
+                continue
+            # BMS scores are ranking metadata, not a second admission threshold.
+            try:
+                finite_score = math.isfinite(score)
+            except OverflowError:
+                finite_score = False
+            if not finite_score:
                 continue
         elif score is not None:
             continue

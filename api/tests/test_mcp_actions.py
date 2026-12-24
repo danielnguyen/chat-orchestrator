@@ -1106,11 +1106,14 @@ async def test_actual_conversational_save_contract(persona, tmp_path):
         await chat('cancel', [], conversation_id=initial['conversation_id'])
         retrieve = memory.retrieve_bundle
         search_counts = []
+        search_scores = []
 
         async def verified_only(**kw):
             response = await retrieve(**kw)
             if kw.get('mode') == 'augmented':
                 search_counts.append(len(response['bundle'].get('verified_saves', [])))
+                search_scores.append([item.get('semantic_score')
+                                      for item in response['bundle'].get('verified_saves', [])])
                 # The decisive model evidence excludes all messages and artifacts.
                 response['bundle'].update(recent=[], semantic=[], artifact_refs=[])
             return response
@@ -1136,6 +1139,7 @@ async def test_actual_conversational_save_contract(persona, tmp_path):
                 'receipt_status': [{key: receipt.get(key) for key in ('status', 'reason_code')}
                                    for receipt in receipts],
                 'raw_verified_counts': search_counts,
+                'raw_semantic_scores': search_scores,
                 'selected_model': recalled.get('selected_model'),
                 'write_status': prompt.get('mcp_write', {}).get('status'),
                 'read_exposure': prompt.get('ordinary_read_exposure', {}),
