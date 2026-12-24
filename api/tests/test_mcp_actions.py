@@ -1105,10 +1105,12 @@ async def test_actual_conversational_save_contract(persona, tmp_path):
         assert 'revision 1' in proposed['answer']
         await chat('cancel', [], conversation_id=initial['conversation_id'])
         retrieve = memory.retrieve_bundle
+        search_counts = []
 
         async def verified_only(**kw):
             response = await retrieve(**kw)
             if kw.get('mode') == 'augmented':
+                search_counts.append(len(response['bundle'].get('verified_saves', [])))
                 # The decisive model evidence excludes all messages and artifacts.
                 response['bundle'].update(recent=[], semantic=[], artifact_refs=[])
             return response
@@ -1123,7 +1125,23 @@ async def test_actual_conversational_save_contract(persona, tmp_path):
         receipts = [json.loads(message['content']) for call in observed
                     for message in call['messages'] if message['role'] == 'tool']
         matches = [item for receipt in receipts for item in receipt.get('items', [])]
-        assert matches and all(item['kind'] == 'verified_save' for item in matches)
+        if not matches or not all(item['kind'] == 'verified_save' for item in matches):
+            trace = await memory.get_trace(recalled['request_id'])
+            prompt = trace.get('retrieval', {}).get('prompt_assembly', {})
+            # Keep failures diagnosable without logging facts, messages or proof payloads.
+            pytest.fail(json.dumps({
+                'provider_calls': len(observed),
+                'offered_names': [[tool['function']['name'] for tool in call.get('tools', [])]
+                                  for call in observed],
+                'receipt_status': [{key: receipt.get(key) for key in ('status', 'reason_code')}
+                                   for receipt in receipts],
+                'raw_verified_counts': search_counts,
+                'selected_model': recalled.get('selected_model'),
+                'write_status': prompt.get('mcp_write', {}).get('status'),
+                'read_exposure': prompt.get('ordinary_read_exposure', {}),
+                'ordinary_reads': prompt.get('ordinary_reads', {}),
+                'search_status': prompt.get('memory_search', {}).get('status'),
+            }, sort_keys=True))
         assert any(item['id'] == proof['memory_id'] and item['text'] == fact
                    and item['version_digest'] == proof['version_digest']
                    for item in matches)
