@@ -374,6 +374,15 @@ async def chat_completions(
         _calls[request_id].append(
             {
                 "kind": "semantic_interpreter",
+                "sentinel_presence": {
+                    name: any(
+                        sentinel in message.get("content", "")
+                        for message in messages
+                        if isinstance(message, dict)
+                        and isinstance(message.get("content"), str)
+                    )
+                    for name, sentinel in sorted(_watched_sentinels.items())
+                },
                 "request_id": x_request_id,
                 "model": model,
                 "tool_count": tool_count,
@@ -851,6 +860,50 @@ class ProviderFixtureTests(unittest.IsolatedAsyncioTestCase):
         return await fixture_next_answer({"world_state_read": {
             "request_id": request_id, "call_ref": pending["call_ref"],
         }})
+
+    async def test_semantic_input_sentinels_observe_all_messages_without_retaining_them(self):
+        from tools.composed_source_fixture import _GOOGLE_VALUES
+
+        rows = _GOOGLE_VALUES["measurement-sheet"]
+        private_cell = rows[1][2]
+        await fixture_sentinels({"sentinels": {"aggregate_private": private_cell}})
+        fixture = {
+            "expected_request_text": "What is the median reading in my measurements?",
+            "expected_source_id": "metrics_archive",
+            "expected_content_fields": ["Entry", "Reading"],
+            "interpretation_status": "resolved", "operation_hint": "aggregate",
+            "candidate_source_ids": ["metrics_archive"],
+            "aggregate_function": "median", "aggregate_field_name": "Reading",
+        }
+        for injection in ("clean", "source", "message"):
+            with self.subTest(injection=injection):
+                await fixture_next_semantic_interpretation(fixture)
+                source = {"source_id": "metrics_archive", "content_fields": ["Entry", "Reading"]}
+                if injection == "source":
+                    source["unexpected"] = {"note": private_cell}
+                messages = [{"role": "user", "content": json.dumps({
+                    "request_text": fixture["expected_request_text"], "sources": [source],
+                })}]
+                if injection == "message":
+                    messages.insert(0, {"role": "system", "content": "Extra note: " + private_cell})
+                response = await chat_completions({
+                    "messages": messages, "response_format": {
+                        "json_schema": {"name": "evidence_source_interpretation"},
+                    },
+                }, x_request_id=injection)
+                self.assertEqual(json.loads(self.answer(response))["operation_hint"], "aggregate")
+                observed = (await calls(injection))["calls"]
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0]["kind"], "semantic_interpreter")
+                self.assertEqual(observed[0]["sentinel_presence"], {
+                    "aggregate_private": injection != "clean",
+                })
+                # Failures expose only booleans, never the content being checked.
+                retained = json.dumps([observed, await fixture_diagnostics(injection)])
+                self.assertFalse(private_cell in retained)
+                self.assertFalse(fixture["expected_request_text"] in retained)
+                self.assertFalse("normalized_messages" in observed[0])
+                self.assertEqual(_next_semantic_interpretations, [])
 
     async def test_read_fixture_requires_exact_request_exposure_and_single_consumption(self):
         from services.capabilities import (
