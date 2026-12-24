@@ -878,14 +878,20 @@ class ProviderFixtureTests(unittest.IsolatedAsyncioTestCase):
         for injection in ("clean", "source", "message"):
             with self.subTest(injection=injection):
                 await fixture_next_semantic_interpretation(fixture)
-                source = {"source_id": "metrics_archive", "content_fields": ["Entry", "Reading"]}
+                source = {
+                    "source_id": "metrics_archive", "content_fields": ["Entry", "Reading"],
+                    "unexpected": {"Reading": 20.25, "note": "Reading=55.75"},
+                }
                 if injection == "source":
-                    source["unexpected"] = {"note": private_cell}
+                    source["unexpected"]["private_note"] = private_cell
                 messages = [{"role": "user", "content": json.dumps({
                     "request_text": fixture["expected_request_text"], "sources": [source],
                 })}]
                 if injection == "message":
-                    messages.insert(0, {"role": "system", "content": "Extra note: " + private_cell})
+                    messages.insert(0, {
+                        "role": "system",
+                        "content": "Readings 20.25, 55.75. Extra note: " + private_cell,
+                    })
                 response = await chat_completions({
                     "messages": messages, "response_format": {
                         "json_schema": {"name": "evidence_source_interpretation"},
