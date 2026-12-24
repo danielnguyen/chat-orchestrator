@@ -1199,9 +1199,12 @@ uncertain result. Uncertainty and a lost final reply use read-only request looku
 neither path resubmits promotion. Missing canonical confirmation or current proof
 keeps the result uncertain. An unresolved local proposal renders its persisted
 preview rather than model-written success prose. Ordinary follow-ups after a
-delivered save add no BMS proof lookup or long-term search. If CR still has an
-uncertain outcome, its existing reservation continues blocking replacement writes
-while ordinary chat remains available.
+delivered save, rejection or uncertainty add no CR proposal read, BMS proof lookup
+or long-term search. Fresh ordinary no-gateway turns also avoid proposal reads.
+Action selection checks deferred CR state before preparing another proposal;
+confirmation and lost replies retain scoped recovery. A delivered report only
+suppresses repeated interruptions and cannot clear an uncertain reservation or
+authorize another write. Ordinary chat remains available while it is unresolved.
 
 Run the focused protocol and authenticated orchestration checks with:
 

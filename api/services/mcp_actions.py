@@ -206,6 +206,7 @@ class MCPActions:
         self.answer = None
         self.blocked = False
         self.changed = False
+        self.deferred_recovery = False
         self.trace = {"status": "not_requested", "external_call_count": 0,
                       "verification_status": "unsupported"}
 
@@ -233,7 +234,7 @@ class MCPActions:
                 return tool
         return None
 
-    async def recover(self, *, text, recent):
+    async def recover(self, *, text, recent, for_write=False):
         self.recent = sorted(recent, key=lambda item: item.get("created_at", ""))
         kind = reply_kind(text)
         assistants = [item for item in recent if item.get("role") == "assistant"]
@@ -241,8 +242,27 @@ class MCPActions:
         retained_reference = recovery_reference(assistants)
         if retained_reference == "unknown":
             self.blocked = True
-            self.answer = _UNKNOWN
+            local_unknown = (
+                any(item.get("content") == _SAVE_UNKNOWN for item in assistants)
+                and not any(item.get("content") == _UNKNOWN for item in assistants)
+            )
+            self.answer = (
+                None if local_unknown and kind == "other"
+                else _SAVE_UNKNOWN if local_unknown else _UNKNOWN
+            )
             self.trace["status"] = "prior_outcome_unknown"
+            return
+        if not for_write and (
+            (retained_reference is None and self.mcp is None
+             and callable(getattr(self.runtime, "mcp_proposal", None)))
+            or (kind == "other" and retained_reference is not None and any(
+                terminal_reported(assistants, retained_reference, terminal)
+                for terminal in (_SAVED, _SAVE_REJECTED, _SAVE_UNKNOWN)
+            ))
+        ):
+            # Reports suppress repeated interruptions, never authorize a write.
+            # Recheck authoritative state if a tool is actually selected later.
+            self.deferred_recovery = True
             return
         try:
             result = await self.request("read")
@@ -282,7 +302,8 @@ class MCPActions:
                             # only avoids interrupting ordinary chat; unresolved
                             # CR outcomes continue blocking replacement writes.
                             self.blocked = recovered["status"] != "completed"
-                            self.answer, self.pending = None, None
+                            self.answer = _SAVE_UNKNOWN if self.blocked and for_write else None
+                            self.pending = None
                             return
                         await self.reconcile()
                         return
@@ -353,6 +374,9 @@ class MCPActions:
             )
 
     async def propose(self, tool, arguments):
+        if self.deferred_recovery:
+            self.deferred_recovery = False
+            await self.recover(text="", recent=self.recent, for_write=True)
         if self.blocked or self.changed or self.answer is not None:
             if self.answer is None:
                 self.answer = "Write policy or pending state is unavailable. No change was sent."

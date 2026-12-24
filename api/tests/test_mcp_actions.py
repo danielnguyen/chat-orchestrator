@@ -893,14 +893,14 @@ async def test_local_save_exact_binding_and_read_only_recovery(failure, caplog):
             if failure != 'outcome':
                 backend.value['status'] = 'completed'
             history.append({'role': 'assistant', 'content': recovered.answer, 'created_at': '3'})
-            reads_before = len(storage.calls)
+            reads_before = len(backend.calls), len(storage.calls)
             ordinary = MCPActions(
                 runtime=runtime, mcp=None, memory_store=memory, scope=local_scope(),
             )
             await ordinary.recover(text='What is two plus two?', recent=history)
             assert ordinary.answer is None
-            assert ordinary.blocked is (failure == 'outcome')
-            assert len(storage.calls) == reads_before
+            assert ordinary.deferred_recovery
+            assert (len(backend.calls), len(storage.calls)) == reads_before
     finally:
         await runtime.close()
         await memory.close()
@@ -1212,6 +1212,7 @@ async def test_local_save_uncertainty_without_preview_cannot_prepare_replacement
         await action.recover(text='Try the same save again', recent=[
             {'role': 'assistant', 'content': _SAVE_UNKNOWN},
         ])
+        assert action.answer is None
         await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
         assert action.blocked and not backend.calls and not storage.calls
     finally:
@@ -1238,6 +1239,111 @@ async def test_local_save_cancelled_proposal_does_not_become_a_revision():
         await other.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is green.'})
         assert other.pending['revision'] == 1
         assert sum(call['operation'] == 'prepare' for call in backend.calls) == 2
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [None, 'rejected', 'before_commit', 'outcome'])
+async def test_delivered_local_save_results_do_not_interrupt_ordinary_chat(failure):
+    from services.mcp_actions import LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        history = confirmation_history(action.answer)
+        storage.failure = failure
+        backend.fail = 'outcome' if failure == 'outcome' else None
+        confirmed = MCPActions(runtime=runtime, mcp=None, memory_store=memory,
+                               scope=local_scope(), confirmation=history[-1])
+        await confirmed.recover(text='yes', recent=history)
+        history.append({'role': 'assistant', 'content': confirmed.answer, 'created_at': '3'})
+        storage.failure, backend.fail = None, None
+        before = len(backend.calls), len(storage.calls)
+        questions = ('How do you glaze stoneware?', 'What is a bisque firing?')
+        for index, question in enumerate(questions):
+            ordinary = MCPActions(runtime=runtime, mcp=None, memory_store=memory,
+                                  scope=local_scope())
+            await ordinary.recover(text=question, recent=history)
+            assert ordinary.answer is None
+            assert (len(backend.calls), len(storage.calls)) == before
+            history.append({'role': 'assistant', 'content': 'An ordinary answer.',
+                            'created_at': str(index + 4)})
+        # A delivered report only suppresses interruptions. Selection must still
+        # check CR, and an uncertain reservation cannot authorize another write.
+        await ordinary.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is green.'})
+        assert len(backend.calls) > before[0]
+        assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
+        assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+        if failure is not None:
+            assert ordinary.blocked
+            assert sum(call['operation'] == 'prepare' for call in backend.calls) == 1
+        else:
+            assert not ordinary.blocked
+            assert sum(call['operation'] == 'prepare' for call in backend.calls) == 2
+            assert 'revision 1' in ordinary.answer and 'green' in ordinary.answer
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+async def test_no_gateway_ordinary_chat_does_not_read_proposals():
+    from services.mcp_actions import LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        for text in ('How do you glaze stoneware?', 'yes'):
+            action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+            await action.recover(text=text, recent=[])
+            assert action.answer is None
+        assert not backend.calls and not storage.calls
+        backend.fail = 'read'
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        assert action.blocked
+        assert [call['operation'] for call in backend.calls] == ['read']
+        assert not storage.calls
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('report', ['saved', 'rejected', 'uncertain'])
+async def test_delivered_prose_cannot_clear_uncertain_local_reservation(report):
+    from services.mcp_actions import _SAVE_REJECTED, _SAVE_UNKNOWN, _SAVED, LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        history = confirmation_history(action.answer)
+        backend.value['status'] = 'dispatch_unknown'
+        history.append({'role': 'assistant', 'created_at': '3', 'content': {
+            'saved': _SAVED, 'rejected': _SAVE_REJECTED, 'uncertain': _SAVE_UNKNOWN,
+        }[report]})
+        recovered = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        before = len(backend.calls)
+        await recovered.recover(text='How do you glaze stoneware?', recent=history)
+        assert recovered.answer is None and len(backend.calls) == before
+        await recovered.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is green.'})
+        assert recovered.blocked and recovered.answer == _SAVE_UNKNOWN
+        assert len(backend.calls) > before
+        assert not any(call['operation'] in {'confirm', 'dispatch', 'revise'}
+                       for call in backend.calls)
+        assert sum(call['operation'] == 'prepare' for call in backend.calls) == 1
         assert not any(path.endswith('/promote') for _, path in storage.calls)
     finally:
         await runtime.close()
