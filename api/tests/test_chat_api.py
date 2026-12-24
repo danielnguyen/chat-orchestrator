@@ -3309,7 +3309,9 @@ async def test_verified_saves_reach_final_chat_request(
 @pytest.mark.parametrize('persona', ['data', 'mavis'])
 @pytest.mark.parametrize('scenario', ['confirm', 'cancel', 'lost_reply', 'quoted_yes',
                                      'altered_preview', 'local_only', 'non_executing', 'no_policy',
-                                     'forged_arguments', 'revise', 'rejected', 'uncertain'])
+                                     'forged_arguments', 'revise', 'rejected', 'uncertain',
+                                     'question', 'repeated_question', 'no_tool_receipt',
+                                     'rejected_no_tool_receipt', 'receipt_fact'])
 async def test_local_fact_save_in_authenticated_chat(
     delivery_flow, monkeypatch, tmp_path, caplog, persona, scenario,
 ):
@@ -3378,6 +3380,8 @@ async def test_local_fact_save_in_authenticated_chat(
     monkeypatch.setattr(main.settings, 'router_rules_path', str(rules))
     monkeypatch.setattr(main.settings, 'model_registry_path', str(models))
     fact = 'The synthetic violet telescope is inspected every Tuesday.'
+    if scenario == 'receipt_fact':
+        fact += ' The synthetic plaque reads: ' + _SAVED
     final = {'choices': [{'message': {'content': _SAVED}}]}
     requests = []
 
@@ -3407,6 +3411,9 @@ async def test_local_fact_save_in_authenticated_chat(
                 return await orchestrate(**{**kw, 'non_executing_conversation': True})
 
             monkeypatch.setattr(main, 'orchestrate_chat', feedback_chat)
+        if scenario == 'no_tool_receipt':
+            assert _SAVED not in await chat('How do you glaze stoneware?', [final])
+            assert not backend.calls and not storage.calls
         if scenario in {'confirm', 'rejected', 'uncertain'}:
             assert await chat('What is two plus two?', [
                 {'choices': [{'message': {'content': 'Four.'}}]},
@@ -3436,19 +3443,23 @@ async def test_local_fact_save_in_authenticated_chat(
             ])
             assert replacement in revised and 'revision 2' in revised
             assert not any(path.endswith('/promote') for _, path in storage.calls)
-        storage.failure = {'rejected': 'rejected', 'uncertain': 'before_commit'}.get(scenario)
+        storage.failure = {
+            'rejected': 'rejected', 'rejected_no_tool_receipt': 'rejected',
+            'uncertain': 'before_commit',
+        }.get(scenario)
         answer = await chat(
             'cancel' if scenario == 'cancel' else 'The quoted reply was "yes".'
-            if scenario == 'quoted_yes' else 'yes',
-            [final] if scenario == 'quoted_yes' else [],
+            if scenario == 'quoted_yes' else 'Do it?' if scenario == 'question'
+            else 'Confirm??' if scenario == 'repeated_question' else 'yes',
+            [final] if scenario in {'quoted_yes', 'question', 'repeated_question'} else [],
         )
-        if scenario in {'quoted_yes', 'cancel', 'altered_preview'}:
+        if scenario in {'quoted_yes', 'cancel', 'altered_preview', 'question', 'repeated_question'}:
             assert not any(path.endswith('/promote') for _, path in storage.calls)
             assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
             assert not answer.startswith(_SAVED)
             return
-        if scenario in {'rejected', 'uncertain'}:
-            assert answer == (_SAVE_REJECTED if scenario == 'rejected' else _SAVE_UNKNOWN)
+        if scenario in {'rejected', 'uncertain', 'rejected_no_tool_receipt'}:
+            assert answer == (_SAVE_UNKNOWN if scenario == 'uncertain' else _SAVE_REJECTED)
         else:
             assert answer.startswith(_SAVED)
         assert len([call for call in backend.calls if call['operation'] == 'confirm']) == 1
@@ -3464,11 +3475,20 @@ async def test_local_fact_save_in_authenticated_chat(
             recovered = await chat('The reply vanished; try the same save again.', [])
             assert recovered.startswith(_SAVED)
         before = len(backend.calls), len(storage.calls)
+        if scenario == 'rejected_no_tool_receipt':
+            assert _SAVED not in await chat('How do you glaze stoneware?', [final])
+            assert (len(backend.calls), len(storage.calls)) == before
         for question in ('How do you glaze stoneware?', 'What is a bisque firing?'):
             assert await chat(question, [
                 {'choices': [{'message': {'content': 'An ordinary answer.'}}]},
             ]) == 'An ordinary answer.'
             assert (len(backend.calls), len(storage.calls)) == before
+        if scenario == 'rejected_no_tool_receipt':
+            assert _SAVED not in await chat('Save this other fact instead.', [
+                _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': 'Another fact.'})),
+                final,
+            ])
+            assert sum(call['operation'] == 'prepare' for call in backend.calls) == 1
         assert len([path for _, path in storage.calls if path.endswith('/promote')]) == 1
         assert fact not in caplog.text and fact not in json.dumps(memory.trace_calls)
         assert storage.memory_id not in json.dumps(memory.trace_calls)

@@ -161,7 +161,13 @@ from services.jellyfin_action_connector import (
     JellyfinActionConnector,
     JellyfinOperations,
 )
-from services.mcp_actions import LOCAL_SAVE_DESCRIPTOR, LOCAL_SAVE_NAME, LOCAL_SAVE_TOOL, MCPActions
+from services.mcp_actions import (
+    _SAVED,
+    LOCAL_SAVE_DESCRIPTOR,
+    LOCAL_SAVE_NAME,
+    LOCAL_SAVE_TOOL,
+    MCPActions,
+)
 from services.mcp_actions import preview as mcp_preview
 from services.memory_hygiene import apply_memory_hygiene, disabled_memory_hygiene_trace
 from services.memory_recall_composition import (
@@ -14468,6 +14474,17 @@ async def orchestrate_chat(
         answer, prompt.trace["runtime_presence_enforcement"] = enforce_runtime_presence_output(
             answer, runtime_presence_trace, response_shape_trace,
         )
+
+        if _SAVED in answer and not (
+            mcp_actions is not None and (
+                (mcp_actions.answer == _SAVED
+                 and mcp_actions.trace["verification_status"] == "verified")
+                # A server-rendered preview may quote this text as fact data.
+                or (answer == mcp_actions.answer and answer != _SAVED)
+            )
+        ):
+            # Reserve the system receipt for current matching persistence proof.
+            answer = "I have no verified save to report for this turn."
 
         claim_capture = prepare_claim_capture(
             enabled=claim_capture_trace_enabled,

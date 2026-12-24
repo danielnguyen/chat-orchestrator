@@ -120,6 +120,11 @@ def reply_kind(text):
     return "confirm" if value in _AFFIRM else "cancel" if value in _CANCEL else "other"
 
 
+def local_reply_kind(text):
+    # A question is not the standalone instruction required for a durable save.
+    return "other" if "?" in text else reply_kind(text)
+
+
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
                       separators=(",", ":"))
@@ -337,11 +342,14 @@ class MCPActions:
                 self.answer = "There are multiple pending changes. I cannot safely select one."
                 return
             self.pending = result
-            if (result["descriptor"]["server_id"] == "local-memory-store"
-                    and self.current_tool() != LOCAL_SAVE_TOOL):
-                self.blocked = True
-                self.answer = "The tool or its schema changed. This proposal cannot be executed."
-                return
+            if result["descriptor"]["server_id"] == "local-memory-store":
+                if self.current_tool() != LOCAL_SAVE_TOOL:
+                    self.blocked = True
+                    self.answer = (
+                        "The tool or its schema changed. This proposal cannot be executed."
+                    )
+                    return
+                kind = local_reply_kind(text)
             if result["status"] not in {"issued", "accepted", "clarification_required"}:
                 self.blocked = True
                 self.answer = _UNKNOWN
@@ -439,7 +447,7 @@ class MCPActions:
             _local_arguments(saved["arguments"])
             # The canonical user append has already succeeded on this admitted turn.
             if (not isinstance(self.confirmation, dict)
-                    or reply_kind(self.confirmation.get("content", "")) != "confirm"
+                    or local_reply_kind(self.confirmation.get("content", "")) != "confirm"
                     or str(UUID(self.confirmation["message_id"]))
                     != self.confirmation["message_id"]):
                 raise ValueError("local_save_confirmation_invalid")
@@ -541,7 +549,7 @@ class MCPActions:
                         previous_assistant = item.get("content")
                     elif (item.get("role") == "user"
                           and item.get("message_id") == proof.get("confirmation_message_id")
-                          and reply_kind(item.get("content", "")) == "confirm"
+                          and local_reply_kind(item.get("content", "")) == "confirm"
                           and previous_assistant == preview(self.pending)):
                         confirmation = item
             if confirmation is None:

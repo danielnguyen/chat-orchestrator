@@ -1187,6 +1187,9 @@ revision, cancellation, standalone confirmation and dispatch reservation. The
 preview shows the exact fact and type. Its local origin, tool, schema and target
 remain distinct from gateway tools, including a remote tool with the same name.
 Restricted turns retain the existing action boundaries.
+Question replies such as `Do it?` and `Confirm??` cannot confirm a local save or
+serve as its recovered confirmation. Ordinary affirmations and remote behavior
+retain their existing handling.
 
 After confirmation, CO derives the stable `conversationmemory-` request from
 owner, conversation, proposal and revision. It sends only the merged BMS
@@ -1198,7 +1201,11 @@ completion cannot certify a memory save. A definite rejection differs from an
 uncertain result. Uncertainty and a lost final reply use read-only request lookup;
 neither path resubmits promotion. Missing canonical confirmation or current proof
 keeps the result uncertain. An unresolved local proposal renders its persisted
-preview rather than model-written success prose. Ordinary follow-ups after a
+preview rather than model-written success prose. The system's save receipt is
+reserved for matching current proof, even when the provider returns that exact
+receipt without a tool call. The final guard runs before canonical persistence
+and adds no lookup; a server-rendered preview can still quote the receipt as fact
+data. Ordinary follow-ups after a
 delivered save, rejection or uncertainty add no CR proposal read, BMS proof lookup
 or long-term search. Fresh ordinary no-gateway turns also avoid proposal reads.
 Action selection checks deferred CR state before preparing another proposal;

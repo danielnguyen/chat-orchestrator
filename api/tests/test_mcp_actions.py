@@ -1354,6 +1354,78 @@ async def test_delivered_prose_cannot_clear_uncertain_local_reservation(report):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('text,confirmed', [
+    ('Do it?', False), ('Confirm??', False), ('yes!', True),
+    ('go ahead.', True), ('do it', True),
+])
+async def test_local_save_requires_an_unambiguous_affirmation(text, confirmed):
+    from services.mcp_actions import _SAVED, LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        history = confirmation_history(action.answer, text=text)
+        action.confirmation = history[-1]
+        await action.recover(text=text, recent=history)
+        for operation in ('confirm', 'dispatch'):
+            assert sum(call['operation'] == operation for call in backend.calls) == int(confirmed)
+        assert sum(path.endswith('/promote') for _, path in storage.calls) == int(confirmed)
+        assert (action.answer == _SAVED) is confirmed
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['Do it?', 'Confirm??'])
+async def test_question_confirmation_cannot_be_recovered_as_a_verified_save(text):
+    from hashlib import sha256
+
+    from services.mcp_actions import _SAVE_UNKNOWN, LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
+        history = confirmation_history(action.answer)
+        action.confirmation = history[-1]
+        await action.recover(text='yes', recent=history)
+        history[-1]['content'] = text
+        storage.proof['confirmation_digest'] = sha256(text.encode()).hexdigest()
+        recovered = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        await recovered.recover(text='yes', recent=history)
+        assert recovered.answer == _SAVE_UNKNOWN
+        assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
+        assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['Do it?', 'Confirm??'])
+async def test_local_question_rule_preserves_remote_confirmation_behavior(text):
+    backend, gateway = ProposalHTTP(), Gateway(*CASES[0])
+    runtime = backend.client()
+    await runtime.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
+        await action.propose(gateway.catalog.tools[0], CASES[0][1])
+        await action.recover(text=text, recent=confirmation_history(action.answer, text=text))
+        assert gateway.calls == [CASES[0][1]]
+        assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('text', ['yes', 'cancel', 'confirm'])
 async def test_ordinary_reply_without_any_local_proposal_stays_conversational(text):
     backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
