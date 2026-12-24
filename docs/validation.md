@@ -1205,11 +1205,13 @@ preview rather than model-written success prose. The system's save receipt is
 reserved for matching current proof, even when the provider returns that exact
 receipt without a tool call. The final guard runs before canonical persistence
 and adds no lookup; a server-rendered preview can still quote the receipt as fact
-data. Ordinary follow-ups after a
-delivered save, rejection or uncertainty add no CR proposal read, BMS proof lookup
-or long-term search. This includes affirmations and cancellations after an
+data. Ordinary follow-ups after a delivered save, rejection, uncertainty or
+cancellation add no CR proposal read, BMS proof lookup or long-term search. This includes affirmations and cancellations after an
 unrelated canonical assistant question; they answer that exchange rather than
-reviving an older save receipt. Fresh ordinary no-gateway turns also avoid proposal reads.
+reviving an older save receipt. Delivered CR cancellation uses the same deferral
+for local and remote origins; a selected action still reads authoritative state
+before a fresh proposal, and a missing cancellation reply still recovers by read
+only. Fresh ordinary no-gateway turns also avoid proposal reads.
 Action selection checks deferred CR state before preparing another proposal;
 confirmation and lost replies retain scoped recovery. A delivered report only
 suppresses repeated interruptions and cannot clear an uncertain reservation or

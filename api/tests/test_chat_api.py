@@ -3457,23 +3457,25 @@ async def test_local_fact_save_in_authenticated_chat(
             assert not any(path.endswith('/promote') for _, path in storage.calls)
             assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
             assert not answer.startswith(_SAVED)
-            return
-        if scenario in {'rejected', 'uncertain', 'rejected_no_tool_receipt'}:
-            assert answer == (_SAVE_UNKNOWN if scenario == 'uncertain' else _SAVE_REJECTED)
-        else:
-            assert answer.startswith(_SAVED)
-        assert len([call for call in backend.calls if call['operation'] == 'confirm']) == 1
-        assert len([call for call in backend.calls if call['operation'] == 'dispatch']) == 1
-        assert len([path for _, path in storage.calls if path.endswith('/promote')]) == 1
-        if storage.payload:
-            canonical = [item for item in memory.added_messages if item['role'] == 'user'][-1]
-            report = storage.payload['conversational_save']
-            assert report['confirmation_message_id'] == canonical['message_id']
-            assert report['confirmation_text'] == canonical['content'] == 'yes'
-        if scenario == 'lost_reply':
-            memory.added_messages.pop()
-            recovered = await chat('The reply vanished; try the same save again.', [])
-            assert recovered.startswith(_SAVED)
+            if scenario != 'cancel':
+                return
+        if scenario != 'cancel':
+            if scenario in {'rejected', 'uncertain', 'rejected_no_tool_receipt'}:
+                assert answer == (_SAVE_UNKNOWN if scenario == 'uncertain' else _SAVE_REJECTED)
+            else:
+                assert answer.startswith(_SAVED)
+            assert len([call for call in backend.calls if call['operation'] == 'confirm']) == 1
+            assert len([call for call in backend.calls if call['operation'] == 'dispatch']) == 1
+            assert len([path for _, path in storage.calls if path.endswith('/promote')]) == 1
+            if storage.payload:
+                canonical = [item for item in memory.added_messages if item['role'] == 'user'][-1]
+                report = storage.payload['conversational_save']
+                assert report['confirmation_message_id'] == canonical['message_id']
+                assert report['confirmation_text'] == canonical['content'] == 'yes'
+            if scenario == 'lost_reply':
+                memory.added_messages.pop()
+                recovered = await chat('The reply vanished; try the same save again.', [])
+                assert recovered.startswith(_SAVED)
         before = len(backend.calls), len(storage.calls)
         if scenario == 'rejected_no_tool_receipt':
             assert _SAVED not in await chat('How do you glaze stoneware?', [final])
@@ -3483,7 +3485,7 @@ async def test_local_fact_save_in_authenticated_chat(
                 {'choices': [{'message': {'content': 'An ordinary answer.'}}]},
             ]) == 'An ordinary answer.'
             assert (len(backend.calls), len(storage.calls)) == before
-        if scenario in {'confirm', 'rejected', 'uncertain'}:
+        if scenario in {'confirm', 'cancel', 'rejected', 'uncertain'}:
             for reply in ('yes', 'go ahead', 'no', 'cancel'):
                 assert await chat('Can we talk about the glaze now?', [
                     {'choices': [{'message': {'content': 'Would you like a glossy finish?'}}]},
@@ -3500,7 +3502,17 @@ async def test_local_fact_save_in_authenticated_chat(
                 final,
             ])
             assert sum(call['operation'] == 'prepare' for call in backend.calls) == 1
-        assert len([path for _, path in storage.calls if path.endswith('/promote')]) == 1
+        if scenario == 'cancel':
+            fresh = await chat('Save this other fact instead.', [
+                _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': 'Another fact.'})),
+                final,
+            ])
+            assert 'revision 1' in fresh and 'Another fact.' in fresh
+            assert sum(call['operation'] == 'prepare' for call in backend.calls) == 2
+            assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
+        assert sum(path.endswith('/promote') for _, path in storage.calls) == int(
+            scenario != 'cancel',
+        )
         assert fact not in caplog.text and fact not in json.dumps(memory.trace_calls)
         assert storage.memory_id not in json.dumps(memory.trace_calls)
     finally:

@@ -1292,6 +1292,55 @@ async def test_local_save_cancelled_proposal_does_not_become_a_revision():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('local', [True, False])
+@pytest.mark.parametrize('reply', ['yes', 'go ahead', 'no', 'cancel'])
+async def test_delivered_cancellation_stays_in_current_exchange(local, reply):
+    from services.mcp_actions import _CANCELLED, LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    gateway = None if local else Gateway(*CASES[0])
+    tool = LOCAL_SAVE_TOOL if local else gateway.catalog.tools[0]
+    arguments = {'fact': 'The synthetic telescope is blue.'} if local else CASES[0][1]
+    action_scope = local_scope() if local else scope()
+    await runtime.open()
+    await memory.open()
+    try:
+        action = MCPActions(runtime=runtime, mcp=gateway, memory_store=memory, scope=action_scope)
+        await action.propose(tool, arguments)
+        history = confirmation_history(action.answer)
+        history[-1]['content'] = 'cancel'
+        await action.recover(text='cancel', recent=history[:1])
+        assert action.answer == _CANCELLED
+        # A missing cancellation reply still recovers by scoped reads, never a write.
+        lost = MCPActions(runtime=runtime, mcp=gateway, memory_store=memory, scope=action_scope)
+        await lost.recover(text='The reply vanished.', recent=history)
+        assert lost.answer == _CANCELLED
+        history.append({'role': 'assistant', 'content': lost.answer, 'created_at': '3'})
+        before = len(backend.calls), len(storage.calls)
+        ordinary = MCPActions(runtime=runtime, mcp=gateway, memory_store=memory, scope=action_scope)
+        await ordinary.recover(text='Can you help me choose a bicycle?', recent=history)
+        assert ordinary.answer is None
+        assert (len(backend.calls), len(storage.calls)) == before
+        history.append({'role': 'assistant', 'content': 'Would you like a sizing chart?',
+                        'created_at': '4'})
+        ordinary = MCPActions(runtime=runtime, mcp=gateway, memory_store=memory, scope=action_scope)
+        await ordinary.recover(text=reply, recent=history)
+        assert ordinary.answer is None
+        assert (len(backend.calls), len(storage.calls)) == before
+        await ordinary.propose(tool, arguments)
+        assert len(backend.calls) > before[0]
+        assert not ordinary.blocked and ordinary.pending['revision'] == 1
+        assert sum(call['operation'] == 'prepare' for call in backend.calls) == 2
+        assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+        assert local or not gateway.calls
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('failure', [None, 'rejected', 'before_commit', 'outcome'])
 @pytest.mark.parametrize('reply', ['yes', 'go ahead', 'no', 'cancel'])
 async def test_delivered_local_save_results_do_not_interrupt_ordinary_chat(failure, reply):
@@ -1372,9 +1421,15 @@ async def test_no_gateway_ordinary_chat_does_not_read_proposals():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('report', ['saved', 'rejected', 'uncertain'])
+@pytest.mark.parametrize('report', ['saved', 'rejected', 'uncertain', 'cancelled'])
 async def test_delivered_prose_cannot_clear_uncertain_local_reservation(report):
-    from services.mcp_actions import _SAVE_REJECTED, _SAVE_UNKNOWN, _SAVED, LOCAL_SAVE_TOOL
+    from services.mcp_actions import (
+        _CANCELLED,
+        _SAVE_REJECTED,
+        _SAVE_UNKNOWN,
+        _SAVED,
+        LOCAL_SAVE_TOOL,
+    )
 
     backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
     runtime, memory = backend.client(), storage.client()
@@ -1387,6 +1442,7 @@ async def test_delivered_prose_cannot_clear_uncertain_local_reservation(report):
         backend.value['status'] = 'dispatch_unknown'
         history.append({'role': 'assistant', 'created_at': '3', 'content': {
             'saved': _SAVED, 'rejected': _SAVE_REJECTED, 'uncertain': _SAVE_UNKNOWN,
+            'cancelled': _CANCELLED,
         }[report]})
         recovered = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
         before = len(backend.calls)
