@@ -2118,7 +2118,8 @@ def test_verified_save_malformed_fields_preserve_history(key, value, missing):
 
 
 @pytest.mark.parametrize("score", [
-    None, float("nan"), float("inf"), True, "0.8", 10 ** 1000,
+    None, float("nan"), float("inf"), True, "0.8", -2, 2, 10 ** 1000,
+    1.00001, -1.00001,
 ])
 def test_verified_save_semantic_path_requires_finite_score(score):
     bundle = _verified_save_bundle()
@@ -2126,8 +2127,10 @@ def test_verified_save_semantic_path_requires_finite_score(score):
     assert _admitted_save_bundle(bundle)["bundle"]["verified_saves"] == []
 
 
-@pytest.mark.parametrize("score", [0.8, 1.0000001192092896, 2.0, -2.0])
-def test_verified_save_finite_ranking_metadata_preserves_current_save(score):
+@pytest.mark.parametrize("score", [
+    0.8, 1.0000001192092896, 1.0000009536743164, -1.0000001192092896,
+])
+def test_verified_save_roundoff_preserves_current_save(score):
     bundle = _verified_save_bundle()
     saved = bundle["bundle"]["verified_saves"][0]
     saved.update(matched_by=["keyword", "semantic"], semantic_score=score)

@@ -1212,9 +1212,9 @@ Action selection checks deferred CR state before preparing another proposal;
 confirmation and lost replies retain scoped recovery. A delivered report only
 suppresses repeated interruptions and cannot clear an uncertain reservation or
 authorize another write. Ordinary chat remains available while it is unresolved.
-Verified-save admission consumes BMS's finite ranking metadata without imposing
-another score range. Owner, source, identity, version and retrieval restrictions
-remain checked; non-finite, boolean, string and overflowing scores remain invalid.
+Verified-save admission tolerates float32 rounding at cosine endpoints. Owner,
+source, identity, version and retrieval restrictions remain checked; non-finite,
+boolean, string, overflowing and materially out-of-range scores remain invalid.
 
 Run the focused protocol and authenticated orchestration checks with:
 

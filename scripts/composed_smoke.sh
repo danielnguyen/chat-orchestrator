@@ -8385,14 +8385,26 @@ docker compose -f "$COMPOSE" exec -T -e MCP_COMPOSED_CONTRACT=1 orchestrator \
   python -m pytest -q -o asyncio_mode=auto tests/test_mcp_actions.py \
   -k 'actual_cr_http_contract or actual_conversational_save_contract' --junitxml=/tmp/mcp-contract.xml
 docker compose -f "$COMPOSE" exec -T orchestrator python - <<'PY_MCP_CONTRACT'
+import json
 import xml.etree.ElementTree as ET
 
-cases = ET.parse("/tmp/mcp-contract.xml").findall(".//testcase")
+root = ET.parse("/tmp/mcp-contract.xml")
+cases = root.findall(".//testcase")
 assert len(cases) == 5, "All three remote and two conversational contract cases must execute"
 assert all(any(name in case.attrib["name"] for name in (
     "test_actual_cr_http_contract[", "test_actual_conversational_save_contract[",
 )) for case in cases)
 assert all(not list(case) for case in cases), "Skipped or failed CR contract cases are not acceptance"
+evidence = {prop.attrib["name"]: json.loads(prop.attrib["value"])
+            for prop in root.findall(".//properties/property")
+            if prop.attrib["name"] in {"local_save_data", "local_save_mavis"}}
+assert set(evidence) == {"local_save_data", "local_save_mavis"}
+for result in evidence.values():
+    assert result["confirmations"] == result["dispatches"] == result["promotions"] == 1
+    assert result["promoted_events"] == 1 and result["current_memory_and_version_match"]
+    assert result["admitted_verified_count"] >= 1 and result["messages_excluded"]
+    assert result["history_and_cancelled_control_matches"] == [0, 0]
+print(json.dumps({"conversational_save_evidence": evidence}, sort_keys=True))
 print("Remote and conversational real-service contracts: 5 executed passes, 0 skipped")
 PY_MCP_CONTRACT
 

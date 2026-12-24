@@ -1017,7 +1017,7 @@ async def test_local_save_origin_and_schema_cannot_be_rebound(field, value):
                     reason='actual CO/CR/BMS runs in composed CI')
 @pytest.mark.parametrize('persona', ['data', 'mavis'])
 @pytest.mark.asyncio
-async def test_actual_conversational_save_contract(persona, tmp_path):
+async def test_actual_conversational_save_contract(persona, tmp_path, record_testsuite_property):
     from clients.memory_store import MemoryStoreClient, validate_conversational_save
     from services.mcp_actions import _SAVED, LOCAL_SAVE_NAME
     from services.orchestrate import orchestrate_chat
@@ -1146,15 +1146,33 @@ async def test_actual_conversational_save_contract(persona, tmp_path):
                 'ordinary_reads': prompt.get('ordinary_reads', {}),
                 'search_status': prompt.get('memory_search', {}).get('status'),
             }, sort_keys=True))
-        assert any(item['id'] == proof['memory_id'] and item['text'] == fact
-                   and item['version_digest'] == proof['version_digest']
-                   for item in matches)
+        current_match = any(item['id'] == proof['memory_id'] and item['text'] == fact
+                            and item['version_digest'] == proof['version_digest']
+                            for item in matches)
+        assert current_match
+        control_counts = []
         for query in (unsaved, declined):
             bundle = await retrieve(request_id=uuid4().hex, owner_id=owner,
                                     conversation_id=recalled['conversation_id'], query=query,
                                     mode='augmented', retrieval={'scope': 'owner'})
-            assert not any(item['summary'] == query for item in bundle['bundle']['verified_saves'])
+            control_counts.append(sum(item['summary'] == query
+                                      for item in bundle['bundle']['verified_saves']))
+            assert control_counts[-1] == 0
         assert len(writes) == operations.count('dispatch') == 1
+        record_testsuite_property('local_save_' + persona, json.dumps({
+            'confirmations': operations.count('confirm'),
+            'dispatches': operations.count('dispatch'),
+            'promotions': len(writes), 'promoted_events': len(promoted),
+            'raw_verified_counts': search_counts,
+            'admitted_verified_count': len({item['id'] for item in matches}),
+            'current_memory_and_version_match': current_match,
+            'messages_excluded': all(item['kind'] == 'verified_save' for item in matches),
+            'history_and_cancelled_control_matches': control_counts,
+            'score_categories': [[
+                'keyword_only' if score is None else 'in_range' if -1 <= score <= 1
+                else 'float32_roundoff' if -1.000001 <= score <= 1.000001 else 'invalid'
+                for score in scores] for scores in search_scores],
+        }, sort_keys=True))
     finally:
         await runtime.close()
         await memory.close()
