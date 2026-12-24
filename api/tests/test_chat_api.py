@@ -3146,10 +3146,7 @@ async def test_verified_saves_reach_final_chat_request(
             memory.permission_error = RuntimeError("synthetic unavailable")
         memory.permission_response = permission
         if permission_case == "missing":
-            async def missing_permission(**kwargs):
-                memory.permission_calls = getattr(memory, "permission_calls", []) + [kwargs]
-                return None
-            memory.get_presence_surface_permission = missing_permission
+            memory.permission_response = None
     if scenario == "compatibility":
         runtime = None
     if scenario == "personalization_suppressed":
