@@ -541,6 +541,74 @@ def delivery_flow(monkeypatch, tmp_path):
     return main, memory, provider, entered, release, locator_calls, locator_failed
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile", [
+    "data", "mavis", "picard", "star_trek_q", "coach", "mr_garvey", "mechanic", "joker",
+])
+@pytest.mark.parametrize("explicit_speech", [False, True])
+async def test_home_assistant_complete_voice_answer_is_delivered_and_persisted_once(
+    delivery_flow, monkeypatch, profile, explicit_speech,
+):
+    main, memory, provider, _, release, _, _ = delivery_flow
+    answer = ("Three priorities.\n1. Inspect the brakes.\n2. Check the tires.\n"
+              "3. Replace the worn belt.\nDo not drive if the brakes fail inspection.")
+    provider.content = answer + "\nIf you'd like, I can suggest a shopping list."
+    original_profile = memory.resolve_profile
+    original_presence = main.runtime.evaluate_presence
+    memory.permission_response = {
+        "owner_id": "owner", "surface": "voice", "configured": True,
+        "conversation_context_allowed": True, "proactive_presence_allowed": False,
+        "ambient_listening_allowed": False,
+        "created_at": "2026-10-05T00:00:00+00:00", "updated_at": "2026-10-05T00:00:00+00:00",
+    }
+
+    async def selected_profile(**scope):
+        resolved = await original_profile(**scope)
+        return {**resolved, "profile_name": profile, "effective_profile_ref": f"owner:{profile}:1"}
+
+    async def suppressed_presence(**scope):
+        response = await original_presence(**scope)
+        response["result"]["proactive_output_suppressed"] = True
+        response["result"]["reason_codes"].append("surface_proactive_denied")
+        return response
+
+    monkeypatch.setattr(memory, "resolve_profile", selected_profile)
+    monkeypatch.setattr(main.runtime, "evaluate_presence", suppressed_presence)
+    release.set()
+    payload = {
+        "owner_id": "owner", "client_id": "voice:home-assistant", "surface": "voice",
+        "requested_profile": profile, "requested_scene": "companion",
+        "messages": [{"role": "user", "content": "Give me three maintenance priorities."}],
+    }
+    if explicit_speech:
+        payload["surface_context"] = {
+            "spoken_output": True, "interaction_mode": "voice_mediated", "output_format": "speech",
+        }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                 base_url="http://testserver") as client:
+        response = await client.post(
+            "/v1/chat", headers={"X-API-Key": "orch-test"}, json=payload,
+        )
+    assert response.status_code == 200
+    assert response.json()["answer"] == answer
+    assert response.json()["profile_name"] == profile
+    assert memory.profile_calls[0]["requested_profile"] == profile
+    assert [m["role"] for m in memory.added_messages] == ["user", "assistant"]
+    assert memory.added_messages[-1]["content"] == answer
+    assert memory.work["state"] == "completed"
+    assert len(provider.calls) == len(memory.trace_calls) == 1
+    assert not main._owned_chat_tasks
+    trace = memory.trace_calls[0]["payload"]["retrieval"]["prompt_assembly"]
+    assert trace["runtime_presence"]["status"] == "included"
+    assert trace["runtime_presence"]["presence_state"] == "active_conversation"
+    assert trace["response_shape"]["resolved_shape"]["max_sentence_count"] is None
+    enforcement = trace["runtime_presence_enforcement"]
+    assert enforcement["proactive_output_suppressed"] is True
+    assert enforcement["length_clamped"] is False
+    assert enforcement["removed_segment_count"] == 1
+    assert enforcement["reason_codes"] == ["proactive_offer_suppressed"]
+
+
 async def _delivery_post(main, **overrides):
     transport = httpx.ASGITransport(app=main.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
