@@ -1191,7 +1191,11 @@ message in the inbound request is current owner input. A trailing assistant,
 tool or system message cannot turn an earlier user utterance into a new canonical
 user append, local proposal or action confirmation. Earlier user text remains
 available as conversation context; valid current-user histories and read-only
-lost-reply recovery retain their handling.
+lost-reply recovery retain their handling. A pending local proposal with no current
+user is rendered directly as its persisted preview before provider inference;
+its private arguments are not injected into an unrelated provider request. This
+also applies when CR recovers the proposal without recent history and a gateway
+is configured. Canonical history policy and legitimate revisions remain unchanged.
 Question replies such as `Do it?` and `Confirm??` cannot confirm a local save or
 serve as its recovered confirmation. Ordinary affirmations and remote behavior
 retain their existing handling.

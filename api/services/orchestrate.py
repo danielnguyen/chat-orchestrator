@@ -13048,6 +13048,11 @@ async def orchestrate_chat(
                 read_tools.append(deepcopy(LOCAL_SAVE_DESCRIPTOR))
                 provider_tools = [*capability_descriptors, *read_tools]
             current_write = mcp_actions.current_tool()
+            if (current_write == LOCAL_SAVE_TOOL and current_user_message is None
+                    and mcp_actions.answer is None):
+                # No current owner can revise this proposal. Render its persisted
+                # preview without forwarding private arguments to an unused inference.
+                mcp_actions.answer = mcp_preview(mcp_actions.pending)
             if (current_write is not None and mcp_actions.answer is None
                     and not mcp_actions.blocked):
                 # Revisions use the persisted arguments, never a truncated preview.

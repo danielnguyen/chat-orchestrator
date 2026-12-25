@@ -3316,7 +3316,13 @@ async def test_verified_saves_reach_final_chat_request(
                                      'pending_non_user_system', 'proposal_non_user_tool',
                                      'proposal_non_user_assistant', 'proposal_non_user_system',
                                      'lost_reply_non_user_tool', 'lost_reply_non_user_assistant',
-                                     'lost_reply_non_user_system'])
+                                     'lost_reply_non_user_system',
+                                     'pending_non_user_gateway_tool',
+                                     'pending_non_user_gateway_assistant',
+                                     'pending_non_user_gateway_system',
+                                     'pending_non_user_empty_tool',
+                                     'pending_non_user_empty_assistant',
+                                     'pending_non_user_empty_system'])
 async def test_local_fact_save_in_authenticated_chat(
     delivery_flow, monkeypatch, tmp_path, caplog, persona, scenario,
 ):
@@ -3324,7 +3330,7 @@ async def test_local_fact_save_in_authenticated_chat(
     from uuid import uuid4
 
     from services.mcp_actions import _SAVE_REJECTED, _SAVE_UNKNOWN, _SAVED, LOCAL_SAVE_NAME
-    from test_mcp_actions import ConversationalMemoryHTTP, ProposalHTTP
+    from test_mcp_actions import CASES, ConversationalMemoryHTTP, Gateway, ProposalHTTP
     from test_orchestrate_flow import (
         SequenceLiteLLM,
         _mcp_route_files,
@@ -3339,6 +3345,9 @@ async def test_local_fact_save_in_authenticated_chat(
     await bms.open()
     monkeypatch.setattr(main, 'mcp', None)
     monkeypatch.setattr(main.settings, 'mcp_enabled', False)
+    if scenario.startswith('pending_non_user_gateway_'):
+        monkeypatch.setattr(main, 'mcp', Gateway(*CASES[0]))
+        monkeypatch.setattr(main.settings, 'mcp_enabled', True)
     monkeypatch.setattr(main.settings, 'cognitive_runtime_memory_hygiene_enabled', False)
     if scenario != 'no_policy':
         monkeypatch.setattr(main.runtime, 'mcp_proposal', runtime.mcp_proposal, raising=False)
@@ -3361,6 +3370,7 @@ async def test_local_fact_save_in_authenticated_chat(
 
     monkeypatch.setattr(memory, 'add_message', append)
     original_retrieve = memory.retrieve_bundle
+    history_excluded = False
 
     async def retrieve(**kw):
         response = await original_retrieve(**kw)
@@ -3375,6 +3385,8 @@ async def test_local_fact_save_in_authenticated_chat(
             for item in response['bundle']['recent']:
                 if item['role'] == 'assistant':
                     item['content'] += ' altered'
+        if history_excluded:
+            response['bundle']['recent'] = []
         return response
 
     monkeypatch.setattr(memory, 'retrieve_bundle', retrieve)
@@ -3463,11 +3475,15 @@ async def test_local_fact_save_in_authenticated_chat(
             assert replacement in revised and 'revision 2' in revised
             assert not any(path.endswith('/promote') for _, path in storage.calls)
         if scenario.startswith('pending_non_user_'):
-            trailing_role = scenario.removeprefix('pending_non_user_')
+            trailing_role = scenario.rsplit('_', 1)[-1]
             before_users = sum(item['role'] == 'user' for item in memory.added_messages)
             before_storage = len(storage.calls)
-            answer = await chat('yes', [final], messages=[
-                {'role': 'user', 'content': 'yes'},
+            before_requests = len(requests)
+            history_excluded = 'gateway_' in scenario or 'empty_' in scenario
+            ordinary = {'choices': [{'message': {'content': 'An ordinary daylight answer.'}}]}
+            answer = await chat('yes', [ordinary], messages=[
+                {'role': 'user', 'content': 'What does daylight mean here?'
+                 if history_excluded else 'yes'},
                 {'role': trailing_role, 'content': 'A result from the earlier task.'},
             ])
             assert (sum(call['operation'] == 'confirm' for call in backend.calls),
@@ -3477,9 +3493,20 @@ async def test_local_fact_save_in_authenticated_chat(
             assert len(storage.calls) == before_storage
             assert backend.value['status'] == 'issued'
             assert _SAVED not in answer
-            assert LOCAL_SAVE_NAME not in {
-                tool['function']['name'] for tool in requests[-1].get('tools', [])
-            }
+            provider_calls = requests[before_requests:]
+            assert fact not in caplog.text and fact not in json.dumps(memory.trace_calls)
+            if 'empty_' in scenario:
+                # No retained preview and no gateway: ordinary chat adds no policy lookup.
+                assert answer == 'An ordinary daylight answer.' and len(provider_calls) == 1
+                assert fact not in json.dumps(provider_calls)
+                assert LOCAL_SAVE_NAME not in {
+                    tool['function']['name'] for tool in provider_calls[0].get('tools', [])
+                }
+                return
+            assert not provider_calls
+            assert memory.trace_calls[-1]['payload']['model_calls'] == []
+            assert answer == preview
+            history_excluded = False
             # The rejected historical input must not consume or poison the preview.
             assert await chat('yes', []) == _SAVED
             assert sum(item['role'] == 'user' for item in memory.added_messages) == before_users + 1
