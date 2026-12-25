@@ -3311,7 +3311,12 @@ async def test_verified_saves_reach_final_chat_request(
                                      'altered_preview', 'local_only', 'non_executing', 'no_policy',
                                      'forged_arguments', 'revise', 'rejected', 'uncertain',
                                      'question', 'repeated_question', 'no_tool_receipt',
-                                     'rejected_no_tool_receipt', 'receipt_fact'])
+                                     'rejected_no_tool_receipt', 'receipt_fact', 'history_confirm',
+                                     'pending_non_user_tool', 'pending_non_user_assistant',
+                                     'pending_non_user_system', 'proposal_non_user_tool',
+                                     'proposal_non_user_assistant', 'proposal_non_user_system',
+                                     'lost_reply_non_user_tool', 'lost_reply_non_user_assistant',
+                                     'lost_reply_non_user_system'])
 async def test_local_fact_save_in_authenticated_chat(
     delivery_flow, monkeypatch, tmp_path, caplog, persona, scenario,
 ):
@@ -3390,12 +3395,13 @@ async def test_local_fact_save_in_authenticated_chat(
             requests.append(kw)
             return await super().chat(**kw)
 
-    async def chat(text, completions, **changes):
+    async def chat(text, completions, *, messages=None, **changes):
         monkeypatch.setattr(main, 'litellm', Provider(completions))
         response = await _delivery_post(
             main, surface='telegram', delivery_wait_ms=15000,
             surface_context={'surface_category': 'telegram_private'},
-            messages=[{'role': 'user', 'content': text}], **changes,
+            messages=messages if messages is not None else [{'role': 'user', 'content': text}],
+            **changes,
         )
         assert response.status_code == 200
         assert response.json()['answer'] == memory.added_messages[-1]['content']
@@ -3419,6 +3425,19 @@ async def test_local_fact_save_in_authenticated_chat(
                 {'choices': [{'message': {'content': 'Four.'}}]},
             ]) == 'Four.'
             assert not backend.calls and not storage.calls
+        if scenario.startswith('proposal_non_user_'):
+            trailing_role = scenario.removeprefix('proposal_non_user_')
+            answer = await chat('Save this fact.', [
+                _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': fact})), final,
+            ], messages=[{'role': 'user', 'content': 'Save this fact: ' + fact},
+                         {'role': trailing_role, 'content': 'A result from the earlier task.'}])
+            assert not backend.calls and not storage.calls
+            assert not any(item['role'] == 'user' for item in memory.added_messages)
+            assert LOCAL_SAVE_NAME not in {
+                tool['function']['name'] for tool in requests[0].get('tools', [])
+            }
+            assert _SAVED not in answer
+            return
         preview = await chat(
             'Put this aside for our next session: ' + fact,
             [_ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {
@@ -3443,6 +3462,31 @@ async def test_local_fact_save_in_authenticated_chat(
             ])
             assert replacement in revised and 'revision 2' in revised
             assert not any(path.endswith('/promote') for _, path in storage.calls)
+        if scenario.startswith('pending_non_user_'):
+            trailing_role = scenario.removeprefix('pending_non_user_')
+            before_users = sum(item['role'] == 'user' for item in memory.added_messages)
+            before_storage = len(storage.calls)
+            answer = await chat('yes', [final], messages=[
+                {'role': 'user', 'content': 'yes'},
+                {'role': trailing_role, 'content': 'A result from the earlier task.'},
+            ])
+            assert (sum(call['operation'] == 'confirm' for call in backend.calls),
+                    sum(call['operation'] == 'dispatch' for call in backend.calls),
+                    sum(path.endswith('/promote') for _, path in storage.calls)) == (0, 0, 0)
+            assert sum(item['role'] == 'user' for item in memory.added_messages) == before_users
+            assert len(storage.calls) == before_storage
+            assert backend.value['status'] == 'issued'
+            assert _SAVED not in answer
+            assert LOCAL_SAVE_NAME not in {
+                tool['function']['name'] for tool in requests[-1].get('tools', [])
+            }
+            # The rejected historical input must not consume or poison the preview.
+            assert await chat('yes', []) == _SAVED
+            assert sum(item['role'] == 'user' for item in memory.added_messages) == before_users + 1
+            assert sum(call['operation'] == 'confirm' for call in backend.calls) == 1
+            assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
+            assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+            return
         storage.failure = {
             'rejected': 'rejected', 'rejected_no_tool_receipt': 'rejected',
             'uncertain': 'before_commit',
@@ -3452,6 +3496,11 @@ async def test_local_fact_save_in_authenticated_chat(
             if scenario == 'quoted_yes' else 'Do it?' if scenario == 'question'
             else 'Confirm??' if scenario == 'repeated_question' else 'yes',
             [final] if scenario in {'quoted_yes', 'question', 'repeated_question'} else [],
+            **({'messages': [
+                {'role': 'user', 'content': 'An earlier utterance.'},
+                {'role': 'assistant', 'content': 'An earlier reply.'},
+                {'role': 'user', 'content': 'yes'},
+            ]} if scenario == 'history_confirm' else {}),
         )
         if scenario in {'quoted_yes', 'cancel', 'altered_preview', 'question', 'repeated_question'}:
             assert not any(path.endswith('/promote') for _, path in storage.calls)
@@ -3472,10 +3521,21 @@ async def test_local_fact_save_in_authenticated_chat(
                 report = storage.payload['conversational_save']
                 assert report['confirmation_message_id'] == canonical['message_id']
                 assert report['confirmation_text'] == canonical['content'] == 'yes'
-            if scenario == 'lost_reply':
+            if scenario == 'lost_reply' or scenario.startswith('lost_reply_non_user_'):
                 memory.added_messages.pop()
-                recovered = await chat('The reply vanished; try the same save again.', [])
+                before_users = sum(item['role'] == 'user' for item in memory.added_messages)
+                recovered = await chat('The reply vanished; try the same save again.', [], **({
+                    'messages': [
+                        {'role': 'user', 'content': 'yes'},
+                        {'role': scenario.removeprefix('lost_reply_non_user_'),
+                         'content': 'A result from the earlier task.'},
+                    ],
+                } if scenario.startswith('lost_reply_non_user_') else {}))
                 assert recovered.startswith(_SAVED)
+                if scenario != 'lost_reply':
+                    assert sum(
+                        item['role'] == 'user' for item in memory.added_messages
+                    ) == before_users
         before = len(backend.calls), len(storage.calls)
         if scenario == 'rejected_no_tool_receipt':
             assert _SAVED not in await chat('How do you glaze stoneware?', [final])

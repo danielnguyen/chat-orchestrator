@@ -360,6 +360,7 @@ _COMPOUND_VERIFICATION_LABEL_LINE_RE = re.compile(
 
 
 def _extract_last_user_text(messages: list[dict[str, str]]) -> str:
+    """Return user context, which need not be the current message."""
     for msg in reversed(messages):
         if msg.get("role") == "user":
             return msg.get("content", "")
@@ -367,9 +368,9 @@ def _extract_last_user_text(messages: list[dict[str, str]]) -> str:
 
 
 def _current_user_message(messages: list[dict[str, str]]) -> dict[str, str] | None:
-    for message in reversed(messages):
-        if message.get("role") == "user":
-            return message
+    # Earlier user messages are history, not fresh input to append or authorize actions.
+    if messages and messages[-1].get("role") == "user":
+        return messages[-1]
     return None
 
 
@@ -9990,7 +9991,9 @@ async def orchestrate_chat(
 
     work = _SynchronousWork(memory_store, on_work_admitted)
     try:
-        if current_user_message is not None:
+        # Preserve work ownership for accepted histories without treating an earlier
+        # user message as fresh canonical input or action authority.
+        if any(message.get("role") == "user" for message in payload["messages"]):
             await work.admit(
                 owner_id=payload["owner_id"], conversation_id=conversation_id,
                 request_id=request_id, client_id=payload.get("client_id"), surface=surface,
@@ -13036,8 +13039,12 @@ async def orchestrate_chat(
                         })
                 )
             ]
-            await mcp_actions.recover(text=last_user_text, recent=canonical_recent)
-            if (local_save_allowed and mcp_actions.answer is None and not mcp_actions.blocked):
+            await mcp_actions.recover(
+                text=current_user_message["content"] if current_user_message is not None else "",
+                recent=canonical_recent,
+            )
+            if (local_save_allowed and current_user_message is not None
+                    and mcp_actions.answer is None and not mcp_actions.blocked):
                 read_tools.append(deepcopy(LOCAL_SAVE_DESCRIPTOR))
                 provider_tools = [*capability_descriptors, *read_tools]
             current_write = mcp_actions.current_tool()

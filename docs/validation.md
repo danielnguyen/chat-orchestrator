@@ -1186,7 +1186,12 @@ non-persisting evaluator for its memory type, then uses the existing CR proposal
 revision, cancellation, standalone confirmation and dispatch reservation. The
 preview shows the exact fact and type. Its local origin, tool, schema and target
 remain distinct from gateway tools, including a remote tool with the same name.
-Restricted turns retain the existing action boundaries.
+Restricted turns retain the existing action boundaries. Only the final user
+message in the inbound request is current owner input. A trailing assistant,
+tool or system message cannot turn an earlier user utterance into a new canonical
+user append, local proposal or action confirmation. Earlier user text remains
+available as conversation context; valid current-user histories and read-only
+lost-reply recovery retain their handling.
 Question replies such as `Do it?` and `Confirm??` cannot confirm a local save or
 serve as its recovered confirmation. Ordinary affirmations and remote behavior
 retain their existing handling.
