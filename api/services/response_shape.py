@@ -112,7 +112,9 @@ def resolve_response_shape(
                              else "surface")
 
     max_sentence_count: int | None = None
-    if spoken_output:
+    # Ordinary voice brevity is guidance; attention limits are resolved separately.
+    # Keep the existing sentence bounds for other spoken surfaces.
+    if spoken_output and surface_type != "voice":
         max_sentence_count = 2
     if active_task_mode:
         max_sentence_count = min(max_sentence_count or 2, 2)
@@ -207,15 +209,18 @@ def clamp_response_shape_for_runtime_presence(
     ):
         return shape, trace
 
-    fields = ("allows_expansion", "expansion_marker_allowed", "continuation_state")
-    before = {field: getattr(shape, field) for field in fields}
-    narrowed = shape.model_copy(update={
+    updates = {
         "allows_expansion": False,
         "expansion_marker_allowed": False,
         "continuation_state": (
             "abbreviated" if shape.continuation_state == "expandable" else shape.continuation_state
         ),
-    })
+    }
+    if shape.spoken_output and runtime_presence.get("presence_state") == "driving_or_active_task":
+        updates["max_sentence_count"] = min(shape.max_sentence_count or 2, 2)
+    fields = tuple(updates)
+    before = {field: getattr(shape, field) for field in fields}
+    narrowed = shape.model_copy(update=updates)
     after = {field: getattr(narrowed, field) for field in fields}
     return narrowed, {
         **trace,

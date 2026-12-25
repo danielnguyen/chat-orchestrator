@@ -6,10 +6,98 @@ from services.response_shape import (
     ResponseShape,
     build_response_shape_guidance_block,
     clamp_response_shape_for_runtime_presence,
+    clamp_response_shape_for_timing,
     resolve_response_shape,
 )
+from services.style_envelope import resolve_style_envelope
 
 BANNED_TOKENS = ["R26", "R27", "Cluster11", "11C"]
+
+
+@pytest.mark.parametrize("context", [None, {
+    "spoken_output": True, "interaction_mode": "voice_mediated", "output_format": "speech",
+}])
+@pytest.mark.parametrize("suppressed", [True, False])
+@pytest.mark.parametrize("text", [
+    "Three priorities.\n1. Inspect the brakes.\n2. Check the tires.\n3. Replace the worn belt.",
+    "Stop the engine. Let it cool. Check the coolant. Refit the cap. "
+    "Never open the cap while the engine is hot.",
+    "Check the tires.",
+    'Read the example.\n"I need you here."\nThen check the logs.\nKeep the backup.',
+    "Run this example.\n```text\nI'm always listening.\n```\nThen check the logs.",
+])
+def test_ordinary_voice_keeps_complete_direct_answer(context, suppressed, text):
+    from services.response_review import enforce_runtime_presence_output
+
+    payload = {"surface": "voice", "client_id": "voice:home-assistant",
+               "requested_scene": "companion"}
+    if context is not None:
+        payload["surface_context"] = context
+    style, style_trace = resolve_style_envelope(payload, {})
+    shape, trace = resolve_response_shape(payload, style, style_trace)
+    presence = {"status": "included", "presence_state": "active_conversation",
+                "proactive_output_suppressed": suppressed}
+    shape, trace = clamp_response_shape_for_runtime_presence(shape, trace, presence)
+    shape, trace = clamp_response_shape_for_timing(shape, trace, {
+        "timing_policy": "answer_now", "expansion_allowed": True,
+        "reason_codes": ["ordinary_ready"],
+    })
+    unchanged, control = enforce_runtime_presence_output(text, presence, trace)
+    assert unchanged == text
+    assert control["action_taken"] == "none"
+    assert control["length_clamped"] is False
+    assert control["removed_segment_count"] == 0
+    assert control["reason_codes"] == []
+    offer = "If you'd like, I can suggest a shopping list."
+    final, enforcement = enforce_runtime_presence_output(
+        text + "\n" + offer + "\nI'm always listening.", presence, trace,
+    )
+    assert final == (text if suppressed else text + "\n" + offer)
+    assert shape.max_sentence_count is None
+    assert trace["resolved_shape"]["max_sentence_count"] is None
+    assert shape.spoken_output and shape.concise_first_answer and shape.avoid_markdown
+    assert "one or two short sentences before adding detail" in (
+        build_response_shape_guidance_block(shape, trace)
+    )
+    assert enforcement["length_clamped"] is False
+    assert enforcement["removed_segment_count"] == (2 if suppressed else 1)
+    assert enforcement["reason_codes"] == (
+        ["proactive_offer_suppressed", "prohibited_presence_claim"] if suppressed
+        else ["prohibited_presence_claim"]
+    )
+
+
+@pytest.mark.parametrize("payload,timing,limit", [
+    ({"surface": "voice"}, None, 2),
+    ({"surface": "voice"}, {"timing_policy": "defer_expansion", "expansion_allowed": False,
+                            "reason_codes": ["presence_low_attention"]}, 2),
+    ({"surface": "voice", "surface_context": {"active_task_mode": True}}, None, 2),
+    ({"surface": "car"}, None, 2),
+    ({"surface": "alexa"}, None, 2),
+    ({"surface": "web", "surface_context": {"output_format": "speech"}}, None, 2),
+    ({"surface": "telegram"}, None, None),
+    ({"surface": "web"}, None, None),
+])
+def test_voice_correction_preserves_restrictive_and_other_surface_limits(payload, timing, limit):
+    from services.response_review import enforce_runtime_presence_output
+
+    style, style_trace = resolve_style_envelope(payload, {})
+    shape, trace = resolve_response_shape(payload, style, style_trace)
+    presence = {"status": "included",
+                "presence_state": "low_attention" if timing else "driving_or_active_task",
+                "proactive_output_suppressed": True}
+    shape, trace = clamp_response_shape_for_runtime_presence(shape, trace, presence)
+    shape, trace = clamp_response_shape_for_timing(shape, trace, timing)
+    text = "Stop the engine. Let it cool. Check the coolant. Refit the cap."
+    final, enforcement = enforce_runtime_presence_output(text, presence, trace)
+    assert final == ("Stop the engine. Let it cool." if limit else text)
+    assert shape.max_sentence_count == limit
+    assert enforcement["length_clamped"] is (limit is not None)
+    assert enforcement["reason_codes"] == (["resolved_length_limit"] if limit else [])
+    if timing:
+        assert "max_sentence_count" in trace["runtime_timing"]["changed_fields"]
+    elif payload == {"surface": "voice"}:
+        assert "max_sentence_count" in trace["runtime_presence"]["changed_fields"]
 
 
 def _collect_keys(value):
