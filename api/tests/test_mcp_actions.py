@@ -1074,7 +1074,7 @@ async def test_actual_conversational_save_contract(
                              'latency_preference': 'low', 'verbosity_target': 'short',
                              'allows_expansion': False, 'output_format': 'plain_text',
                              'style_envelope': {'sentence_length': 'short'},
-                         }} if command else {})
+                         }} if command and surface == 'g2' else {})
         result = await orchestrate_chat(
             payload=_base_payload(owner_id=owner, conversation_id=conversation_id,
                                   requested_profile=profile, surface=surface,
@@ -1159,9 +1159,12 @@ async def test_actual_conversational_save_contract(
         memory.retrieve_bundle = verified_only
         other = 'mavis' if persona == 'data' else 'data'
         observed.clear()
+        # A second G2 turn can resume the sender's thread. Recall from a different
+        # surface so changing personas cannot pass the test via recent messages.
+        recall_surface = 'telegram' if command else 'g2'
         recalled = await chat('Which observatory opening did I save?', [
             _ordinary_completion(_ordinary_call('search_memory', {'query': fact})), final,
-        ], profile=other, surface='g2')
+        ], profile=other, surface=recall_surface)
         assert recalled['conversation_id'] != initial['conversation_id']
         receipts = [json.loads(message['content']) for call in observed
                     for message in call['messages'] if message['role'] == 'tool']
