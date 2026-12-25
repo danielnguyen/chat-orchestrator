@@ -14512,12 +14512,22 @@ async def orchestrate_chat(
                 and not mcp_fixed_answer):
             answer = "Received. " + answer
 
+        # A local preview is required action data, not optional assistant prose.
+        # Check the actual persisted tool/schema and exact server rendering, after
+        # privacy and other policy boundaries. Never restore redacted content.
+        local_action_preview = bool(
+            not privacy_boundary.enforced and mcp_actions is not None
+            and mcp_actions.current_tool() == LOCAL_SAVE_TOOL
+            and answer == mcp_actions.answer == mcp_preview(mcp_actions.pending)
+        )
         answer, prompt.trace["situated_presence_enforcement"] = (
-            enforce_situated_presence_output(answer, situated_presence_trace)
+            enforce_situated_presence_output(
+                answer, None if local_action_preview else situated_presence_trace,
+            )
         )
 
         answer, prompt.trace["runtime_presence_enforcement"] = enforce_runtime_presence_output(
-            answer, runtime_presence_trace, response_shape_trace,
+            answer, None if local_action_preview else runtime_presence_trace, response_shape_trace,
         )
 
         if (_SAVED in answer or reported_save(answer) is not None) and not (

@@ -1249,6 +1249,25 @@ only the earlier proposal and explicitly leaves a new save unstarted.
 An unavailable or uncertain prior action blocks a new save with an attributed
 explanation, never another dispatch.
 
+Initial, revised and re-shown local previews retain the exact persisted rendering
+through delivery and canonical assistant persistence. The exception to optional
+situated/runtime prose shaping requires the actual local action's tool/schema
+and exact server-rendered preview; a provider imitation, quoted text or client
+history cannot select it. Privacy and other policy boundaries still run first.
+Redacted text is never restored. A policy-withheld preview cannot authorize a
+write. G2 sender tests use the gateway's Mavis companion/private wearable payload,
+text and voice modes, and a valid suppressed active-task presence response.
+Ordinary controls still enforce the resolved two-sentence limit and remove
+prohibited or optional assistant prose.
+
+A conversational `no`, including existing capitalization, whitespace and terminal
+punctuation variants, cancels a local save only when the latest canonical assistant
+message is its exact current preview. After an unrelated question it stays ordinary
+conversation, leaving the proposal and revision intact. Explicit `cancel` and the
+other established deliberate cancellation commands remain effective after topic
+changes. Remote cancellation, question handling, strict confirmation, expiration
+and read-only outcome recovery retain their existing behavior.
+
 A pending local save does not replace ordinary model dialogue with its preview,
 or inject its arguments into a new system message. Revisions supply the full
 replacement through the same tool and persist a new preview. A later affirmation

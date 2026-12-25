@@ -406,6 +406,12 @@ class MCPActions:
                 self.answer = _UNKNOWN
                 return
             if kind == "cancel":
+                if (self.current_tool() == LOCAL_SAVE_TOOL
+                        and text.strip().casefold().rstrip(".!?").strip() == "no"
+                        and latest.get("content") != preview(result)):
+                    # A conversational no answers the latest canonical question.
+                    # Deliberate cancellation commands still work after topic changes.
+                    return
                 cancelled = await self.request("cancel", **self.handle())
                 if cancelled["status"] != "cancelled" or cancelled["dispatch_allowed"]:
                     raise ValueError("invalid_cancellation")

@@ -1041,13 +1041,15 @@ async def test_actual_conversational_save_contract(
     await memory.open()
     owner = 'conversation-save-' + ('command-' if command else '') + persona
     rules, models = _mcp_route_files(tmp_path)
-    operations, writes, proposal_scopes = [], [], []
+    operations, writes, proposal_scopes, proposal_results = [], [], [], []
     proposal_operation, promote = runtime.mcp_proposal, memory.promote_conversational_fact
 
     async def proposal(**kw):
         operations.append(kw['operation'])
         proposal_scopes.append(copy.deepcopy(kw))
-        return await proposal_operation(**kw)
+        result = await proposal_operation(**kw)
+        proposal_results.append(copy.deepcopy(result))
+        return result
 
     async def promotion(**kw):
         writes.append(copy.deepcopy(kw['payload']))
@@ -1063,12 +1065,21 @@ async def test_actual_conversational_save_contract(
             observed.append(kw)
             return await super().chat(**kw)
 
-    async def chat(text, completions, *, conversation_id=None, profile=persona, surface='dev'):
+    async def chat(text, completions, *, conversation_id=None, profile=persona, surface=None):
+        surface = surface or ('g2' if command else 'dev')
+        presentation = ({'requested_scene': 'companion', 'sensitivity': 'private',
+                         'surface_context': {
+                             'surface_type': 'wearable_hud', 'interaction_mode': 'text',
+                             'spoken_output': False, 'active_task_mode': True,
+                             'latency_preference': 'low', 'verbosity_target': 'short',
+                             'allows_expansion': False, 'output_format': 'plain_text',
+                             'style_envelope': {'sentence_length': 'short'},
+                         }} if command else {})
         result = await orchestrate_chat(
             payload=_base_payload(owner_id=owner, conversation_id=conversation_id,
                                   requested_profile=profile, surface=surface,
                                   client_id='save-fixture-' + surface, retrieval={'scope': 'owner'},
-                                  messages=[{'role': 'user', 'content': text}]),
+                                  messages=[{'role': 'user', 'content': text}], **presentation),
             memory_store=memory, runtime=runtime, mcp=None, litellm=Provider(completions),
             rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
             request_id=uuid4().hex, memory_hygiene_enabled=True,
@@ -1083,6 +1094,14 @@ async def test_actual_conversational_save_contract(
         ])
         assert 'revision 1' in initial['answer'] and not writes
         if command:
+            from services.mcp_actions import preview
+
+            assert initial['answer'] == preview(proposal_results[-1])
+            persisted_trace = await memory.get_trace(initial['request_id'])
+            presence = persisted_trace['retrieval']['prompt_assembly']['runtime_presence']
+            assert presence['status'] == 'included'
+            assert presence['presence_state'] == 'driving_or_active_task'
+            assert presence['proactive_output_suppressed'] is True
             assert not observed and initial['selected_model'] == 'not_called'
         else:
             assert LOCAL_SAVE_NAME in {t['function']['name'] for t in observed[0]['tools']}
@@ -1113,7 +1132,11 @@ async def test_actual_conversational_save_contract(
         # The two controls remain in actual history but never become verified saves.
         unsaved = 'Unsaved synthetic control ' + uuid4().hex
         declined = 'Declined synthetic control ' + uuid4().hex
-        await chat(unsaved, [final], conversation_id=initial['conversation_id'])
+        ordinary = await chat(unsaved, [{'choices': [{'message': {'content':
+            'First. I need you here. Second. Third.'}}]}] if command else [final],
+                              conversation_id=initial['conversation_id'])
+        if command:
+            assert ordinary['answer'] == 'First. Second.'
         proposed = await chat(('save: ' if command else 'Please save ') + declined, [
             _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': declined})), final,
         ], conversation_id=initial['conversation_id'])
@@ -1199,7 +1222,7 @@ async def test_actual_conversational_save_contract(
             original = next(call for call in proposal_scopes if call['operation'] == 'prepare')
             started = await runtime._post('/v1/runtime/turns/start', json={
                 'request_id': uuid4().hex, 'owner_id': owner,
-                'conversation_id': initial['conversation_id'], 'surface': 'dev',
+                'conversation_id': initial['conversation_id'], 'surface': original['surface'],
             })
             state_scope = {key: original[key] for key in (
                 'owner_id', 'conversation_id', 'surface', 'active_persona_id',
@@ -1653,3 +1676,68 @@ def test_removable_save_command_syntax(text, fact):
     from services.mcp_actions import parse_save_command
 
     assert parse_save_command(text) == fact
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['no', 'NO', '  no  ', 'No.', ' no! ', 'NO .!!'])
+@pytest.mark.parametrize('latest', ['preview', 'question', 'altered'])
+@pytest.mark.parametrize('origin', ['local', 'remote'])
+async def test_no_cancels_only_its_local_preview(text, latest, origin):
+    from services.mcp_actions import LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    gateway = Gateway(*CASES[0]) if origin == 'remote' else None
+    try:
+        kw = dict(runtime=runtime, mcp=gateway, memory_store=memory, scope=local_scope())
+        action = MCPActions(**kw)
+        await action.propose(gateway.catalog.tools[0] if gateway else LOCAL_SAVE_TOOL,
+                             CASES[0][1] if gateway else {'fact': 'The inspection is Thursday.'})
+        current = copy.deepcopy(backend.value)
+        recent = [{'role': 'assistant', 'content': action.answer, 'created_at': '1'}]
+        if latest != 'preview':
+            recent.append({'role': 'assistant', 'created_at': '2', 'content':
+                           "It's raining. Do you want tomorrow's forecast?" if latest == 'question'
+                           else action.answer + ' altered'})
+        recovered = MCPActions(**kw)
+        await recovered.recover(text=text, recent=recent)
+        cancelled = origin == 'remote' or latest == 'preview'
+        assert sum(call['operation'] == 'cancel' for call in backend.calls) == int(cancelled)
+        assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+        if not cancelled:
+            assert backend.value == current and recovered.answer is None
+        else:
+            assert backend.value['status'] == 'cancelled'
+    finally:
+        await runtime.close()
+        await memory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['cancel', 'cancel it', 'never mind', 'nevermind',
+                                  "don't do it", 'CANCEL!'])
+async def test_deliberate_local_cancellation_survives_topic_change(text):
+    from services.mcp_actions import LOCAL_SAVE_TOOL
+
+    backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
+    runtime, memory = backend.client(), storage.client()
+    await runtime.open()
+    await memory.open()
+    try:
+        kw = dict(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
+        action = MCPActions(**kw)
+        await action.propose(LOCAL_SAVE_TOOL, {'fact': 'The inspection is Thursday.'})
+        recovered = MCPActions(**kw)
+        await recovered.recover(text=text, recent=[
+            {'role': 'assistant', 'content': action.answer, 'created_at': '1'},
+            {'role': 'assistant', 'content': 'Would you like a forecast?', 'created_at': '2'},
+        ])
+        assert sum(call['operation'] == 'cancel' for call in backend.calls) == 1
+        assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
+        assert not any(path.endswith('/promote') for _, path in storage.calls)
+    finally:
+        await runtime.close()
+        await memory.close()

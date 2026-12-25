@@ -3346,6 +3346,12 @@ async def test_verified_saves_reach_final_chat_request(
                                      'command_maximum', 'command_yes_fact', 'command_cancel_fact',
                                      'command_topic', 'command_mention', 'command_quote',
                                      'command_non_user',
+                                     'preview_g2_text', 'preview_g2_voice',
+                                     'preview_telegram_claims', 'preview_telegram_offer',
+                                     'preview_unicode', 'preview_revised', 'preview_reshown',
+                                     'preview_situated', 'preview_model', 'preview_impostor',
+                                     'preview_privacy', 'no_direct', 'no_explicit', 'no_question',
+                                     *['no_topic_' + str(i) for i in range(6)],
                                      *[pytest.param('no_tool_success_' + str(i), marks=
                                          pytest.mark.xfail(strict=True, reason=
                                              'Unrestricted model prose can claim a save without '
@@ -3357,7 +3363,15 @@ async def test_local_fact_save_in_authenticated_chat(
     import json
     from uuid import uuid4
 
-    from services.mcp_actions import _SAVE_REJECTED, _SAVE_UNKNOWN, _SAVED, LOCAL_SAVE_NAME
+    from services.mcp_actions import (
+        _SAVE_REJECTED,
+        _SAVE_UNKNOWN,
+        _SAVED,
+        LOCAL_SAVE_NAME,
+    )
+    from services.mcp_actions import (
+        preview as local_preview,
+    )
     from test_mcp_actions import CASES, ConversationalMemoryHTTP, Gateway, ProposalHTTP
     from test_orchestrate_flow import (
         SequenceLiteLLM,
@@ -3463,6 +3477,41 @@ async def test_local_fact_save_in_authenticated_chat(
             'proactive_presence_allowed': False, 'ambient_listening_allowed': False,
             'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z',
         }
+    if scenario.startswith('preview_'):
+        presence = main.runtime.evaluate_presence
+
+        async def active_presence(**kw):
+            result = await presence(**kw)
+            result['result'].update(
+                presence_state=('driving_or_active_task' if kw['active_task_mode']
+                                else 'active_conversation'), proactive_output_suppressed=True,
+                reason_codes=['active_task_mode'],
+            )
+            return result
+
+        monkeypatch.setattr(main.runtime, 'evaluate_presence', active_presence)
+        if scenario == 'preview_situated':
+            main.runtime.restraint_response['result'].update(
+                retrieval_suppressed=False, personalization_suppressed=False,
+            )
+            for name in ('cognitive_runtime_interaction_governance_enabled',
+                         'cognitive_runtime_restraint_enabled'):
+                monkeypatch.setattr(main.settings, name, True)
+        if scenario == 'preview_privacy':
+            from test_orchestrate_flow import _privacy_runtime_response
+
+            async def private_context(**kw):
+                return _privacy_runtime_response(
+                    **{key: kw[key] for key in (
+                        'request_id', 'owner_id', 'conversation_id', 'surface',
+                        'runtime_session_id', 'runtime_turn_id',
+                    )}, surface_type=kw['surface_category'],
+                    sensitivity_level=kw['sensitivity_level'],
+                    sensitive_detail_allowed=False, redaction_required=True,
+                )
+
+            monkeypatch.setattr(main.runtime, 'evaluate_privacy_context', private_context)
+            monkeypatch.setattr(main.settings, 'cognitive_runtime_privacy_context_enabled', True)
     monkeypatch.setattr(main.settings, 'router_rules_path', str(rules))
     monkeypatch.setattr(main.settings, 'model_registry_path', str(models))
     fact = 'The synthetic violet telescope is inspected every Tuesday.'
@@ -3479,16 +3528,170 @@ async def test_local_fact_save_in_authenticated_chat(
     async def chat(text, completions, *, messages=None, **changes):
         monkeypatch.setattr(main, 'litellm', Provider(completions))
         response = await _delivery_post(
-            main, surface='telegram', delivery_wait_ms=15000,
-            surface_context={'surface_category': 'telegram_private'},
-            messages=messages if messages is not None else [{'role': 'user', 'content': text}],
-            **changes,
+            main, **{
+                'surface': 'telegram', 'delivery_wait_ms': 15000,
+                'surface_context': {'surface_category': 'telegram_private'},
+                'messages': (messages if messages is not None
+                             else [{'role': 'user', 'content': text}]),
+                **changes,
+            },
         )
         assert response.status_code == 200
         assert response.json()['answer'] == memory.added_messages[-1]['content']
         return response.json()['answer']
 
     try:
+        if scenario.startswith('preview_'):
+            fact = ('My script has three lines. I need you here. End of scene.'
+                    if scenario in {'preview_telegram_claims', 'preview_model', 'preview_impostor'}
+                    else
+                    'The lab opens early. I can also unlock it by phone.'
+                    if scenario == 'preview_telegram_offer' else
+                    'The 雪 lens reads "αβ". I need you here. End of scene.\nKeep this line.'
+                    if scenario in {'preview_unicode', 'preview_revised'} else
+                    'The coat is grey. By the way, the dial is blue. End of scene.'
+                    if scenario == 'preview_situated' else
+                    'The spare badge is in drawer four.')
+            g2 = scenario in {'preview_g2_text', 'preview_g2_voice'}
+            changes = ({
+                'surface': 'g2', 'client_id': 'synthetic-g2', 'requested_profile': persona,
+                'requested_scene': 'companion', 'sensitivity': 'private',
+                'surface_context': {
+                    'surface_type': 'wearable_hud',
+                    'interaction_mode': 'voice_mediated' if scenario.endswith('voice') else 'text',
+                    'spoken_output': False, 'active_task_mode': True, 'latency_preference': 'low',
+                    'verbosity_target': 'short', 'allows_expansion': False,
+                    'output_format': 'plain_text', 'style_envelope': {
+                        'directness': 'high', 'warmth': 'medium', 'playfulness_budget': 'none',
+                        'sentence_length': 'short', 'technical_density': 'low',
+                        'formality_range': 'casual', 'repetition_sensitivity': 'high',
+                    },
+                },
+            } if g2 else {'surface_context': {'surface_category': 'unknown_surface'}}
+                       if scenario == 'preview_privacy' else {})
+            bad = {'choices': [{'message': {'content': 'Permanently stored for future sessions.'}}]}
+            if g2:
+                ordinary = {'choices': [{'message': {'content':
+                    'First. I need you here. Second. Third.'}}]}
+                assert await chat('Give me a short answer.', [ordinary], **changes
+                                  ) == 'First. Second.'
+                prompt = memory.trace_calls[-1]['payload']['retrieval']['prompt_assembly']
+                assert prompt['runtime_presence']['status'] == 'included'
+                assert prompt['runtime_presence']['presence_state'] == 'driving_or_active_task'
+                assert prompt['runtime_presence']['proactive_output_suppressed'] is True
+                assert prompt['runtime_presence_enforcement']['length_clamped'] is True
+                requests.clear()
+            if scenario == 'preview_situated':
+                ordinary = {'choices': [{'message': {'content':
+                    'First. By the way, the dial is blue. Last.'}}]}
+                assert await chat('Tell me about a dial.', [ordinary]) == 'First. Last.'
+                prompt = memory.trace_calls[-1]['payload']['retrieval']['prompt_assembly']
+                assert prompt['situated_presence_enforcement']['removed_segment_count'] == 1
+                requests.clear()
+            provider_selected = scenario == 'preview_model'
+            initial_text = ('Please keep this fact: ' if provider_selected else 'save: ') + fact
+            completions = ([_ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': fact})),
+                            bad] if provider_selected else [bad])
+            answer = await chat(initial_text, completions, **changes)
+            if scenario == 'preview_privacy':
+                assert fact not in answer and not storage.calls
+                privacy = memory.trace_calls[-1]['payload']['retrieval']['prompt_assembly'][
+                    'privacy_context']
+                assert privacy['status'] == 'included' and privacy['enforcement_required'] is True
+                assert fact not in caplog.text and fact not in json.dumps(memory.trace_calls)
+                assert not any(c['operation'] in {'prepare', 'confirm', 'dispatch'}
+                               for c in backend.calls)
+                assert not requests
+                return
+            if g2 and scenario == 'preview_g2_text':
+                assert answer == local_preview(backend.value)
+                fact = 'The revised 雪 badge reads "αβ". I need you here. End of scene.'
+                answer = await chat('save: ' + fact, [bad], **changes)
+                assert answer == local_preview(backend.value) and backend.value['revision'] == 2
+                memory.added_messages[-1]['content'] += ' altered'
+                answer = await chat('yes', [bad], **changes)
+                assert answer == local_preview(backend.value)
+                assert not any(c['operation'] == 'dispatch' for c in backend.calls)
+            if g2:
+                expected = local_preview(backend.value)
+                assert not any(path.endswith('/promote') for _, path in storage.calls)
+                confirmed = await chat('yes', [bad], **changes)
+                counts = (len(requests), sum(c['operation'] == 'dispatch' for c in backend.calls),
+                          sum(path.endswith('/promote') for _, path in storage.calls))
+                assert (answer, confirmed, counts) == (expected, _SAVED, (0, 1, 1))
+                assert storage.payload['summary'] == fact
+                assert await chat('yes', [bad], **changes) == _SAVED
+                assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+                return
+            assert answer == local_preview(backend.value)
+            assert not any(c['operation'] in {'confirm', 'dispatch'} for c in backend.calls)
+            assert not any(path.endswith('/promote') for _, path in storage.calls)
+            if not provider_selected:
+                assert not requests
+            if scenario == 'preview_impostor':
+                ordinary = {'choices': [{'message': {'content': answer}}]}
+                assert await chat('Read a sample aloud.', [ordinary], **changes) != answer
+                before_provider = len(requests)
+                assert await chat('yes', [], **changes) == local_preview(backend.value)
+                assert len(requests) == before_provider
+                assert not any(c['operation'] == 'dispatch' for c in backend.calls)
+                return
+            if scenario == 'preview_revised':
+                fact = 'The revised 雪 lens is green. I need you here. End of scene.'
+                assert await chat('save: ' + fact, [bad], **changes) == local_preview(backend.value)
+                assert backend.value['revision'] == 2
+            if scenario == 'preview_reshown':
+                memory.added_messages[-1]['content'] += ' altered'
+                assert await chat('yes', [bad], **changes) == local_preview(backend.value)
+                assert not any(c['operation'] == 'dispatch' for c in backend.calls)
+            before_provider = len(requests)
+            assert await chat('yes', [bad], **changes) == _SAVED
+            assert sum(c['operation'] == 'dispatch' for c in backend.calls) == 1
+            assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+            assert storage.payload['summary'] == fact
+            assert await chat('yes', [bad], **changes) == _SAVED
+            assert sum(c['operation'] == 'dispatch' for c in backend.calls) == 1
+            assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+            assert len(requests) == before_provider
+            return
+        if (scenario in {'no_direct', 'no_explicit', 'no_question'}
+                or scenario.startswith('no_topic_')):
+            fact = 'The inspection is Thursday.'
+            await chat('save: ' + fact, [])
+            original_id, revision = backend.value['proposal_id'], backend.value['revision']
+            if scenario == 'no_direct':
+                assert 'cancelled' in await chat('no', [])
+                assert sum(c['operation'] == 'cancel' for c in backend.calls) == 1
+                assert not requests
+                return
+            question = {'choices': [{'message': {
+                'content': "It's raining. Do you want tomorrow's forecast?"}}]}
+            assert await chat('What is the Ottawa weather?', [question]) == question['choices'][0][
+                'message']['content']
+            if scenario == 'no_explicit':
+                assert 'cancelled' in await chat('cancel', [])
+                assert sum(c['operation'] == 'cancel' for c in backend.calls) == 1
+                return
+            values = ['no', 'NO', '  no  ', 'No.', ' no! ', 'NO .!!']
+            text = 'No?' if scenario == 'no_question' else values[int(scenario.rsplit('_', 1)[1])]
+            before = len(backend.calls), len(storage.calls)
+            ordinary = {'choices': [{'message': {
+                'content': 'Okay. We can discuss something else.'}}]}
+            assert await chat(text, [ordinary]) == ordinary['choices'][0]['message']['content']
+            assert not any(c['operation'] in {'cancel', 'confirm', 'dispatch'}
+                           for c in backend.calls[before[0]:])
+            assert len(storage.calls) == before[1]
+            assert (backend.value['proposal_id'], backend.value['revision']) == (
+                original_id, revision,
+            )
+            assert backend.value['status'] == 'issued'
+            fact = 'The inspection is Friday.'
+            assert 'revision 2' in await chat('save: ' + fact, [])
+            assert backend.value['proposal_id'] == original_id
+            assert await chat('yes', []) == _SAVED
+            assert storage.payload['summary'] == fact
+            assert sum(c['operation'] == 'dispatch' for c in backend.calls) == 1
+            return
         restricted = scenario in {'local_only', 'non_executing', 'no_policy'}
         if scenario in {'non_executing', 'command_non_executing'}:
             # Same server-owned flag chosen by explicit feedback negotiation.
