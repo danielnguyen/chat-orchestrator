@@ -80,6 +80,24 @@ _PREVIEW_REFERENCE = re.compile(
 )
 
 
+def prior_save_report(reference, outcome):
+    return (
+        f"Earlier proposal {reference}: {outcome}\n"
+        "No new save was started this turn. I checked the earlier reserved action first; "
+        "a separate save needs an available action state, a new preview and confirmation."
+    )
+
+
+def reported_save(content, reference=None):
+    if content in _SAVE_REPORTS:
+        return content
+    match = re.match(r"^Earlier proposal ([A-Za-z0-9_.:-]{1,160}): ", content)
+    if match and (reference is None or match[1] == reference):
+        return next((report for report in _SAVE_REPORTS
+                     if content == prior_save_report(match[1], report)), None)
+    return None
+
+
 def recovery_reference(assistants):
     # Only canonical owner/conversation history reaches this adapter. A preview
     # must have been persisted before its exact text can authorize dispatch.
@@ -89,7 +107,7 @@ def recovery_reference(assistants):
         content = item.get("content", "")
         if content == _UNKNOWN:
             return "unknown"
-        save_reported |= content in _SAVE_REPORTS
+        save_reported |= reported_save(content) is not None
         match = _PREVIEW_REFERENCE.match(content)
         if match:
             return match[1]
@@ -106,11 +124,12 @@ def terminal_reported(assistants, reference, terminal):
         if match:
             return match[1] == reference and reported
         completed, separator, url = content.partition("\n")
-        reported = reported or content == terminal or (
-            terminal == _COMPLETED and (
+        reported = (
+            reported or content == terminal or reported_save(content, reference) == terminal
+            or (terminal == _COMPLETED and (
                 content == _LEGACY_COMPLETED
                 or (completed == _COMPLETED and separator and _safe_result_url(url))
-            )
+            ))
         )
     return False
 
@@ -246,11 +265,12 @@ class MCPActions:
         assistants = [item for item in recent if item.get("role") == "assistant"]
         latest = max(assistants, key=lambda item: item.get("created_at", ""), default={})
         retained_reference = recovery_reference(assistants)
-        replying_to_report = latest.get("content") in (*_SAVE_REPORTS, _CANCELLED)
+        replying_to_report = (reported_save(latest.get("content", "")) is not None
+                              or latest.get("content") == _CANCELLED)
         if retained_reference == "unknown":
             self.blocked = True
             local_unknown = (
-                any(item.get("content") in _SAVE_REPORTS for item in assistants)
+                any(reported_save(item.get("content", "")) is not None for item in assistants)
                 and not any(item.get("content") == _UNKNOWN for item in assistants)
             )
             self.answer = (
@@ -310,15 +330,34 @@ class MCPActions:
                         # Delivered proof permits ordinary chat without a new lookup.
                         # A new acknowledgement or lost reply still needs current proof.
                         if (kind == "other"
-                                and terminal_reported(assistants, retained_reference, _SAVED)):
+                                and terminal_reported(assistants, retained_reference, _SAVED)
+                                and (not for_write or recovered["status"] == "completed")):
                             # A delivered answer is not new persistence proof. It
                             # only avoids interrupting ordinary chat; unresolved
                             # CR outcomes continue blocking replacement writes.
                             self.blocked = recovered["status"] != "completed"
-                            self.answer = _SAVE_UNKNOWN if self.blocked and for_write else None
+                            self.answer = (prior_save_report(retained_reference, _SAVE_UNKNOWN)
+                                           if self.blocked and for_write else None)
                             self.pending = None
                             return
-                        await self.reconcile()
+                        if terminal_reported(assistants, retained_reference, _SAVE_REJECTED):
+                            # Keep the delivered definite rejection distinct from absent proof.
+                            # It never clears CR's consumed/uncertain reservation.
+                            self.answer = _SAVE_REJECTED
+                            self.trace.update(
+                                status="save_rejected", verification_status="rejected",
+                            )
+                        else:
+                            await self.reconcile()
+                        if for_write and self.trace["verification_status"] == "verified":
+                            # Current matching BMS proof resolves the earlier effect. It is
+                            # not evidence for the newly selected fact or its confirmation.
+                            self.pending, self.answer, self.blocked = None, None, False
+                            self.trace.update(
+                                status="not_requested", verification_status="unsupported",
+                            )
+                        elif kind == "other":
+                            self.answer = prior_save_report(retained_reference, self.answer)
                         return
                     self.pending = None
                 terminal = {"completed": _COMPLETED, "cancelled": _CANCELLED}.get(
@@ -374,7 +413,11 @@ class MCPActions:
                 # Only server-retrieved canonical history can bind the user's yes.
                 # Caller-supplied assistant text and confirmation metadata are ignored.
                 if latest.get("content") != preview(result):
-                    self.answer = preview(result)
+                    # A yes after ordinary dialogue belongs to that exchange. A stale
+                    # or altered preview still needs its exact current revision shown.
+                    if (self.current_tool() != LOCAL_SAVE_TOOL
+                            or _PREVIEW_REFERENCE.match(latest.get("content", ""))):
+                        self.answer = preview(result)
                     return
                 await self.execute()
         except Exception:

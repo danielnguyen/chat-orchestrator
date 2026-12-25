@@ -881,15 +881,15 @@ async def test_local_save_exact_binding_and_read_only_recovery(failure, caplog):
         recovered = MCPActions(runtime=runtime, mcp=None, memory_store=memory, scope=local_scope())
         await recovered.recover(text='The response was lost; try that again.', recent=history)
         assert recovered.blocked
-        if failure in {'before_commit', 'rejected'}:
-            assert recovered.answer == _SAVE_UNKNOWN
-        else:
-            assert recovered.answer.startswith(_SAVED)
+        from services.mcp_actions import prior_save_report
+
+        expected = _SAVE_UNKNOWN if failure in {'before_commit', 'rejected'} else _SAVED
+        assert recovered.answer == prior_save_report(backend.value['proposal_id'], expected)
         await recovered.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is blue.'})
         assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
         assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
         assert 'private confirmation and fact' not in caplog.text
-        if recovered.answer.startswith(_SAVED):
+        if expected == _SAVED:
             if failure != 'outcome':
                 backend.value['status'] = 'completed'
             history.append({'role': 'assistant', 'content': recovered.answer, 'created_at': '3'})
@@ -1362,6 +1362,7 @@ async def test_delivered_local_save_results_do_not_interrupt_ordinary_chat(failu
         history.append({'role': 'assistant', 'content': confirmed.answer, 'created_at': '3'})
         storage.failure, backend.fail = None, None
         before = len(backend.calls), len(storage.calls)
+        before_reads = sum(method == 'GET' for method, _ in storage.calls)
         questions = ('How do you glaze stoneware?', 'What is a bisque firing?')
         for index, question in enumerate(questions):
             ordinary = MCPActions(runtime=runtime, mcp=None, memory_store=memory,
@@ -1379,18 +1380,20 @@ async def test_delivered_local_save_results_do_not_interrupt_ordinary_chat(failu
         assert ordinary.answer is None
         assert (len(backend.calls), len(storage.calls)) == before
         # A delivered report only suppresses interruptions. Selection must still
-        # check CR, and an uncertain reservation cannot authorize another write.
+        # check CR. Only current matching BMS proof can resolve an uncertain effect.
         await ordinary.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is green.'})
         assert len(backend.calls) > before[0]
         assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
         assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
-        if failure is not None:
+        if failure in {'rejected', 'before_commit'}:
             assert ordinary.blocked
             assert sum(call['operation'] == 'prepare' for call in backend.calls) == 1
         else:
             assert not ordinary.blocked
             assert sum(call['operation'] == 'prepare' for call in backend.calls) == 2
             assert 'revision 1' in ordinary.answer and 'green' in ordinary.answer
+            assert sum(method == 'GET' for method, _ in storage.calls) == before_reads + (
+                failure == 'outcome')
     finally:
         await runtime.close()
         await memory.close()
@@ -1449,7 +1452,12 @@ async def test_delivered_prose_cannot_clear_uncertain_local_reservation(report):
         await recovered.recover(text='How do you glaze stoneware?', recent=history)
         assert recovered.answer is None and len(backend.calls) == before
         await recovered.propose(LOCAL_SAVE_TOOL, {'fact': 'The synthetic telescope is green.'})
-        assert recovered.blocked and recovered.answer == _SAVE_UNKNOWN
+        from services.mcp_actions import prior_save_report
+
+        assert recovered.blocked
+        assert recovered.answer == prior_save_report(
+            backend.value['proposal_id'], _SAVE_REJECTED if report == 'rejected' else _SAVE_UNKNOWN,
+        )
         assert len(backend.calls) > before
         assert not any(call['operation'] in {'confirm', 'dispatch', 'revise'}
                        for call in backend.calls)

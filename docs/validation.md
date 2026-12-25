@@ -1209,12 +1209,46 @@ and version. CR's outcome remains `unsupported` for verification. Its generic
 completion cannot certify a memory save. A definite rejection differs from an
 uncertain result. Uncertainty and a lost final reply use read-only request lookup;
 neither path resubmits promotion. Missing canonical confirmation or current proof
-keeps the result uncertain. An unresolved local proposal renders its persisted
-preview rather than model-written success prose. The system's save receipt is
-reserved for matching current proof, even when the provider returns that exact
-receipt without a tool call. The final guard runs before canonical persistence
-and adds no lookup; a server-rendered preview can still quote the receipt as fact
-data. Ordinary follow-ups after a delivered save, rejection, uncertainty or
+keeps the result uncertain. Recovery of an earlier action on a non-confirming
+turn names that earlier proposal and explicitly says no new save was started.
+A delivered definite rejection stays a rejection; neither it nor a recovered
+receipt clears a consumed or uncertain CR reservation. A delivered success with
+completed CR state permits a distinct fact's new preview and fresh confirmation.
+On a selected new save, current matching BMS proof can also resolve the earlier
+effect before preparing the new proposal. That proof is never the new fact's
+receipt or confirmation. Recovery without a selected new action first reports
+only the earlier proposal and explicitly leaves a new save unstarted.
+An unavailable or uncertain prior action blocks a new save with an attributed
+explanation, never another dispatch.
+
+A pending local save does not replace ordinary model dialogue with its preview,
+or inject its arguments into a new system message. Revisions supply the full
+replacement through the same tool and persist a new preview. A later affirmation
+after an unrelated canonical answer cannot execute the older preview. A stale or
+altered preview is re-shown before confirmation. The system's exact save receipt
+is reserved for matching current proof and the exact server-owned answer, even
+when the provider returns that receipt without a tool call. The final guard runs
+before canonical persistence and adds no lookup; a server-rendered preview can still quote the receipt as fact
+data.
+
+**Open acceptance limitation:** unrestricted provider prose can still claim a save
+without selecting an action. Authenticated synthetic fixtures for both personas
+reproduce `Done. I've saved that to your shared memory.`, `Saved. I'll remember
+that for our next conversation.`, and two unfamiliar paraphrases reaching the
+canonical answer with zero proposal, dispatch or BMS calls. These eight strict
+expected failures assert the desired suppression, not acceptance of those replies.
+Legitimate quotes and ordinary dialogue remain controls. Receipt/action handling
+cannot establish what arbitrary prose means. Fully suppressing such paraphrases
+while preserving ordinary text would require a semantic classifier, phrase rules,
+a broader output contract or general claim filtering; none is authorized here.
+The existing exact receipt guard remains and its verified exemption is narrowed
+to the matching server answer. The existing canonical report protocol (including
+rejection, uncertainty and attributed recovery) is also reserved for the server;
+provider-supplied protocol reports cannot create canonical outcome state. This
+does not solve the paraphrase defect, which remains open for independent review;
+no live-model acceptance is claimed.
+
+Ordinary follow-ups after a delivered save, rejection, uncertainty or
 cancellation add no CR proposal read, BMS proof lookup or long-term search. This includes affirmations and cancellations after an
 unrelated canonical assistant question; they answer that exchange rather than
 reviving an older save receipt. Delivered CR cancellation uses the same deferral

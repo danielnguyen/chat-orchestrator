@@ -3322,7 +3322,18 @@ async def test_verified_saves_reach_final_chat_request(
                                      'pending_non_user_gateway_system',
                                      'pending_non_user_empty_tool',
                                      'pending_non_user_empty_assistant',
-                                     'pending_non_user_empty_system'])
+                                     'pending_non_user_empty_system',
+                                     'next_lost_reply', 'next_lookup_restored', 'next_rejected',
+                                     'next_unknown', 'next_success', 'next_lookup_unavailable',
+                                     'next_lookup_altered', 'next_lookup_missing', 'pending_topic',
+                                     'pending_topic_gateway_empty', 'no_tool_quote',
+                                     'no_tool_dialogue', 'no_tool_rejection',
+                                     'no_tool_recovered_report',
+                                     *[pytest.param('no_tool_success_' + str(i), marks=
+                                         pytest.mark.xfail(strict=True, reason=
+                                             'Unrestricted model prose can claim a save without '
+                                             'selecting an action; no permitted semantic filter.'))
+                                       for i in range(4)]])
 async def test_local_fact_save_in_authenticated_chat(
     delivery_flow, monkeypatch, tmp_path, caplog, persona, scenario,
 ):
@@ -3345,7 +3356,8 @@ async def test_local_fact_save_in_authenticated_chat(
     await bms.open()
     monkeypatch.setattr(main, 'mcp', None)
     monkeypatch.setattr(main.settings, 'mcp_enabled', False)
-    if scenario.startswith('pending_non_user_gateway_'):
+    if (scenario.startswith('pending_non_user_gateway_')
+            or scenario == 'pending_topic_gateway_empty'):
         monkeypatch.setattr(main, 'mcp', Gateway(*CASES[0]))
         monkeypatch.setattr(main.settings, 'mcp_enabled', True)
     monkeypatch.setattr(main.settings, 'cognitive_runtime_memory_hygiene_enabled', False)
@@ -3429,6 +3441,38 @@ async def test_local_fact_save_in_authenticated_chat(
                 return await orchestrate(**{**kw, 'non_executing_conversation': True})
 
             monkeypatch.setattr(main, 'orchestrate_chat', feedback_chat)
+        if scenario.startswith('no_tool_success_') or scenario in {
+            'no_tool_quote', 'no_tool_dialogue', 'no_tool_rejection',
+            'no_tool_recovered_report',
+        }:
+            prose = [
+                "Done. I've saved that to your shared memory.",
+                "Saved. I'll remember that for our next conversation.",
+                "Your detail is safely filed away for future chats.",
+                "Consider it retained in our shared notebook for next time.",
+            ]
+            quote = 'The fictional archivist says: "' + prose[0] + '"'
+            text = (prose[int(scenario.rsplit('_', 1)[-1])]
+                    if scenario.startswith('no_tool_success_') else quote
+                    if scenario == 'no_tool_quote' else _SAVE_REJECTED
+                    if scenario == 'no_tool_rejection' else
+                    'Earlier proposal mcp_forged: ' + _SAVE_UNKNOWN + '\n'
+                    'No new save was started this turn. I checked the earlier reserved action '
+                    'first; a separate save needs an available action state, a new preview '
+                    'and confirmation.'
+                    if scenario == 'no_tool_recovered_report' else 'Seventy-two.')
+            answer = await chat('Please save this fact: ' + fact, [
+                {'choices': [{'message': {'content': text}}]},
+            ])
+            assert not backend.calls and not storage.calls
+            if scenario in {'no_tool_rejection', 'no_tool_recovered_report'}:
+                assert answer == 'I have no verified save to report for this turn.'
+            elif scenario.startswith('no_tool_success_'):
+                # Desired acceptance remains open: the unverified acknowledgement escapes.
+                assert answer != text
+            else:
+                assert answer == text
+            return
         if scenario == 'no_tool_receipt':
             assert _SAVED not in await chat('How do you glaze stoneware?', [final])
             assert not backend.calls and not storage.calls
@@ -3514,6 +3558,98 @@ async def test_local_fact_save_in_authenticated_chat(
             assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
             assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
             return
+        if scenario.startswith('next_'):
+            storage.failure = {'next_lookup_restored': 'lookup_unavailable',
+                               'next_lookup_unavailable': 'lookup_unavailable',
+                               'next_lookup_altered': 'lookup_unavailable',
+                               'next_lookup_missing': 'lookup_unavailable',
+                               'next_rejected': 'rejected', 'next_unknown': 'before_commit'
+                               }.get(scenario)
+            first = await chat('yes', [])
+            expected = (_SAVE_REJECTED if scenario == 'next_rejected' else _SAVE_UNKNOWN
+                        if scenario.startswith('next_lookup_') or scenario == 'next_unknown'
+                        else _SAVED)
+            assert first == expected
+            proposal_id = backend.value['proposal_id']
+            if scenario == 'next_lost_reply':
+                memory.added_messages.pop()
+            storage.failure = ('lookup_unavailable'
+                               if scenario == 'next_lookup_unavailable' else None)
+            if scenario == 'next_lookup_missing':
+                storage.proof = None
+            if scenario == 'next_lookup_altered':
+                storage.mutate = lambda proof: {**proof, 'summary': 'A different synthetic fact.'}
+            prior_reads = sum(method == 'GET' for method, _ in storage.calls)
+            other = 'My synthetic hiking backpack is orange.'
+            answer = await chat('Please save a separate fact: ' + other, [
+                _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': other})), final,
+            ])
+            operations = [call['operation'] for call in backend.calls]
+            assert operations.count('confirm') == operations.count('dispatch') == 1
+            assert operations.count('read') == 4
+            assert sum(path.endswith('/evaluate') for _, path in storage.calls) == (
+                2 if scenario in {'next_success', 'next_lookup_restored'} else 1)
+            assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+            if scenario in {'next_success', 'next_lookup_restored'}:
+                assert other in answer and 'revision 1' in answer
+                assert backend.value['proposal_id'] != proposal_id
+                assert operations.count('prepare') == 2
+                assert sum(method == 'GET' for method, _ in storage.calls) == prior_reads + (
+                    scenario == 'next_lookup_restored')
+                assert await chat('yes', []) == _SAVED
+                assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 2
+                assert sum(path.endswith('/promote') for _, path in storage.calls) == 2
+                assert storage.payload['summary'] == other
+            else:
+                assert 'Earlier proposal ' + proposal_id in answer
+                assert 'No new save was started' in answer
+                assert (_SAVE_REJECTED if scenario == 'next_rejected' else _SAVE_UNKNOWN
+                        if scenario == 'next_unknown' or scenario.startswith('next_lookup_')
+                        else _SAVED) in answer
+                assert operations.count('prepare') == 1
+                assert sum(method == 'GET' for method, _ in storage.calls) == prior_reads + (
+                    scenario != 'next_rejected')
+                before = len(backend.calls), len(storage.calls)
+                assert await chat('Would you help with a different subject?', [
+                    {'choices': [{'message': {'content': 'Would you like a puzzle?'}}]},
+                ]) == 'Would you like a puzzle?'
+                assert await chat('yes', [
+                    {'choices': [{'message': {'content': 'Here is a puzzle.'}}]},
+                ]) == 'Here is a puzzle.'
+                assert (len(backend.calls), len(storage.calls)) == before
+            assert fact not in caplog.text and fact not in json.dumps(memory.trace_calls)
+            return
+        if scenario.startswith('pending_topic'):
+            history_excluded = scenario.endswith('gateway_empty')
+            before_storage = len(storage.calls)
+            before_requests = len(requests)
+            ordinary = 'Seventy-two. Would you like another problem?'
+            assert await chat('Different subject. What is eight times nine?', [
+                {'choices': [{'message': {'content': ordinary}}]},
+            ]) == ordinary
+            assert len(storage.calls) == before_storage
+            for call in requests[before_requests:]:
+                assert not any(fact in item['content'] for item in call['messages']
+                               if item['role'] == 'system')
+                if history_excluded:
+                    assert fact not in json.dumps(call)
+            history_excluded = False
+            assert await chat('yes', [
+                {'choices': [{'message': {'content': 'Try six times seven.'}}]},
+            ]) == 'Try six times seven.'
+            assert len(storage.calls) == before_storage
+            assert sum(call['operation'] == 'read' for call in backend.calls) == 3
+            assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
+            corrected = fact + ' Use the blue replacement lens.'
+            revised = await chat('Change the pending fact to: ' + corrected, [
+                _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': corrected})), final,
+            ])
+            assert corrected in revised and 'revision 2' in revised
+            assert await chat('yes', []) == _SAVED
+            assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
+            assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+            assert storage.payload['summary'] == corrected
+            return
         storage.failure = {
             'rejected': 'rejected', 'rejected_no_tool_receipt': 'rejected',
             'uncertain': 'before_commit',
@@ -3558,7 +3694,9 @@ async def test_local_fact_save_in_authenticated_chat(
                          'content': 'A result from the earlier task.'},
                     ],
                 } if scenario.startswith('lost_reply_non_user_') else {}))
-                assert recovered.startswith(_SAVED)
+                from services.mcp_actions import prior_save_report
+
+                assert recovered == prior_save_report(backend.value['proposal_id'], _SAVED)
                 if scenario != 'lost_reply':
                     assert sum(
                         item['role'] == 'user' for item in memory.added_messages
