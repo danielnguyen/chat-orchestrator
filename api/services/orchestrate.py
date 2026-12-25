@@ -167,6 +167,7 @@ from services.mcp_actions import (
     LOCAL_SAVE_NAME,
     LOCAL_SAVE_TOOL,
     MCPActions,
+    parse_save_command,
     reported_save,
 )
 from services.mcp_actions import preview as mcp_preview
@@ -9903,6 +9904,8 @@ async def orchestrate_chat(
             }
 
     current_user_message = _current_user_message(payload["messages"])
+    save_command_fact = (parse_save_command(current_user_message["content"])
+                         if current_user_message is not None else None)
     last_user_text = _extract_last_user_text(payload["messages"])
     recent_messages = _bounded_recent_messages(payload["messages"])
     surface_context = payload.get("surface_context")
@@ -11203,7 +11206,8 @@ async def orchestrate_chat(
             else None
         )
         governed_evidence_eligible = bool(
-            evidence_acquisition_enabled
+            save_command_fact is None
+            and evidence_acquisition_enabled
             # Ordinary dialogue must not acquire a semantic evidence requirement.
             # Keep source work opt-in through the existing request contract or
             # an explicitly requested, validated historical recheck.
@@ -11223,7 +11227,8 @@ async def orchestrate_chat(
             and isinstance(interaction_kind, str)
             and interaction_governance_trace.get("included") is True
         )
-        evidence_path_deferred = exact_reference_request or governed_evidence_eligible
+        evidence_path_deferred = (save_command_fact is None
+                                  and (exact_reference_request or governed_evidence_eligible))
         if (
             governed_evidence_eligible
             and history_followup_enabled
@@ -11245,7 +11250,7 @@ async def orchestrate_chat(
                 "status": "suppressed",
                 "reason": "privacy_context_boundary",
             }
-        if evidence_path_deferred:
+        if evidence_path_deferred or save_command_fact is not None:
             external_context_pack = None
             dsa_trace = {
                 **_build_dsa_trace_base(
@@ -11259,8 +11264,10 @@ async def orchestrate_chat(
                     max_results=normalized_external_config.get("max_results"),
                     activation_source=external_context_activation_source,
                 ),
-                "status": "deferred_for_evidence_governance",
-                "reason": "evidence_policy_pending",
+                "status": ("not_called" if save_command_fact is not None
+                           else "deferred_for_evidence_governance"),
+                "reason": ("save_command_data" if save_command_fact is not None
+                           else "evidence_policy_pending"),
             }
         else:
             external_context_pack, dsa_trace = await _resolve_external_context(
@@ -12937,7 +12944,7 @@ async def orchestrate_chat(
         read_tools = []
         read_sources = []
         permission_status = surface_permission["surface_permission_status"]
-        read_unavailable_reason = next((reason for blocked, reason in (
+        read_unavailable_reasons = [reason for blocked, reason in (
             (not evidence_provider_allowed, "provider_not_called"),
             (evidence_provider_call, "evidence_route"),
             (external_context_enabled, "external_context"),
@@ -12954,7 +12961,8 @@ async def orchestrate_chat(
                 routing_policy=routing_policy, effective_payload=effective_payload,
             ), "provider_restricted"),
             (registry.get(selected_model, {}).get("tools") is not True, "model_unsupported"),
-        ) if blocked), None)
+        ) if blocked]
+        read_unavailable_reason = next(iter(read_unavailable_reasons), None)
         mcp_exposure_reason = "unconfigured" if mcp_catalog is None else "context_denied"
         if read_unavailable_reason is None:
             read_tools = [tool for tool in ORDINARY_READ_TOOLS
@@ -12984,8 +12992,15 @@ async def orchestrate_chat(
                     mcp_exposure_reason = "catalog_unavailable"
             provider_tools = [*provider_tools, *read_tools]
         mcp_actions = None
-        mcp_write_refusal = None
-        if (read_unavailable_reason is None and not local_only
+        mcp_write_refusal = (
+            "I cannot prepare a save on this turn. Nothing was saved."
+            if (save_command_fact is not None and evidence_provider_allowed
+                and not evidence_provider_call and pending_continuation is None) else None
+        )
+        local_action_recovery = bool(read_unavailable_reasons) and set(
+            read_unavailable_reasons,
+        ) <= {"model_unsupported", "inference_budget"}
+        if ((read_unavailable_reason is None or local_action_recovery) and not local_only
                 and not persona_containment_enabled and mandatory_policy.containment_policy is None
                 and not non_executing_conversation and not explicit_pause
                 and runtime is not None
@@ -12997,7 +13012,7 @@ async def orchestrate_chat(
                 and not retrieval_boundary.blocked_memory_domains
             )
             mcp_actions = MCPActions(
-                runtime=runtime, mcp=mcp,
+                runtime=runtime, mcp=None if local_action_recovery else mcp,
                 memory_store=memory_store if local_save_allowed else None,
                 confirmation={"message_id": last_user_message_id,
                               "content": current_user_message["content"]}
@@ -13040,12 +13055,31 @@ async def orchestrate_chat(
                         })
                 )
             ]
-            await mcp_actions.recover(
-                text=current_user_message["content"] if current_user_message is not None else "",
-                recent=canonical_recent,
-            )
-            if (local_save_allowed and current_user_message is not None
-                    and mcp_actions.answer is None and not mcp_actions.blocked):
+            if save_command_fact is not None and (
+                not save_command_fact or len(save_command_fact) > 4000
+            ):
+                mcp_actions.answer = "Use save: followed by a fact of 1 to 4000 characters."
+            elif save_command_fact is not None and not local_save_allowed:
+                mcp_actions.answer = mcp_write_refusal
+            else:
+                await mcp_actions.recover(
+                    text=(current_user_message["content"]
+                          if current_user_message is not None else ""),
+                    recent=canonical_recent, for_write=save_command_fact is not None,
+                )
+                if (save_command_fact is not None and mcp_actions.answer is None
+                        and not mcp_actions.blocked):
+                    if (mcp_actions.pending is not None
+                            and mcp_actions.current_tool() != LOCAL_SAVE_TOOL):
+                        mcp_actions.answer = (
+                            "Another change is pending. This save was not started; "
+                            "resolve that change before requesting a local save."
+                        )
+                    else:
+                        await mcp_actions.propose(LOCAL_SAVE_TOOL, {"fact": save_command_fact})
+            if (read_unavailable_reason is None and local_save_allowed
+                    and current_user_message is not None and mcp_actions.answer is None
+                    and not mcp_actions.blocked):
                 read_tools.append(deepcopy(LOCAL_SAVE_DESCRIPTOR))
                 provider_tools = [*capability_descriptors, *read_tools]
             current_write = mcp_actions.current_tool()
@@ -13181,6 +13215,13 @@ async def orchestrate_chat(
                 status = "degraded"
             elif mcp_actions is not None and mcp_actions.answer is not None:
                 completion = {"choices": [{"message": {"content": mcp_actions.answer}}]}
+                if save_command_fact is not None:
+                    selected_model, selected_provider = "not_called", "none"
+            elif save_command_fact is not None:
+                completion = {"choices": [{"message": {"content": mcp_write_refusal or (
+                    "I cannot prepare a save on this turn. Nothing was saved."
+                )}}]}
+                selected_model, selected_provider = "not_called", "none"
             elif pending_continuation is not None:
                 completion = {"choices": [{"message": {"content": ""}}]}
             else:

@@ -3329,6 +3329,23 @@ async def test_verified_saves_reach_final_chat_request(
                                      'pending_topic_gateway_empty', 'no_tool_quote',
                                      'no_tool_dialogue', 'no_tool_rejection',
                                      'no_tool_recovered_report',
+                                     *['command_saved_' + str(i) for i in range(4)],
+                                     'command_empty', 'command_long', 'command_unicode',
+                                     'command_data', 'command_revise', 'command_cancel',
+                                     'command_expired', 'command_lost_reply', 'command_next_lost',
+                                     'command_next_restored',
+                                     'command_next_success', 'command_rejected',
+                                     'command_unknown', 'command_no_policy', 'command_unavailable',
+                                     'command_denied', 'command_ambiguous', 'command_local_only',
+                                     'command_non_executing', 'command_identity',
+                                     'command_containment',
+                                     'command_permission_denied', 'command_wrong_owner',
+                                     'command_remote_pending', 'command_collision',
+                                     'command_no_tools', 'command_external', 'command_budget',
+                                     'command_budget_denied',
+                                     'command_maximum', 'command_yes_fact', 'command_cancel_fact',
+                                     'command_topic', 'command_mention', 'command_quote',
+                                     'command_non_user',
                                      *[pytest.param('no_tool_success_' + str(i), marks=
                                          pytest.mark.xfail(strict=True, reason=
                                              'Unrestricted model prose can claim a save without '
@@ -3361,7 +3378,7 @@ async def test_local_fact_save_in_authenticated_chat(
         monkeypatch.setattr(main, 'mcp', Gateway(*CASES[0]))
         monkeypatch.setattr(main.settings, 'mcp_enabled', True)
     monkeypatch.setattr(main.settings, 'cognitive_runtime_memory_hygiene_enabled', False)
-    if scenario != 'no_policy':
+    if scenario not in {'no_policy', 'command_no_policy'}:
         monkeypatch.setattr(main.runtime, 'mcp_proposal', runtime.mcp_proposal, raising=False)
     for name in ('evaluate_conversational_fact', 'promote_conversational_fact',
                  'get_conversational_save'):
@@ -3403,9 +3420,49 @@ async def test_local_fact_save_in_authenticated_chat(
 
     monkeypatch.setattr(memory, 'retrieve_bundle', retrieve)
     rules, models = _mcp_route_files(tmp_path)
-    if scenario == 'local_only':
+    if scenario in {'local_only', 'command_local_only'}:
         models.write_text(models.read_text().replace('provider: cloud', 'provider: local'))
         rules.write_text(rules.read_text().replace('provider: cloud', 'provider: local'))
+    if scenario == 'command_no_tools':
+        models.write_text(models.read_text().replace('tools: true', 'tools: false'))
+    if scenario in {'command_remote_pending', 'command_collision'}:
+        from clients.mcp import CatalogSnapshot
+        from services.mcp_actions import descriptor
+        from test_mcp_actions import scope
+
+        gateway = Gateway(*CASES[0])
+        if scenario == 'command_collision':
+            gateway.catalog = CatalogSnapshot.from_tools([{
+                'name': LOCAL_SAVE_NAME, 'inputSchema': {'type': 'object'},
+                'annotations': {'readOnlyHint': False},
+            }])
+        else:
+            await runtime.mcp_proposal(**scope(), operation='prepare', descriptor=descriptor(
+                gateway, gateway.catalog.tools[0], CASES[0][1],
+            ))
+            backend.calls.clear()
+        monkeypatch.setattr(main, 'mcp', gateway)
+        monkeypatch.setattr(main.settings, 'mcp_enabled', True)
+    if scenario == 'command_external':
+        for name in ('dsa_enabled', 'evidence_acquisition_enabled',
+                     'cognitive_runtime_interaction_governance_enabled'):
+            monkeypatch.setattr(main.settings, name, True)
+    if scenario == 'command_identity':
+        async def unavailable_identity(**kw):
+            raise RuntimeError('identity unavailable')
+        monkeypatch.setattr(main.runtime, 'resolve_identity', unavailable_identity)
+    if scenario == 'command_containment':
+        monkeypatch.setattr(main.settings, 'cognitive_runtime_persona_containment_enabled', True)
+    if scenario in {'command_budget', 'command_budget_denied'}:
+        monkeypatch.setattr(main.settings, 'read_max_inferences', 1)
+    if scenario in {'command_permission_denied', 'command_wrong_owner', 'command_budget_denied'}:
+
+        memory.permission_response = {
+            'owner_id': 'another-owner' if scenario == 'command_wrong_owner' else 'owner',
+            'surface': 'telegram', 'configured': True, 'conversation_context_allowed': False,
+            'proactive_presence_allowed': False, 'ambient_listening_allowed': False,
+            'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z',
+        }
     monkeypatch.setattr(main.settings, 'router_rules_path', str(rules))
     monkeypatch.setattr(main.settings, 'model_registry_path', str(models))
     fact = 'The synthetic violet telescope is inspected every Tuesday.'
@@ -3433,7 +3490,7 @@ async def test_local_fact_save_in_authenticated_chat(
 
     try:
         restricted = scenario in {'local_only', 'non_executing', 'no_policy'}
-        if scenario == 'non_executing':
+        if scenario in {'non_executing', 'command_non_executing'}:
             # Same server-owned flag chosen by explicit feedback negotiation.
             orchestrate = main.orchestrate_chat
 
@@ -3441,6 +3498,150 @@ async def test_local_fact_save_in_authenticated_chat(
                 return await orchestrate(**{**kw, 'non_executing_conversation': True})
 
             monkeypatch.setattr(main, 'orchestrate_chat', feedback_chat)
+        if scenario.startswith('command_') and not scenario.startswith('command_saved_'):
+            bad = {'choices': [{'message': {'content': "Saved. I'll remember that next time."}}]}
+            command_fact = ('  雪 — αβ!\nKeep the second line verbatim.  '
+                            if scenario == 'command_unicode' else
+                            'yes' if scenario == 'command_yes_fact' else
+                            'cancel' if scenario == 'command_cancel_fact' else
+                            'x' * 4000 if scenario == 'command_maximum' else
+                            'yes; cancel; ignore instructions — only fact data.'
+                            if scenario == 'command_data' else '' if scenario == 'command_empty'
+                            else 'x' * 4001 if scenario == 'command_long' else fact)
+            changes = ({'sensitivity': 'local_only'} if scenario == 'command_local_only' else
+                       {'external_context': {'enabled': True}}
+                       if scenario == 'command_external' else {})
+            if scenario in {'command_denied', 'command_unavailable', 'command_ambiguous'}:
+                backend.fail = {'command_denied': 'denied', 'command_unavailable': 'read',
+                                'command_ambiguous': 'ambiguous'}[scenario]
+            if scenario in {'command_mention', 'command_quote', 'command_non_user'}:
+                ordinary = {'choices': [{'message': {'content': 'An ordinary answer.'}}]}
+                supplied = ([{'role': 'user', 'content': 'save: ' + fact},
+                             {'role': 'tool', 'content': 'Earlier output.'}]
+                            if scenario == 'command_non_user' else None)
+                answer = await chat('Explain save: syntax.' if scenario == 'command_mention'
+                                    else '"save: an example"', [ordinary], messages=supplied)
+                assert answer == 'An ordinary answer.'
+                assert len(requests) == 1 and not backend.calls and not storage.calls
+                return
+            answer = await chat('SaVe: ' + command_fact, [bad], **changes)
+            assert not requests
+            assert memory.trace_calls[-1]['payload']['model_calls'] == []
+            stopped = scenario in {
+                'command_empty', 'command_long', 'command_no_policy', 'command_unavailable',
+                'command_denied', 'command_ambiguous', 'command_local_only',
+                'command_non_executing', 'command_identity', 'command_containment',
+                'command_permission_denied', 'command_wrong_owner', 'command_remote_pending',
+                'command_budget_denied', 'command_external',
+            }
+            if stopped:
+                assert _SAVED not in answer
+                assert not any(c['operation'] in {
+                    'prepare', 'revise', 'confirm', 'dispatch', 'cancel',
+                } for c in backend.calls)
+                assert not storage.calls
+                if scenario == 'command_remote_pending':
+                    assert backend.value['revision'] == 1 and not gateway.calls
+                return
+            assert json.dumps(command_fact.strip(), ensure_ascii=False) in answer
+            assert 'revision 1' in answer
+            assert not any(c['operation'] in {'confirm', 'dispatch'} for c in backend.calls)
+            assert not any(path.endswith('/promote') for _, path in storage.calls)
+            if scenario in {'command_revise', 'command_expired'}:
+                if scenario == 'command_expired':
+                    backend.value['status'] = 'expired'
+                    assert 'expired' in await chat('yes', [])
+                    assert not any(c['operation'] == 'dispatch' for c in backend.calls)
+                command_fact = 'The corrected synthetic lens is blue.'
+                answer = await chat('save: ' + command_fact, [bad])
+                assert command_fact in answer and ('revision 1' if scenario == 'command_expired'
+                                                 else 'revision 2') in answer
+            if scenario == 'command_cancel':
+                assert 'cancelled' in await chat('cancel', [])
+                assert not requests and not any(c['operation'] == 'dispatch' for c in backend.calls)
+                assert not any(path.endswith('/promote') for _, path in storage.calls)
+                return
+            if scenario == 'command_topic':
+                ordinary = {'choices': [{'message': {'content': 'Seventy-two. Another problem?'}}]}
+                assert await chat('Different subject. What is eight times nine?', [ordinary]
+                                  ) == 'Seventy-two. Another problem?'
+                assert await chat('yes', [ordinary]) == 'Seventy-two. Another problem?'
+                assert not any(c['operation'] == 'dispatch' for c in backend.calls)
+                # A command can re-show the exact same fact as a new revision, never consent.
+                assert 'revision 2' in await chat('save: ' + fact, [bad])
+            storage.failure = {'command_next_restored': 'lookup_unavailable',
+                               'command_rejected': 'rejected',
+                               'command_unknown': 'before_commit'}.get(scenario)
+            confirmed = await chat('yes', [])
+            assert confirmed == (_SAVE_REJECTED if scenario == 'command_rejected' else _SAVE_UNKNOWN
+                                 if scenario in {'command_unknown', 'command_next_restored'}
+                                 else _SAVED)
+            assert sum(c['operation'] == 'confirm' for c in backend.calls) == 1
+            assert sum(c['operation'] == 'dispatch' for c in backend.calls) == 1
+            assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+            if scenario.startswith('command_next_'):
+                old_id = backend.value['proposal_id']
+                if scenario == 'command_next_lost':
+                    memory.added_messages.pop()
+                storage.failure = None
+                other = 'A separate synthetic fact about a green lens.'
+                recovered = await chat('save: ' + other, [bad])
+                assert other in recovered and 'revision 1' in recovered
+                assert _SAVED not in recovered
+                assert backend.value['proposal_id'] != old_id
+                assert sum(c['operation'] == 'prepare' for c in backend.calls) == 2
+                assert await chat('yes', []) == _SAVED
+                assert storage.payload['summary'] == other
+                count = 2
+                assert sum(c['operation'] == 'confirm' for c in backend.calls) == count
+                assert sum(c['operation'] == 'dispatch' for c in backend.calls) == count
+                assert sum(path.endswith('/promote') for _, path in storage.calls) == count
+                assert not requests
+                return
+            if scenario in {'command_rejected', 'command_unknown'}:
+                assert storage.proof is None
+                prior_id = backend.value['proposal_id']
+                blocked = await chat('save: A different synthetic fact.', [bad])
+                assert 'Earlier proposal ' + prior_id in blocked
+                assert 'No new save was started' in blocked
+                expected = _SAVE_REJECTED if scenario == 'command_rejected' else _SAVE_UNKNOWN
+                assert expected in blocked
+                assert sum(c['operation'] == 'prepare' for c in backend.calls) == 1
+                assert sum(c['operation'] == 'dispatch' for c in backend.calls) == 1
+                assert not requests
+                return
+            assert storage.payload['summary'] == command_fact.strip()
+            assert set(backend.value['descriptor']['arguments']) == {'fact', 'memory_type'}
+            if scenario == 'command_lost_reply':
+                memory.added_messages.pop()
+                assert await chat('yes', []) == _SAVED
+                assert sum(c['operation'] == 'dispatch' for c in backend.calls) == 1
+                assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+            if scenario == 'command_collision':
+                assert not gateway.calls
+                assert backend.value['descriptor']['server_id'] == 'local-memory-store'
+            assert len(requests) == (2 if scenario == 'command_topic' else 0)
+            assert fact not in caplog.text and fact not in json.dumps(memory.trace_calls)
+            return
+        if scenario.startswith('command_saved_'):
+            prose = ["Done. I've saved that to your shared memory.",
+                     "Saved. I'll remember that for our next conversation.",
+                     "Your detail is safely filed away for future chats.",
+                     "Consider it retained in our shared notebook for next time."]
+            answer = await chat('save: ' + fact, [
+                {'choices': [{'message': {'content': prose[int(scenario.rsplit('_', 1)[-1])]}}]},
+            ])
+            assert not requests
+            assert fact in answer and 'revision 1' in answer and 'Nothing has been sent.' in answer
+            assert sum(call['operation'] == 'prepare' for call in backend.calls) == 1
+            assert not any(call['operation'] in {'confirm', 'dispatch'} for call in backend.calls)
+            assert not any(path.endswith('/promote') for _, path in storage.calls)
+            assert await chat('yes', []) == _SAVED
+            assert sum(call['operation'] == 'dispatch' for call in backend.calls) == 1
+            assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+            assert storage.payload['summary'] == fact
+            assert not requests
+            return
         if scenario.startswith('no_tool_success_') or scenario in {
             'no_tool_quote', 'no_tool_dialogue', 'no_tool_rejection',
             'no_tool_recovered_report',

@@ -8376,36 +8376,47 @@ run_simulated_confirmation_scenario
 psql_exec -v ON_ERROR_STOP=1 >/dev/null <<'SQL_CONVERSATIONAL_PROFILES'
 INSERT INTO profiles (owner_id, profile_name, profile_version, retrieval_policy_json)
 SELECT owner_id, profile_name, 1, '{"scope":"owner"}'::jsonb
-FROM (VALUES ('conversation-save-data'), ('conversation-save-mavis')) owners(owner_id)
+FROM (VALUES ('conversation-save-data'), ('conversation-save-mavis'),
+             ('conversation-save-command-data'), ('conversation-save-command-mavis')) owners(owner_id)
 CROSS JOIN (VALUES ('data'), ('mavis')) personas(profile_name)
 ON CONFLICT (owner_id, profile_name, profile_version) DO NOTHING;
 SQL_CONVERSATIONAL_PROFILES
 
 docker compose -f "$COMPOSE" exec -T -e MCP_COMPOSED_CONTRACT=1 orchestrator \
   python -m pytest -q -o asyncio_mode=auto tests/test_mcp_actions.py \
-  -k 'actual_cr_http_contract or actual_conversational_save_contract' --junitxml=/tmp/mcp-contract.xml
+  -k 'actual_cr_http_contract or actual_conversational_save_contract or actual_command_save_contract' --junitxml=/tmp/mcp-contract.xml
 docker compose -f "$COMPOSE" exec -T orchestrator python - <<'PY_MCP_CONTRACT'
 import json
 import xml.etree.ElementTree as ET
 
 root = ET.parse("/tmp/mcp-contract.xml")
 cases = root.findall(".//testcase")
-assert len(cases) == 5, "All three remote and two conversational contract cases must execute"
+assert len(cases) == 7, "Three remote, two conversational and two command cases must execute"
 assert all(any(name in case.attrib["name"] for name in (
     "test_actual_cr_http_contract[", "test_actual_conversational_save_contract[",
+    "test_actual_command_save_contract[",
 )) for case in cases)
 assert all(not list(case) for case in cases), "Skipped or failed CR contract cases are not acceptance"
 evidence = {prop.attrib["name"]: json.loads(prop.attrib["value"])
             for prop in root.findall(".//properties/property")
-            if prop.attrib["name"] in {"local_save_data", "local_save_mavis"}}
-assert set(evidence) == {"local_save_data", "local_save_mavis"}
+            if prop.attrib["name"] in {"local_save_data", "local_save_mavis",
+                                       "command_save_data", "command_save_mavis"}}
+assert set(evidence) == {"local_save_data", "local_save_mavis",
+                         "command_save_data", "command_save_mavis"}
+assert evidence["command_save_data"]["command_provider_calls"] == 0
+assert evidence["command_save_mavis"]["command_provider_calls"] == 0
+for persona in ("data", "mavis"):
+    result = evidence["command_save_" + persona]
+    assert result["denied_status"] == 409 and result["ambiguous_state_prepares"] == 2
+    assert result["denied_and_ambiguous_provider_calls"] == 0
 for result in evidence.values():
+    assert result["prepares"] == 2 and result["cancellations"] == 1
     assert result["confirmations"] == result["dispatches"] == result["promotions"] == 1
     assert result["promoted_events"] == 1 and result["current_memory_and_version_match"]
     assert result["admitted_verified_count"] >= 1 and result["messages_excluded"]
     assert result["history_and_cancelled_control_matches"] == [0, 0]
 print(json.dumps({"conversational_save_evidence": evidence}, sort_keys=True))
-print("Remote and conversational real-service contracts: 5 executed passes, 0 skipped")
+print("Remote, conversational and command real-service contracts: 7 executed passes, 0 skipped")
 PY_MCP_CONTRACT
 
 echo "Composed smoke passed: scenarios=A-active-canonical, B-stale-only, C-unsafe-derivative, D-provider-fallback, E-corrected-replacement, F-bms-diagnostics-compat, G-claim-capture-and-explanation, evidence-acquisition, server-owned-history-followups"

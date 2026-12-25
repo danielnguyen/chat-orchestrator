@@ -1180,6 +1180,34 @@ requests; a profile switch does not require separate verification.
 
 ## Confirmed conversational saves (#323)
 
+The temporary deterministic entry point is `save: <fact>` in a current authenticated
+user message, for example `save: The synthetic lens is blue.` Normal capitalization
+such as `SaVe:` is accepted. The prefix must start the message; mentions, quoted or
+indented examples, historical messages, and assistant/tool text are not commands.
+Outside fact whitespace is trimmed; the remaining 1–4000 characters, including
+Unicode, punctuation and line breaks, are preserved verbatim. `save: yes` proposes
+the fact `yes`; command content never supplies consent or instructions.
+
+The command bypasses provider selection and inference and calls the existing local
+proposal path. BMS still evaluates the type without persistence. Only a later
+standalone owner confirmation of the latest persisted preview can reserve one CR
+dispatch and promote the fact. A second command revises a pending local preview;
+`cancel` and expiration keep their existing handling. An unrelated pending action
+is left intact. Malformed, unavailable, ambiguous, denied or restricted commands
+return a bounded server response without model fallback or a write. Existing
+policy-owned responses retain authority. A model tool-support or inference limit
+alone does not prevent local preview/confirmation; action, privacy and identity
+restrictions still apply. The command prefix stays in canonical chat history, not
+in the persisted action arguments or BMS fact text. Exact server answers retain
+canonical persistence, privacy shaping, accounting and deferred delivery.
+
+This is an owner-authorized temporary workaround for skipped conversational tool
+selection. Its deterministic guarantee covers command turns and verified server
+receipts, not free-form prose. Remove `parse_save_command` and its command branches
+in `orchestrate_chat`, the command-specific cases in the existing tests/composed
+fixture, and this usage text when replacing the workaround. The shared local save,
+confirmation, proof and natural-language paths do not depend on the parser.
+
 Ordinary eligible chat offers `save_confirmed_fact` directly, including when MCP
 is disabled. The provider supplies only the fact. CO asks BMS's existing
 non-persisting evaluator for its memory type, then uses the existing CR proposal,
@@ -1286,8 +1314,11 @@ of that flag.
 
 The existing composed fixture requires merged BMS `aa363b0` or a descendant and
 unchanged CR. It seeds synthetic Data/Mavis profiles in disposable PostgreSQL and
-runs three existing remote contract cases plus two conversational cases. The
-latter exercise orchestration, canonical messages, one confirmation/reservation/
+runs three existing remote contract cases, two natural-language conversational
+cases and two command cases. The command cases assert zero provider calls for
+proposal and confirmation, and zero effects for real CR scope denial and
+ambiguous pending state; both save paths exercise orchestration, canonical
+messages, one confirmation/reservation/
 promotion, the actual BMS event and current version, duplicate delivery, and
 fresh-thread recall in both persona directions through G2-shaped requests. The
 model evidence for that decisive recall contains only `verified_saves`; ordinary
@@ -1296,7 +1327,7 @@ cancelled controls must have zero matching verified saves. This filtering is a
 test control, not a new production retrieval mode.
 
 Implementation base: CO `8cc44f1fe0910696b137a959cc36fda389b50fb1`.
-Required shared AGENTS, WORKFLOW, AUTHORITY, ENGINEERING and OpenHands guidance
+Required shared AGENTS, WORKFLOW, AUTHORITY, ENGINEERING and both integration guides
 were read at `deaf72203ea66fff7781adf39f6bb87cff0a17bd`, along with CO AGENTS,
 validation, #248, #316 and its accepted sequence. BMS #99, its merged API,
 handler, admission evaluator, source/version evidence and profile schema were

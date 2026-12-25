@@ -39,6 +39,11 @@ _SAVED = "Saved the confirmed fact in shared memory."
 _SAVE_REPORTS = (_SAVED, _SAVE_REJECTED, _SAVE_UNKNOWN)
 
 
+def parse_save_command(text):
+    """Temporary, removable syntax; a recognized command is never confirmation."""
+    return text[5:].strip() if text[:5].lower() == "save:" else None
+
+
 def local_descriptor(arguments):
     schema = {**LOCAL_SAVE_SCHEMA, "properties": {
         **LOCAL_SAVE_SCHEMA["properties"],

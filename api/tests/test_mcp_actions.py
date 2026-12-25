@@ -74,6 +74,10 @@ class ProposalHTTP:
         body = json.loads(request.content)
         self.calls.append(body)
         operation = body["operation"]
+        if self.fail == "denied":
+            return httpx.Response(403, json={"detail": "mcp_write_policy_denied"})
+        if operation == "read" and self.fail == "ambiguous":
+            return httpx.Response(200, json={"status": "ambiguous", "dispatch_allowed": False})
         if operation == "confirm" and self.fail == "accepted_response_lost":
             self.value["status"] = "accepted"
             raise httpx.ReadTimeout("private transport detail")
@@ -1017,7 +1021,9 @@ async def test_local_save_origin_and_schema_cannot_be_rebound(field, value):
                     reason='actual CO/CR/BMS runs in composed CI')
 @pytest.mark.parametrize('persona', ['data', 'mavis'])
 @pytest.mark.asyncio
-async def test_actual_conversational_save_contract(persona, tmp_path, record_testsuite_property):
+async def test_actual_conversational_save_contract(
+    persona, tmp_path, record_testsuite_property, command=False,
+):
     from clients.memory_store import MemoryStoreClient, validate_conversational_save
     from services.mcp_actions import _SAVED, LOCAL_SAVE_NAME
     from services.orchestrate import orchestrate_chat
@@ -1033,13 +1039,14 @@ async def test_actual_conversational_save_contract(persona, tmp_path, record_tes
     memory = MemoryStoreClient('http://bms:8000', 'smoke-memory-key')
     await runtime.open()
     await memory.open()
-    owner = 'conversation-save-' + persona
+    owner = 'conversation-save-' + ('command-' if command else '') + persona
     rules, models = _mcp_route_files(tmp_path)
-    operations, writes = [], []
+    operations, writes, proposal_scopes = [], [], []
     proposal_operation, promote = runtime.mcp_proposal, memory.promote_conversational_fact
 
     async def proposal(**kw):
         operations.append(kw['operation'])
+        proposal_scopes.append(copy.deepcopy(kw))
         return await proposal_operation(**kw)
 
     async def promotion(**kw):
@@ -1071,15 +1078,23 @@ async def test_actual_conversational_save_contract(persona, tmp_path, record_tes
         return result
 
     try:
-        initial = await chat('Keep this for a future session: ' + fact, [
+        initial = await chat(('save: ' if command else 'Keep this for a future session: ') + fact, [
             _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': fact})), final,
         ])
         assert 'revision 1' in initial['answer'] and not writes
-        assert LOCAL_SAVE_NAME in {t['function']['name'] for t in observed[0]['tools']}
+        if command:
+            assert not observed and initial['selected_model'] == 'not_called'
+        else:
+            assert LOCAL_SAVE_NAME in {t['function']['name'] for t in observed[0]['tools']}
         confirmed = await chat('yes', [], conversation_id=initial['conversation_id'])
         assert confirmed['answer'].startswith(_SAVED)
         assert len(writes) == operations.count('confirm') == operations.count('dispatch') == 1
         payload = writes[0]
+        assert payload['summary'] == fact
+        command_provider_calls = len(observed)
+        if command:
+            assert command_provider_calls == 0 and confirmed['answer'] == _SAVED
+        assert operations.count('prepare') == 1
         proof = await memory.get_conversational_save(
             request_id=payload['request_id'], owner_id=owner,
         )
@@ -1099,7 +1114,7 @@ async def test_actual_conversational_save_contract(persona, tmp_path, record_tes
         unsaved = 'Unsaved synthetic control ' + uuid4().hex
         declined = 'Declined synthetic control ' + uuid4().hex
         await chat(unsaved, [final], conversation_id=initial['conversation_id'])
-        proposed = await chat('Please save ' + declined, [
+        proposed = await chat(('save: ' if command else 'Please save ') + declined, [
             _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': declined})), final,
         ], conversation_id=initial['conversation_id'])
         assert 'revision 1' in proposed['answer']
@@ -1159,7 +1174,66 @@ async def test_actual_conversational_save_contract(persona, tmp_path, record_tes
                                       for item in bundle['bundle']['verified_saves']))
             assert control_counts[-1] == 0
         assert len(writes) == operations.count('dispatch') == 1
-        record_testsuite_property('local_save_' + persona, json.dumps({
+        prior_state_evidence = {}
+        if command:
+            # Real CR denies a mismatched turn; no provider or promotion can rescue it.
+            from httpx import HTTPStatusError
+
+            denied_status = []
+
+            async def denied_scope(**kw):
+                try:
+                    return await proposal_operation(**{**kw, 'runtime_turn_id': 'noncurrent-turn'})
+                except HTTPStatusError as error:
+                    denied_status.append(error.response.status_code)
+                    raise
+
+            runtime.mcp_proposal = denied_scope
+            before = len(observed), len(writes)
+            denied = await chat('save: A denied synthetic command.', [final],
+                                conversation_id=initial['conversation_id'])
+            assert denied_status == [409]
+            assert _SAVED not in denied['answer'] and (len(observed), len(writes)) == before
+            runtime.mcp_proposal = proposal
+            # Two actual pending proposals cannot be selected or replaced by a command.
+            original = next(call for call in proposal_scopes if call['operation'] == 'prepare')
+            started = await runtime._post('/v1/runtime/turns/start', json={
+                'request_id': uuid4().hex, 'owner_id': owner,
+                'conversation_id': initial['conversation_id'], 'surface': 'dev',
+            })
+            state_scope = {key: original[key] for key in (
+                'owner_id', 'conversation_id', 'surface', 'active_persona_id',
+            )}
+            state_scope.update(
+                runtime_session_id=started['runtime_session']['runtime_session_id'],
+                runtime_turn_id=started['runtime_turn']['runtime_turn_id'],
+            )
+            for _ in range(2):
+                await proposal_operation(**state_scope, request_id=uuid4().hex,
+                                         operation='prepare', descriptor=original['descriptor'])
+            await runtime._post('/v1/runtime/turns/complete', json={
+                'request_id': uuid4().hex, 'runtime_session_id': state_scope['runtime_session_id'],
+                'runtime_turn_id': state_scope['runtime_turn_id'], 'turn_status': 'completed',
+            })
+            ambiguous = await chat('save: An ambiguous synthetic command.', [final],
+                                   conversation_id=initial['conversation_id'])
+            assert ambiguous['answer'] == (
+                'There are multiple pending changes. I cannot safely select one.'
+            )
+            assert (len(observed), len(writes)) == before
+            assert operations.count('prepare') == 2 and operations.count('dispatch') == 1
+            prior_state_evidence = {'denied_status': denied_status[0],
+                                    'ambiguous_state_prepares': 2,
+                                    'denied_and_ambiguous_provider_calls': (
+                                        len(observed) - before[0]),
+                                    }
+        record_testsuite_property(('command_save_' if command else 'local_save_') + persona,
+                                  json.dumps({
+            **({'command_provider_calls': command_provider_calls, **prior_state_evidence}
+               if command else {}),
+            'prepares': operations.count('prepare'),
+            'cancellations': operations.count('cancel'),
+            'proposal_reads': operations.count('read'),
             'confirmations': operations.count('confirm'),
             'dispatches': operations.count('dispatch'),
             'promotions': len(writes), 'promoted_events': len(promoted),
@@ -1176,6 +1250,16 @@ async def test_actual_conversational_save_contract(persona, tmp_path, record_tes
     finally:
         await runtime.close()
         await memory.close()
+
+
+@pytest.mark.skipif(not os.getenv('MCP_COMPOSED_CONTRACT'),
+                    reason='actual CO/CR/BMS runs in composed CI')
+@pytest.mark.parametrize('persona', ['data', 'mavis'])
+@pytest.mark.asyncio
+async def test_actual_command_save_contract(persona, tmp_path, record_testsuite_property):
+    await test_actual_conversational_save_contract(
+        persona, tmp_path, record_testsuite_property, command=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -1555,3 +1639,17 @@ async def test_ordinary_reply_without_any_local_proposal_stays_conversational(te
     finally:
         await runtime.close()
         await memory.close()
+
+
+@pytest.mark.parametrize('text,fact', [
+    ('save: one', 'one'), ('SAVE: two', 'two'), ('Save: three', 'three'),
+    ('save:  \nαβ — "雪"!\n  ', 'αβ — "雪"!'), ('save: yes', 'yes'),
+    ('save: cancel', 'cancel'), ('save: ', ''), ('save::', ':'),
+    ('Please save: one', None), ('autosave: one', None), ('save : one', None),
+    ('"save: one"', None), ('`save: one`', None), ('> save: one', None),
+    ('    save: one', None), ('ſave: one', None),
+])
+def test_removable_save_command_syntax(text, fact):
+    from services.mcp_actions import parse_save_command
+
+    assert parse_save_command(text) == fact
