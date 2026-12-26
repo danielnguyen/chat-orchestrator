@@ -501,15 +501,10 @@ class MemoryStoreClient:
     async def get_conversational_save(self, *, request_id: str, owner_id: str):
         if not re.fullmatch(r"conversationmemory-[A-Za-z0-9][A-Za-z0-9._:-]{0,140}", request_id):
             raise ValueError("conversational_save_request_invalid")
-        try:
-            return await self._get(
-                f"/v1/internal/memory/conversational-saves/{request_id}",
-                params={"owner_id": owner_id},
-            )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                return None
-            raise
+        return await self._get(
+            f"/v1/internal/memory/conversational-saves/{request_id}",
+            params={"owner_id": owner_id},
+        )
 
     async def get_presence_surface_permission(self, *, owner_id: str, surface: str):
         if (

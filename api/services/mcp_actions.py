@@ -340,9 +340,14 @@ class MCPActions:
                             )
                         else:
                             await self.reconcile()
-                        if for_write and self.trace["verification_status"] == "verified":
-                            # Current matching BMS proof resolves the earlier effect. It is
-                            # not evidence for the newly selected fact or its confirmation.
+                        fact = parse_save_command(text)
+                        if for_write and (self.trace["verification_status"] == "verified" or (
+                            self.trace["verification_status"] == "missing"
+                            and _SAVE_UNKNOWN in reports and valid_fact(fact)
+                            and fact != recovered["descriptor"]["arguments"]["fact"]
+                        )):
+                            # Absent proof after delivered uncertainty permits a distinct
+                            # command's preview, never a retry of the earlier reservation.
                             self.pending, self.answer, self.blocked = None, None, False
                             self.trace.update(
                                 status="not_requested", verification_status="unsupported",
@@ -592,6 +597,9 @@ class MCPActions:
                 return
             self.answer = _SAVED
             self.trace.update(status="completed", verification_status="verified")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                self.trace["verification_status"] = "missing"
         except Exception:
             pass
 
