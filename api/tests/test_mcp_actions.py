@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import pytest_asyncio
 from clients.mcp import CatalogSnapshot, MCPClient
 from clients.runtime import RuntimeClient
 from jsonschema import Draft202012Validator
@@ -827,7 +828,7 @@ class ConversationalMemoryHTTP:
         return client
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def save_clients():
     backend, storage = ProposalHTTP(), ConversationalMemoryHTTP()
     runtime, memory = backend.client(), storage.client()
