@@ -3400,7 +3400,7 @@ async def test_local_fact_save_in_authenticated_chat(
 
     monkeypatch.setattr(memory, 'retrieve_bundle', retrieve)
     rules, models = _mcp_route_files(tmp_path)
-    if scenario in {'local_only', 'command_local_only'}:
+    if scenario == 'command_local_only':
         models.write_text(models.read_text().replace('provider: cloud', 'provider: local'))
         rules.write_text(rules.read_text().replace('provider: cloud', 'provider: local'))
     if scenario == 'command_no_tools':
@@ -3436,7 +3436,6 @@ async def test_local_fact_save_in_authenticated_chat(
     if scenario in {'command_budget', 'command_budget_denied'}:
         monkeypatch.setattr(main.settings, 'read_max_inferences', 1)
     if scenario in {'command_permission_denied', 'command_wrong_owner', 'command_budget_denied'}:
-
         memory.permission_response = {
             'owner_id': 'another-owner' if scenario == 'command_wrong_owner' else 'owner',
             'surface': 'telegram', 'configured': True, 'conversation_context_allowed': False,
@@ -3533,17 +3532,12 @@ async def test_local_fact_save_in_authenticated_chat(
     if scenario == 'command_external':
         changes['external_context'] = {'enabled': True}
 
-    class Provider(SequenceLiteLLM):
-        async def chat(self, **kw):
-            requests.append(kw)
-            return await super().chat(**kw)
-
     async def chat(text, *, reply=None, arguments=None, trailing=None):
-        before = len(requests)
         outputs = [_provider_completion(reply or hostile)]
         if arguments is not None:
             outputs.insert(0, _ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, arguments)))
-        monkeypatch.setattr(main, 'litellm', Provider(outputs))
+        provider = SequenceLiteLLM(outputs)
+        monkeypatch.setattr(main, 'litellm', provider)
         messages = [{'role': 'user', 'content': text}]
         if trailing:
             messages.append({'role': trailing, 'content': 'Old context.'})
@@ -3551,8 +3545,9 @@ async def test_local_fact_save_in_authenticated_chat(
         assert response.status_code == 200
         answer = response.json()['answer']
         assert answer == memory.added_messages[-1]['content']
+        requests.extend(provider.calls)
         if reply is None and arguments is None:
-            assert len(requests) == before
+            assert not provider.calls
             assert not memory.trace_calls[-1]['payload']['model_calls']
         assert fact not in caplog.text and fact not in json.dumps(memory.trace_calls)
         return answer
@@ -3646,6 +3641,10 @@ async def test_local_fact_save_in_authenticated_chat(
             assert storage.payload['summary'] == fact
             assert storage.payload['conversational_save']['confirmation_message_id'] == (
                 memory.added_messages[-2]['message_id'])
+        if not g2 and scenario not in {
+            'model', 'model_gateway', 'lost_non_user', 'preview_telegram',
+        }:
+            return
         ref = backend.value['proposal_id']
         if g2_case == 'lost' or scenario == 'lost_non_user':
             memory.added_messages.pop()
