@@ -241,6 +241,17 @@ class MCPActions:
     def handle(self):
         return {key: self.pending[key] for key in ("proposal_id", "revision")}
 
+    def matches_pending(self, result):
+        return all(result.get(k) == self.pending[k]
+                   for k in ("proposal_id", "revision", "descriptor"))
+
+    async def record_outcome(self, execution):
+        result = await self.request("outcome", **self.handle(), execution_status=execution,
+                                    verification_status="unsupported")
+        if (result["status"] != execution or result["dispatch_allowed"]
+                or not self.matches_pending(result)):
+            raise ValueError("invalid_action_outcome")
+
     def current_tool(self):
         if self.pending is None:
             return None
@@ -489,9 +500,7 @@ class MCPActions:
             snapshot.validate_arguments(tool.name, _json(saved["arguments"]))
         accepted = await self.request("confirm", **self.handle())
         if (accepted["status"] != "accepted" or accepted["dispatch_allowed"]
-                or accepted["descriptor"] != saved
-                or accepted["revision"] != self.pending["revision"]
-                or accepted["proposal_id"] != self.pending["proposal_id"]):
+                or not self.matches_pending(accepted)):
             raise ValueError("invalid_confirmation")
         # Once reservation is attempted, every failure is uncertain; never retry.
         self.blocked = True
@@ -503,9 +512,7 @@ class MCPActions:
             reserved = await self.request("dispatch", **self.handle(), descriptor=saved)
             if (reserved["dispatch_allowed"] is not True
                     or reserved["status"] != "dispatch_unknown"
-                    or reserved["descriptor"] != saved
-                    or reserved["proposal_id"] != self.pending["proposal_id"]
-                    or reserved["revision"] != self.pending["revision"]):
+                    or not self.matches_pending(reserved)):
                 return
             if self.current_tool() != tool:
                 return
@@ -523,15 +530,7 @@ class MCPActions:
                 "mcp_invalid_data", "mcp_unavailable",
             }:
                 self.trace["failure_reason"] = result["reason_code"]
-            outcome = await self.request(
-                "outcome", **self.handle(), execution_status=execution,
-                verification_status="unsupported",
-            )
-            if (outcome["status"] != execution or outcome["dispatch_allowed"]
-                    or outcome["descriptor"] != saved
-                    or outcome["proposal_id"] != self.pending["proposal_id"]
-                    or outcome["revision"] != self.pending["revision"]):
-                return
+            await self.record_outcome(execution)
             self.trace["status"] = execution
             if execution == "completed":
                 self.answer = _COMPLETED
@@ -599,7 +598,6 @@ class MCPActions:
     async def save_local(self):
         payload = self.save_payload(self.confirmation)
         # CR's generic outcome remains unsupported; BMS alone owns persistence proof.
-        execution = "unknown"
         try:
             proof = await self.memory_store.promote_conversational_fact(payload=payload)
         except httpx.HTTPStatusError as exc:
@@ -614,16 +612,9 @@ class MCPActions:
             self.answer = _SAVE_UNKNOWN
         else:
             await self.reconcile(expected=proof, confirmation=self.confirmation)
-        if self.trace["verification_status"] == "verified":
-            execution = "completed"
         try:
-            result = await self.request("outcome", **self.handle(), execution_status=execution,
-                                        verification_status="unsupported")
-            if (result["descriptor"] != self.pending["descriptor"]
-                    or result.get("proposal_id") != self.pending["proposal_id"]
-                    or result.get("revision") != self.pending["revision"]
-                    or result["dispatch_allowed"] or result["status"] != execution):
-                raise ValueError("invalid_save_outcome")
+            verified = self.trace["verification_status"] == "verified"
+            await self.record_outcome("completed" if verified else "unknown")
         except Exception:
             # A lost CR receipt cannot undo independently verified BMS persistence.
             pass

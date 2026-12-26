@@ -169,6 +169,7 @@ from services.mcp_actions import (
     MCPActions,
     parse_save_command,
     reported_save,
+    valid_fact,
 )
 from services.mcp_actions import preview as mcp_preview
 from services.memory_hygiene import apply_memory_hygiene, disabled_memory_hygiene_trace
@@ -12992,15 +12993,14 @@ async def orchestrate_chat(
                     mcp_exposure_reason = "catalog_unavailable"
             provider_tools = [*provider_tools, *read_tools]
         mcp_actions = None
+        save_refusal = "I cannot prepare a save on this turn. Nothing was saved."
         mcp_write_refusal = (
-            "I cannot prepare a save on this turn. Nothing was saved."
+            save_refusal
             if (save_command_fact is not None and evidence_provider_allowed
                 and not evidence_provider_call and pending_continuation is None) else None
         )
-        local_action_recovery = bool(read_unavailable_reasons) and set(
-            read_unavailable_reasons,
-        ) <= {"model_unsupported", "inference_budget"}
-        if ((read_unavailable_reason is None or local_action_recovery) and not local_only
+        if (set(read_unavailable_reasons) <= {"model_unsupported", "inference_budget"}
+                and not local_only
                 and not persona_containment_enabled and mandatory_policy.containment_policy is None
                 and not non_executing_conversation and not explicit_pause
                 and runtime is not None
@@ -13012,7 +13012,7 @@ async def orchestrate_chat(
                 and not retrieval_boundary.blocked_memory_domains
             )
             mcp_actions = MCPActions(
-                runtime=runtime, mcp=None if local_action_recovery else mcp,
+                runtime=runtime, mcp=None if read_unavailable_reason else mcp,
                 memory_store=memory_store if local_save_allowed else None,
                 confirmation={"message_id": last_user_message_id,
                               "content": current_user_message["content"]}
@@ -13055,9 +13055,7 @@ async def orchestrate_chat(
                         })
                 )
             ]
-            if save_command_fact is not None and (
-                not save_command_fact or len(save_command_fact) > 4000
-            ):
+            if save_command_fact is not None and not valid_fact(save_command_fact):
                 mcp_actions.answer = "Use save: followed by a fact of 1 to 4000 characters."
             elif save_command_fact is not None and not local_save_allowed:
                 mcp_actions.answer = mcp_write_refusal
@@ -13213,15 +13211,11 @@ async def orchestrate_chat(
                 selected_model = "not_called"
                 selected_provider = "none"
                 status = "degraded"
-            elif mcp_actions is not None and mcp_actions.answer is not None:
-                completion = {"choices": [{"message": {"content": mcp_actions.answer}}]}
+            elif save_command_fact is not None or (mcp_actions and mcp_actions.answer is not None):
+                reply = mcp_actions.answer if mcp_actions else None
+                completion = {"choices": [{"message": {"content": reply or save_refusal}}]}
                 if save_command_fact is not None:
                     selected_model, selected_provider = "not_called", "none"
-            elif save_command_fact is not None:
-                completion = {"choices": [{"message": {"content": mcp_write_refusal or (
-                    "I cannot prepare a save on this turn. Nothing was saved."
-                )}}]}
-                selected_model, selected_provider = "not_called", "none"
             elif pending_continuation is not None:
                 completion = {"choices": [{"message": {"content": ""}}]}
             else:
@@ -14245,14 +14239,14 @@ async def orchestrate_chat(
             prompt.trace["mcp_write"] = dict(mcp_actions.trace)
         if mcp_write_refusal is not None:
             answer = mcp_write_refusal
-        if mcp_actions is not None and mcp_actions.answer is not None:
+        mcp_fixed_answer = mcp_actions is not None and mcp_actions.answer is not None
+        if mcp_fixed_answer:
             # Keep the exact reviewable preview/outcome through all presentation modes.
             # Privacy shaping and canonical persistence still run below.
             answer = mcp_actions.answer
 
         public_sources = [source for source in read_sources
                           if "url" in source and source.get("source_type") != "mcp"]
-        mcp_fixed_answer = mcp_actions is not None and mcp_actions.answer is not None
         if public_sources and not mcp_fixed_answer:
             # Append before canonical persistence/deferred delivery and privacy shaping.
             context = effective_payload.get("surface_context") or {}
