@@ -5319,14 +5319,14 @@ assert_ordinary_history_case() {
     [.calls[] | select(.kind == "chat")] as $answers
     | ($answers | length) == 1
     and $answers[0].tool_count == ($answers[0].tool_names | length)
-    and (($answers[0].tool_names - ["search_memory", "search_personal_sources", "read_personal_worksheet", "read_recent_notifications"]) | length) == 0
+    and (($answers[0].tool_names - ["search_memory", "search_personal_sources", "read_personal_worksheet", "read_recent_notifications", "save_confirmed_fact"]) | length) == 0
     and $answers[0].response_schema_name != "history_followup_classification"
     and any($answers[0].normalized_messages[]; .role == "user" and .content == $question)
     and all($answers[0].normalized_messages[].content;
       (contains("history_root_lineage") or contains("root_assistant_message_id")
        or contains("records_primary") or contains("google_sheets:")) | not)
   ' --arg question "$question"
-  # Offered ordinary reads must stay unexecuted for this context-only follow-up.
+  # Offered ordinary tools must stay unexecuted for this context-only follow-up.
   assert_jq "history.ordinary_followup.no_tool_execution" "$trace" '
     (.retrieval.prompt_assembly.ordinary_reads.call_count // 0) == 0
     and (.retrieval.prompt_assembly.capabilities.executor_call_count // 0) == 0
