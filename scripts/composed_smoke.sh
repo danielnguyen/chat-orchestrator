@@ -8,7 +8,7 @@ BMS="$ROOT/../basic-memory-store"
 CR="${COMPOSED_CR_SOURCE:-$ROOT/../cognitive-runtime}"
 DSA="$ROOT/../data-source-aggregator"
 COMPOSE="$ROOT/docker-compose.composed-smoke.yml"
-BMS_COMMIT="f674aed06fe3aa6651191e88106c37ebfa4340d6"
+BMS_COMMIT="aa363b0a923bcf4fc14439c036d8f53385c3b34d"
 CR_COMMIT="c97d5994e25caf5028e772797078624d0291ffdd"
 DSA_COMMIT="342b731d8c239dad78ec77bfd6ace41916c20704"
 CO_COMMIT="636ac64084584aef395e066c86415e230a57630d"
@@ -6394,7 +6394,7 @@ scene_conversation_turn() {
   jq -e --arg scene "$scene" --argjson policies "$SCENE_POLICIES" '
     [.calls[]|select(.kind=="chat")] | length==1 and (.[0] | .status=="ok"
       and .tool_count==(.tool_names|length)
-      and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
+      and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications","save_confirmed_fact"])|length)==0
       and .scene_policy_match.scene_id==$scene
       and (if $scene=="absent" then
         all(.normalized_messages[]; . as $message | all($policies[]|select(.content!=""); .content!=$message.content))
@@ -6864,10 +6864,10 @@ PYFIXTURE
       [ "$(psql_exec -At -c "SELECT count(*) FROM messages WHERE owner_id='$owner' AND conversation_id='$conversation' AND client_id='$client' AND role='user' AND metadata->>'surface'='web' AND id IN ('$prior_input','$(jq -er .latest_turn.input_message_id <<<"$diagnostics")');")" = 2 ]
       jq -e '.action_events==0 and .confirmations==0' <<<"$(runtime_continuation_effect_counts "$owner" "$request")" >/dev/null
       jq -e '.calls|all(.kind|IN("chat","embedding","semantic_interpreter"))' <<<"$calls" >/dev/null
-      # Ordinary read exposure is permitted; this continuation must execute no tool.
+      # Ordinary reads and the local save proposal may be offered; execute no tool.
       jq -e '[.calls[]|select(.kind=="chat")]|all(
         .tool_count==(.tool_names|length)
-        and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
+        and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications","save_confirmed_fact"])|length)==0
       )' <<<"$calls" >/dev/null || {
         echo "Voice continuation expandable: unexpected provider tool exposure" >&2
         exit 1
@@ -7273,7 +7273,7 @@ PYCOMPAT
     jq -e --arg scene "$scene" --argjson policies "$policies" '
       [.calls[]|select(.kind=="chat")]|length==1 and (.[0]|.status=="ok"
         and .tool_count==(.tool_names|length)
-        and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
+        and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications","save_confirmed_fact"])|length)==0
         and .scene_policy_match.scene_id==$scene
         and (($policies[]|select(.scene_id==$scene)|.content) as $content
           | any(.normalized_messages[]; .role=="system" and .content==$content)))' <<<"$calls" >/dev/null
@@ -7368,7 +7368,7 @@ assert_surface_lifecycle_turn() {
   echo "Surface lifecycle turn: surface=$surface session=$status provider_counts=$(jq -c '[.calls[].kind]|group_by(.)|map({key:.[0],value:length})|from_entries' <<<"$calls")"
   jq -e '[.calls[]|select(.kind=="chat")]|all(
     .tool_count==(.tool_names|length)
-    and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications"])|length)==0
+    and ((.tool_names-["search_memory","search_personal_sources","read_personal_worksheet","read_recent_notifications","save_confirmed_fact"])|length)==0
   )' <<<"$calls" >/dev/null
   jq -e '(.retrieval.prompt_assembly.ordinary_reads.call_count // 0)==0
     and (.retrieval.prompt_assembly.capabilities.executor_call_count // 0)==0' <<<"$trace" >/dev/null
@@ -8373,17 +8373,50 @@ run_history_followup_composed_suite
 run_world_state_read_scenario
 run_simulated_confirmation_scenario
 
+psql_exec -v ON_ERROR_STOP=1 >/dev/null <<'SQL_CONVERSATIONAL_PROFILES'
+INSERT INTO profiles (owner_id, profile_name, profile_version, retrieval_policy_json)
+SELECT owner_id, profile_name, 1, '{"scope":"owner"}'::jsonb
+FROM (VALUES ('conversation-save-data'), ('conversation-save-mavis'),
+             ('conversation-save-command-data'), ('conversation-save-command-mavis')) owners(owner_id)
+CROSS JOIN (VALUES ('data'), ('mavis')) personas(profile_name)
+ON CONFLICT (owner_id, profile_name, profile_version) DO NOTHING;
+SQL_CONVERSATIONAL_PROFILES
+
 docker compose -f "$COMPOSE" exec -T -e MCP_COMPOSED_CONTRACT=1 orchestrator \
   python -m pytest -q -o asyncio_mode=auto tests/test_mcp_actions.py \
-  -k actual_cr_http_contract --junitxml=/tmp/mcp-contract.xml
+  -k 'actual_cr_http_contract or actual_conversational_save_contract or actual_command_save_contract' --junitxml=/tmp/mcp-contract.xml
 docker compose -f "$COMPOSE" exec -T orchestrator python - <<'PY_MCP_CONTRACT'
+import json
 import xml.etree.ElementTree as ET
 
-cases = ET.parse("/tmp/mcp-contract.xml").findall(".//testcase")
-assert len(cases) == 3, "All three real-CR contract cases must execute"
-assert all("test_actual_cr_http_contract[" in case.attrib["name"] for case in cases)
+root = ET.parse("/tmp/mcp-contract.xml")
+cases = root.findall(".//testcase")
+assert len(cases) == 7, "Three remote, two conversational and two command cases must execute"
+assert all(any(name in case.attrib["name"] for name in (
+    "test_actual_cr_http_contract[", "test_actual_conversational_save_contract[",
+    "test_actual_command_save_contract[",
+)) for case in cases)
 assert all(not list(case) for case in cases), "Skipped or failed CR contract cases are not acceptance"
-print("MCP real-CR contract: 3 executed passes, 0 skipped")
+evidence = {prop.attrib["name"]: json.loads(prop.attrib["value"])
+            for prop in root.findall(".//properties/property")
+            if prop.attrib["name"] in {"local_save_data", "local_save_mavis",
+                                       "command_save_data", "command_save_mavis"}}
+assert set(evidence) == {"local_save_data", "local_save_mavis",
+                         "command_save_data", "command_save_mavis"}
+assert evidence["command_save_data"]["command_provider_calls"] == 0
+assert evidence["command_save_mavis"]["command_provider_calls"] == 0
+for persona in ("data", "mavis"):
+    result = evidence["command_save_" + persona]
+    assert result["denied_status"] == 409 and result["ambiguous_state_prepares"] == 2
+    assert result["denied_and_ambiguous_provider_calls"] == 0
+for result in evidence.values():
+    assert result["prepares"] == 2 and result["cancellations"] == 1
+    assert result["confirmations"] == result["dispatches"] == result["promotions"] == 1
+    assert result["promoted_events"] == 1 and result["current_memory_and_version_match"]
+    assert result["admitted_verified_count"] >= 1 and result["messages_excluded"]
+    assert result["history_and_cancelled_control_matches"] == [0, 0]
+print(json.dumps({"conversational_save_evidence": evidence}, sort_keys=True))
+print("Remote, conversational and command real-service contracts: 7 executed passes, 0 skipped")
 PY_MCP_CONTRACT
 
 echo "Composed smoke passed: scenarios=A-active-canonical, B-stale-only, C-unsafe-derivative, D-provider-fallback, E-corrected-replacement, F-bms-diagnostics-compat, G-claim-capture-and-explanation, evidence-acquisition, server-owned-history-followups"

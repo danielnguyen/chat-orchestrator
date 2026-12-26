@@ -1177,3 +1177,183 @@ CCP live acceptance remain separate; no live inference is part of these checks.
 Implicit recall is outside MVP acceptance. Data and Mavis may use different voices
 but must preserve the same facts, decisions and attribution for equivalent explicit
 requests; a profile switch does not require separate verification.
+
+## Confirmed conversational saves (#323)
+
+The temporary deterministic entry point is `save: <fact>` in a current authenticated
+user message, for example `save: The synthetic lens is blue.` Normal capitalization
+such as `SaVe:` is accepted. The prefix must start the message; mentions, quoted or
+indented examples, historical messages, and assistant/tool text are not commands.
+Outside fact whitespace is trimmed; the remaining 1–4000 characters, including
+Unicode, punctuation and line breaks, are preserved verbatim. `save: yes` proposes
+the fact `yes`; command content never supplies consent or instructions.
+
+The command bypasses provider selection and inference and calls the existing local
+proposal path. BMS still evaluates the type without persistence. Only a later
+standalone owner confirmation of the latest persisted preview can reserve one CR
+dispatch and promote the fact. A second command revises a pending local preview;
+`cancel` and expiration keep their existing handling. An unrelated pending action
+is left intact. Malformed, unavailable, ambiguous, denied or restricted commands
+return a bounded server response without model fallback or a write. Existing
+policy-owned responses retain authority. A model tool-support or inference limit
+alone does not prevent local preview/confirmation; action, privacy and identity
+restrictions still apply. The command prefix stays in canonical chat history, not
+in the persisted action arguments or BMS fact text. Exact server answers retain
+canonical persistence, privacy shaping, accounting and deferred delivery.
+
+This is an owner-authorized temporary workaround for skipped conversational tool
+selection. Its deterministic guarantee covers command turns and verified server
+receipts, not free-form prose. Remove `parse_save_command` and its command branches
+in `orchestrate_chat`, the command-specific cases in the existing tests/composed
+fixture, and this usage text when replacing the workaround. The shared local save,
+confirmation, proof and natural-language paths do not depend on the parser.
+
+Ordinary eligible chat offers `save_confirmed_fact` directly, including when MCP
+is disabled. The provider supplies only the fact. CO asks BMS's existing
+non-persisting evaluator for its memory type, then uses the existing CR proposal,
+revision, cancellation, standalone confirmation and dispatch reservation. The
+preview shows the exact fact and type. Its local origin, tool, schema and target
+remain distinct from gateway tools, including a remote tool with the same name.
+Restricted turns retain the existing action boundaries. Only the final user
+message in the inbound request is current owner input. A trailing assistant,
+tool or system message cannot turn an earlier user utterance into a new canonical
+user append, local proposal or action confirmation. Earlier user text remains
+available as conversation context; valid current-user histories and read-only
+lost-reply recovery retain their handling. A pending local proposal with no current
+user is rendered directly as its persisted preview before provider inference;
+its private arguments are not injected into an unrelated provider request. This
+also applies when CR recovers the proposal without recent history and a gateway
+is configured. Canonical history policy and legitimate revisions remain unchanged.
+Question replies such as `Do it?` and `Confirm??` cannot confirm a local save or
+serve as its recovered confirmation. Ordinary affirmations and remote behavior
+retain their existing handling.
+
+After confirmation, CO derives the stable `conversationmemory-` request from
+owner, conversation, proposal and revision. It sends only the merged BMS
+conversational promotion shape with the persisted current user's message ID and
+exact text. `Saved` requires matching committed proof and a current readback,
+including content/type, confirmation digest, source, proposal, memory identity
+and version. CR's outcome remains `unsupported` for verification. Its generic
+completion cannot certify a memory save. A definite rejection differs from an
+uncertain result. Uncertainty and a lost final reply use read-only request lookup;
+neither path resubmits promotion. Missing canonical confirmation or current proof
+keeps the result uncertain. Recovery of an earlier action on a non-confirming
+turn names that earlier proposal and explicitly says no new save was started.
+A delivered definite rejection stays a rejection; neither it nor a recovered
+receipt clears a consumed or uncertain CR reservation. A delivered success with
+completed CR state permits a distinct fact's new preview and fresh confirmation.
+On a selected new save, current matching BMS proof can also resolve the earlier
+effect before preparing the new proposal. That proof is never the new fact's
+receipt or confirmation. Recovery without a selected new action first reports
+only the earlier proposal and explicitly leaves a new save unstarted.
+An unavailable or uncertain prior action blocks a new save with an attributed
+explanation, never another dispatch.
+
+After privacy checks, CO preserves exact local previews and direct or recovered
+receipts through delivery and storage. Only the matching local action can supply
+them. A success requires current BMS proof. G2 text and voice tests cover both
+personas under active-task suppression. A lost reply is recovered once. After
+a timeout, failed lookup or rejection, ordinary questions resume without more
+lookups or writes. The two-sentence limit still applies to ordinary prose.
+
+A conversational `no`, including existing capitalization, whitespace and terminal
+punctuation variants, cancels a local save only when the latest canonical assistant
+message is its exact current preview. After an unrelated question it stays ordinary
+conversation, leaving the proposal and revision intact. Explicit `cancel` and the
+other established deliberate cancellation commands remain effective after topic
+changes. Remote cancellation, question handling, strict confirmation, expiration
+and read-only outcome recovery retain their existing behavior.
+
+A pending local save does not replace ordinary model dialogue with its preview,
+or inject its arguments into a new system message. Revisions supply the full
+replacement through the same tool and persist a new preview. A later affirmation
+after an unrelated canonical answer cannot execute the older preview. A stale or
+altered preview is re-shown before confirmation. The system's exact save receipt
+is reserved for matching current proof and the exact server-owned answer, even
+when the provider returns that receipt without a tool call. The final guard runs
+before canonical persistence and adds no lookup; a server-rendered preview can still quote the receipt as fact
+data.
+
+**Open acceptance limitation:** unrestricted provider prose can still claim a save
+without selecting an action. Authenticated synthetic fixtures for both personas
+reproduce `Done. I've saved that to your shared memory.`, `Saved. I'll remember
+that for our next conversation.`, and two unfamiliar paraphrases reaching the
+canonical answer with zero proposal, dispatch or BMS calls. These eight strict
+expected failures assert the desired suppression, not acceptance of those replies.
+Legitimate quotes and ordinary dialogue remain controls. Receipt/action handling
+cannot establish what arbitrary prose means. Fully suppressing such paraphrases
+while preserving ordinary text would require a semantic classifier, phrase rules,
+a broader output contract or general claim filtering; none is authorized here.
+The existing exact receipt guard remains and its verified exemption is narrowed
+to the matching server answer. The existing canonical report protocol (including
+rejection, uncertainty and attributed recovery) is also reserved for the server;
+provider-supplied protocol reports cannot create canonical outcome state. This
+does not solve the paraphrase defect, which remains open for independent review;
+no live-model acceptance is claimed.
+
+Ordinary follow-ups after a delivered save, rejection, uncertainty or
+cancellation add no CR proposal read, BMS proof lookup or long-term search. This includes affirmations and cancellations after an
+unrelated canonical assistant question; they answer that exchange rather than
+reviving an older save receipt. Delivered CR cancellation uses the same deferral
+for local and remote origins; a selected action still reads authoritative state
+before a fresh proposal, and a missing cancellation reply still recovers by read
+only. Fresh ordinary no-gateway turns also avoid proposal reads.
+Action selection checks deferred CR state before preparing another proposal;
+confirmation and lost replies retain scoped recovery. A delivered report only
+suppresses repeated interruptions and cannot clear an uncertain reservation or
+authorize another write. Ordinary chat remains available while it is unresolved.
+Verified-save admission tolerates float32 rounding at cosine endpoints. Owner,
+source, identity, version and retrieval restrictions remain checked; non-finite,
+boolean, string, overflowing and materially out-of-range scores remain invalid.
+
+Run the focused protocol and authenticated orchestration checks with:
+
+```bash
+api/.venv/bin/python -m pytest -q api/tests/test_mcp_actions.py api/tests/test_chat_api.py
+make dev-test
+make dev-lint
+make replay-test
+make prompt-budget-test
+make process-naming-check
+make composed-smoke
+```
+
+The HTTP fixtures inject rejection, timeouts before/after commit, null or altered
+proof, lost CR/final replies, conflicting bindings, stale previews and unavailable
+lookup. They count promotion and dispatch attempts, check canonical message/text
+binding, preserve remote execution and check private payload omission from logs
+and traces. The authenticated fixture uses both persona profiles with deferred
+Telegram-shaped requests. The non-executing server flag remains separate from
+that delivery preference; the existing feedback negotiation tests cover selection
+of that flag.
+
+The existing composed fixture requires merged BMS `aa363b0` or a descendant and
+unchanged CR. It seeds synthetic Data/Mavis profiles in disposable PostgreSQL and
+runs three existing remote contract cases, two natural-language conversational
+cases and two command cases. The command cases assert zero provider calls for
+proposal and confirmation, and zero effects for real CR scope denial and
+ambiguous pending state. Both paths check canonical messages, one confirmation,
+reservation and promotion, the BMS event and version, and duplicate delivery.
+Command cases save on G2 and recall on Telegram. Conversational cases save on
+dev and recall on G2. Each direction uses another persona in a fresh thread.
+Only `verified_saves` reaches the model during recall. History-only and
+cancelled controls must have zero matching verified saves. This filtering is a
+test control, not a new production retrieval mode.
+
+Implementation base: CO `8cc44f1fe0910696b137a959cc36fda389b50fb1`.
+Required shared AGENTS, WORKFLOW, AUTHORITY, ENGINEERING and both integration guides
+were read at `deaf72203ea66fff7781adf39f6bb87cff0a17bd`, along with CO AGENTS,
+validation, #248, #316 and its accepted sequence. BMS #99, its merged API,
+handler, admission evaluator, source/version evidence and profile schema were
+inspected at `aa363b0a923bcf4fc14439c036d8f53385c3b34d`; the unchanged CR
+reservation contract was read at `5a80c19fd9f7f75f85e29269867dafb8945e9e8b`.
+The no-gateway regression failed on the unchanged base before implementation.
+Executed test counts and exact-head CI/review results belong in the PR.
+
+Local composed execution may stop at unavailable sibling checkouts or Docker
+access; do not replace actual-service evidence with the protocol fixtures. Full
+composed CI and independent native review remain required. Scripted provider
+selection does not establish live model behavior. Deployment and fresh Telegram
+to G2 acceptance, with unfamiliar phrasing and verified-save-only controls, remain
+owner-operated and require separate authorization. No production or paid inference
+is part of these tests.
