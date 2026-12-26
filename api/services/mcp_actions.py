@@ -57,11 +57,13 @@ def local_descriptor(arguments):
     }
 
 
+def valid_fact(fact):
+    return isinstance(fact, str) and 1 <= len(fact) <= 4000 and fact == fact.strip()
+
+
 def _local_arguments(arguments):
     if (not isinstance(arguments, dict) or set(arguments) != {"fact", "memory_type"}
-            or not isinstance(arguments["fact"], str)
-            or not 1 <= len(arguments["fact"]) <= 4000
-            or arguments["fact"] != arguments["fact"].strip()
+            or not valid_fact(arguments["fact"])
             or arguments["memory_type"] not in {"core", "procedural"}):
         raise ValueError("local_save_arguments_invalid")
 
@@ -103,40 +105,32 @@ def reported_save(content, reference=None):
     return None
 
 
-def recovery_reference(assistants):
-    # Only canonical owner/conversation history reaches this adapter. A preview
-    # must have been persisted before its exact text can authorize dispatch.
-    # Keep its opaque handle, never reconstruct arguments from presentation text.
-    save_reported = False
-    for item in sorted(assistants, key=lambda item: item.get("created_at", ""), reverse=True):
-        content = item.get("content", "")
-        if content == _UNKNOWN:
-            return "unknown"
-        save_reported |= reported_save(content) is not None
-        match = _PREVIEW_REFERENCE.match(content)
+def recovery_history(assistants):
+    """Read newest-first canonical replies up to the most recent preview."""
+    messages = []
+    reference = None
+    for item in assistants:
+        text = item.get("content", "")
+        if text == _UNKNOWN:
+            return "unknown", {_UNKNOWN}
+        match = _PREVIEW_REFERENCE.match(text)
         if match:
-            return match[1]
-    return "unknown" if save_reported else None
+            reference = match[1]
+            break
+        messages.append(text)
 
-
-def terminal_reported(assistants, reference, terminal):
-    # The report need not be the latest reply, but it must follow this proposal's
-    # preview. An older proposal's report cannot acknowledge a newer lost reply.
-    reported = False
-    for item in sorted(assistants, key=lambda item: item.get("created_at", ""), reverse=True):
-        content = item.get("content", "")
-        match = _PREVIEW_REFERENCE.match(content)
-        if match:
-            return match[1] == reference and reported
-        completed, separator, url = content.partition("\n")
-        reported = (
-            reported or content == terminal or reported_save(content, reference) == terminal
-            or (terminal == _COMPLETED and (
-                content == _LEGACY_COMPLETED
-                or (completed == _COMPLETED and separator and _safe_result_url(url))
-            ))
-        )
-    return False
+    reports = set()
+    for text in messages:
+        result = reported_save(text, reference)
+        if result or text == _CANCELLED:
+            reports.add(result or _CANCELLED)
+        elif text in (_COMPLETED, _LEGACY_COMPLETED):
+            reports.add(_COMPLETED)
+        elif text.startswith(_COMPLETED + "\n") and _safe_result_url(text.partition("\n")[2]):
+            reports.add(_COMPLETED)
+    if reference is None and reports.intersection(_SAVE_REPORTS):
+        return "unknown", reports
+    return reference, reports
 
 
 def reply_kind(text):
@@ -265,41 +259,31 @@ class MCPActions:
         return None
 
     async def recover(self, *, text, recent, for_write=False):
-        self.recent = sorted(recent, key=lambda item: item.get("created_at", ""))
+        self.recent = recent
         kind = reply_kind(text)
-        assistants = [item for item in recent if item.get("role") == "assistant"]
-        latest = max(assistants, key=lambda item: item.get("created_at", ""), default={})
-        retained_reference = recovery_reference(assistants)
+        assistants = sorted(
+            (item for item in recent if item.get("role") == "assistant"),
+            key=lambda item: item.get("created_at", ""), reverse=True,
+        )
+        latest = assistants[0] if assistants else {}
+        retained_reference, reports = recovery_history(assistants)
         replying_to_report = (reported_save(latest.get("content", "")) is not None
                               or latest.get("content") == _CANCELLED)
+        ordinary = kind == "other" or not replying_to_report
         if retained_reference == "unknown":
             self.blocked = True
-            local_unknown = (
-                any(reported_save(item.get("content", "")) is not None for item in assistants)
-                and not any(item.get("content") == _UNKNOWN for item in assistants)
-            )
-            self.answer = (
-                None if local_unknown and (kind == "other" or not replying_to_report)
-                else _SAVE_UNKNOWN if local_unknown else _UNKNOWN
-            )
+            if _UNKNOWN in reports:
+                self.answer = _UNKNOWN
+            elif not ordinary:
+                self.answer = _SAVE_UNKNOWN
             self.trace["status"] = "prior_outcome_unknown"
             return
-        if not for_write and (
-            (retained_reference is None and self.mcp is None
-             and callable(getattr(self.runtime, "mcp_proposal", None)))
-            or (
-                retained_reference is not None
-                and (kind == "other" or not replying_to_report)
-                and any(
-                    terminal_reported(assistants, retained_reference, terminal)
-                    for terminal in (*_SAVE_REPORTS, _CANCELLED)
-                )
-            )
-        ):
-            # Affirmations/cancellations after an unrelated assistant reply belong
-            # to that exchange. Reports suppress interruptions, never authorize a write.
-            # Cancellation has the same non-dispatching CR outcome for either origin.
-            # Recheck authoritative state if a tool is actually selected later.
+        if retained_reference is None:
+            defer = self.mcp is None and callable(getattr(self.runtime, "mcp_proposal", None))
+        else:
+            defer = ordinary and not reports.isdisjoint((*_SAVE_REPORTS, _CANCELLED))
+        if defer and not for_write:
+            # Reports suppress interruptions. Writes still require authoritative state.
             self.deferred_recovery = True
             return
         try:
@@ -332,20 +316,11 @@ class MCPActions:
                     if self.current_tool() != LOCAL_SAVE_TOOL:
                         return
                     if recovered["status"] in {"completed", "unknown", "dispatch_unknown"}:
-                        # Delivered proof permits ordinary chat without a new lookup.
-                        # A new acknowledgement or lost reply still needs current proof.
-                        if (kind == "other"
-                                and terminal_reported(assistants, retained_reference, _SAVED)
-                                and (not for_write or recovered["status"] == "completed")):
-                            # A delivered answer is not new persistence proof. It
-                            # only avoids interrupting ordinary chat; unresolved
-                            # CR outcomes continue blocking replacement writes.
-                            self.blocked = recovered["status"] != "completed"
-                            self.answer = (prior_save_report(retained_reference, _SAVE_UNKNOWN)
-                                           if self.blocked and for_write else None)
-                            self.pending = None
+                        if (kind == "other" and _SAVED in reports
+                                and recovered["status"] == "completed"):
+                            self.pending, self.answer, self.blocked = None, None, False
                             return
-                        if terminal_reported(assistants, retained_reference, _SAVE_REJECTED):
+                        if _SAVE_REJECTED in reports:
                             # Keep the delivered definite rejection distinct from absent proof.
                             # It never clears CR's consumed/uncertain reservation.
                             self.answer = _SAVE_REJECTED
@@ -371,7 +346,7 @@ class MCPActions:
                 if terminal is None:
                     return
                 self.trace["status"] = recovered["status"]
-                if not terminal_reported(assistants, retained_reference, terminal):
+                if terminal not in reports:
                     self.answer = terminal
                     return
                 # Only CR's terminal state, together with its persisted report,
@@ -458,9 +433,7 @@ class MCPActions:
         try:
             if tool == LOCAL_SAVE_TOOL:
                 if (not isinstance(arguments, dict) or set(arguments) != {"fact"}
-                        or not isinstance(arguments["fact"], str)
-                        or not 1 <= len(arguments["fact"]) <= 4000
-                        or arguments["fact"] != arguments["fact"].strip()):
+                        or not valid_fact(arguments["fact"])):
                     raise ValueError("local_save_arguments_invalid")
                 memory_type = await self.memory_store.evaluate_conversational_fact(
                     request_id=self.scope["request_id"], owner_id=self.scope["owner_id"],
@@ -605,7 +578,7 @@ class MCPActions:
             # exact text and preceding persisted preview must match canonical history.
             if confirmation is None and isinstance(proof, dict):
                 previous_assistant = None
-                for item in self.recent:
+                for item in sorted(self.recent, key=lambda row: row.get("created_at", "")):
                     if item.get("role") == "assistant":
                         previous_assistant = item.get("content")
                     elif (item.get("role") == "user"

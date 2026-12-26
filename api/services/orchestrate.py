@@ -14512,34 +14512,31 @@ async def orchestrate_chat(
                 and not mcp_fixed_answer):
             answer = "Received. " + answer
 
-        # A local preview is required action data, not optional assistant prose.
-        # Check the actual persisted tool/schema and exact server rendering, after
-        # privacy and other policy boundaries. Never restore redacted content.
-        local_action_preview = bool(
-            not privacy_boundary.enforced and mcp_actions is not None
-            and mcp_actions.current_tool() == LOCAL_SAVE_TOOL
-            and answer == mcp_actions.answer == mcp_preview(mcp_actions.pending)
+        # Recovery recognizes exact server replies. Never restore policy-redacted text.
+        server_reply = (
+            not privacy_boundary.enforced and mcp_fixed_answer
+            and answer == mcp_actions.answer and mcp_actions.pending is not None
         )
-        answer, prompt.trace["situated_presence_enforcement"] = (
-            enforce_situated_presence_output(
-                answer, None if local_action_preview else situated_presence_trace,
-            )
+        preview_reply = server_reply and answer == mcp_preview(mcp_actions.pending)
+        report = reported_save(answer, mcp_actions.pending["proposal_id"] if server_reply else None)
+        preserve = (
+            server_reply and mcp_actions.current_tool() == LOCAL_SAVE_TOOL
+            and (preview_reply or report is not None)
         )
-
+        answer, prompt.trace["situated_presence_enforcement"] = enforce_situated_presence_output(
+            answer, None if preserve else situated_presence_trace,
+        )
         answer, prompt.trace["runtime_presence_enforcement"] = enforce_runtime_presence_output(
-            answer, None if local_action_preview else runtime_presence_trace, response_shape_trace,
+            answer, None if preserve else runtime_presence_trace, response_shape_trace,
         )
 
-        if (_SAVED in answer or reported_save(answer) is not None) and not (
-            mcp_actions is not None and (
-                (answer == mcp_actions.answer == _SAVED
-                 and mcp_actions.trace["verification_status"] == "verified")
-                # A server-rendered preview may quote this text as fact data.
-                or (answer == mcp_actions.answer and answer != _SAVED)
-            )
-        ):
-            # Reserve system reports for this action; success also needs current proof.
-            answer = "I have no verified save to report for this turn."
+        # Previews may quote receipt text. Both direct and recovered success need proof.
+        if report or _SAVED in answer or reported_save(answer):
+            if not (preview_reply and answer == mcp_actions.answer) and not (
+                preserve and (report != _SAVED
+                              or mcp_actions.trace["verification_status"] == "verified")
+            ):
+                answer = "I have no verified save to report for this turn."
 
         claim_capture = prepare_claim_capture(
             enabled=claim_capture_trace_enabled,

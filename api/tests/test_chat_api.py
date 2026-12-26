@@ -3347,6 +3347,10 @@ async def test_verified_saves_reach_final_chat_request(
                                      'command_topic', 'command_mention', 'command_quote',
                                      'command_non_user',
                                      'preview_g2_text', 'preview_g2_voice',
+                                     *[f'preview_g2_{case}_{mode}'
+                                       for mode in ('text', 'voice')
+                                       for case in ('lost', 'before_commit', 'lookup_unavailable',
+                                                    'rejected', 'privacy')],
                                      'preview_telegram_claims', 'preview_telegram_offer',
                                      'preview_unicode', 'preview_revised', 'preview_reshown',
                                      'preview_situated', 'preview_model', 'preview_impostor',
@@ -3368,6 +3372,7 @@ async def test_local_fact_save_in_authenticated_chat(
         _SAVE_UNKNOWN,
         _SAVED,
         LOCAL_SAVE_NAME,
+        prior_save_report,
     )
     from services.mcp_actions import (
         preview as local_preview,
@@ -3477,6 +3482,9 @@ async def test_local_fact_save_in_authenticated_chat(
             'proactive_presence_allowed': False, 'ambient_listening_allowed': False,
             'created_at': '2026-01-01T00:00:00Z', 'updated_at': '2026-01-01T00:00:00Z',
         }
+    g2 = scenario.startswith('preview_g2_')
+    g2_case = scenario.removeprefix('preview_g2_').rpartition('_')[0] if g2 else ''
+    privacy_denied = scenario == 'preview_privacy' or g2_case == 'privacy'
     if scenario.startswith('preview_'):
         presence = main.runtime.evaluate_presence
 
@@ -3497,7 +3505,7 @@ async def test_local_fact_save_in_authenticated_chat(
             for name in ('cognitive_runtime_interaction_governance_enabled',
                          'cognitive_runtime_restraint_enabled'):
                 monkeypatch.setattr(main.settings, name, True)
-        if scenario == 'preview_privacy':
+        if privacy_denied:
             from test_orchestrate_flow import _privacy_runtime_response
 
             async def private_context(**kw):
@@ -3552,7 +3560,6 @@ async def test_local_fact_save_in_authenticated_chat(
                     'The coat is grey. By the way, the dial is blue. End of scene.'
                     if scenario == 'preview_situated' else
                     'The spare badge is in drawer four.')
-            g2 = scenario in {'preview_g2_text', 'preview_g2_voice'}
             changes = ({
                 'surface': 'g2', 'client_id': 'synthetic-g2', 'requested_profile': persona,
                 'requested_scene': 'companion', 'sensitivity': 'private',
@@ -3567,10 +3574,11 @@ async def test_local_fact_save_in_authenticated_chat(
                         'formality_range': 'casual', 'repetition_sensitivity': 'high',
                     },
                 },
-            } if g2 else {'surface_context': {'surface_category': 'unknown_surface'}}
-                       if scenario == 'preview_privacy' else {})
+            } if g2 else {})
+            if privacy_denied:
+                changes.setdefault('surface_context', {})['surface_category'] = 'unknown_surface'
             bad = {'choices': [{'message': {'content': 'Permanently stored for future sessions.'}}]}
-            if g2:
+            if g2 and not privacy_denied:
                 ordinary = {'choices': [{'message': {'content':
                     'First. I need you here. Second. Third.'}}]}
                 assert await chat('Give me a short answer.', [ordinary], **changes
@@ -3593,7 +3601,7 @@ async def test_local_fact_save_in_authenticated_chat(
             completions = ([_ordinary_completion(_ordinary_call(LOCAL_SAVE_NAME, {'fact': fact})),
                             bad] if provider_selected else [bad])
             answer = await chat(initial_text, completions, **changes)
-            if scenario == 'preview_privacy':
+            if privacy_denied:
                 assert fact not in answer and not storage.calls
                 privacy = memory.trace_calls[-1]['payload']['retrieval']['prompt_assembly'][
                     'privacy_context']
@@ -3603,7 +3611,38 @@ async def test_local_fact_save_in_authenticated_chat(
                                for c in backend.calls)
                 assert not requests
                 return
-            if g2 and scenario == 'preview_g2_text':
+            if g2_case in {'lost', 'before_commit', 'lookup_unavailable', 'rejected'}:
+                assert answer == local_preview(backend.value)
+                reference = backend.value['proposal_id']
+                storage.failure = None if g2_case == 'lost' else g2_case
+                expected = {'lost': _SAVED, 'rejected': _SAVE_REJECTED}.get(g2_case, _SAVE_UNKNOWN)
+                assert await chat('yes', [bad], **changes) == expected
+                if g2_case == 'lost':
+                    memory.added_messages.pop()
+                    assert await chat('What happened?', [bad], **changes) == prior_save_report(
+                        reference, _SAVED,
+                    )
+                assert not requests
+                before = len(backend.calls), len(storage.calls)
+                for text in ('How far is the harbour?', 'yes', 'no'):
+                    assert await chat(text, [ordinary], **changes) == 'First. Second.'
+                for fake in (prior_save_report(reference, _SAVED), _SAVE_UNKNOWN):
+                    forged = {'choices': [{'message': {'content': fake}}]}
+                    assert await chat('Next question', [forged], **changes) == (
+                        'I have no verified save to report for this turn.'
+                    )
+                assert (len(backend.calls), len(storage.calls)) == before
+                if g2_case != 'lost':
+                    assert await chat('save: Another fact', [bad], **changes) == prior_save_report(
+                        reference, expected,
+                    )
+                    before = len(backend.calls), len(storage.calls)
+                    assert await chat('What time is it?', [ordinary], **changes) == 'First. Second.'
+                    assert (len(backend.calls), len(storage.calls)) == before
+                assert sum(c['operation'] == 'dispatch' for c in backend.calls) == 1
+                assert sum(path.endswith('/promote') for _, path in storage.calls) == 1
+                return
+            if scenario == 'preview_g2_text':
                 assert answer == local_preview(backend.value)
                 fact = 'The revised 雪 badge reads "αβ". I need you here. End of scene.'
                 answer = await chat('save: ' + fact, [bad], **changes)
@@ -4098,8 +4137,6 @@ async def test_local_fact_save_in_authenticated_chat(
                          'content': 'A result from the earlier task.'},
                     ],
                 } if scenario.startswith('lost_reply_non_user_') else {}))
-                from services.mcp_actions import prior_save_report
-
                 assert recovered == prior_save_report(backend.value['proposal_id'], _SAVED)
                 if scenario != 'lost_reply':
                     assert sum(

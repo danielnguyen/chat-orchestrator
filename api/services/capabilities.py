@@ -43,7 +43,7 @@ from services.jellyfin_action_connector import (
 from services.jellyfin_action_connector import (
     JellyfinOperations as JellyfinOperations,
 )
-from services.mcp_actions import LOCAL_SAVE_NAME
+from services.mcp_actions import LOCAL_SAVE_NAME, valid_fact
 
 CAPABILITY_DESCRIPTOR_VERSION = "co.capability-descriptor.v1"
 CAPABILITY_ARGUMENT_SCHEMA_VERSION = "co.capability-args.v1"
@@ -3024,9 +3024,7 @@ def ordinary_read_arguments(name: str, raw: Any, catalog: Any = None) -> dict[st
     if not isinstance(args, dict):
         raise ValueError("malformed_call")
     if name == LOCAL_SAVE_NAME:
-        if (set(args) != {"fact"} or not isinstance(args["fact"], str)
-                or not 1 <= len(args["fact"]) <= 4000
-                or args["fact"] != args["fact"].strip()):
+        if set(args) != {"fact"} or not valid_fact(args["fact"]):
             raise ValueError("malformed_call")
         return args
     if name == "read_recent_notifications":

@@ -1249,16 +1249,12 @@ only the earlier proposal and explicitly leaves a new save unstarted.
 An unavailable or uncertain prior action blocks a new save with an attributed
 explanation, never another dispatch.
 
-Initial, revised and re-shown local previews retain the exact persisted rendering
-through delivery and canonical assistant persistence. The exception to optional
-situated/runtime prose shaping requires the actual local action's tool/schema
-and exact server-rendered preview; a provider imitation, quoted text or client
-history cannot select it. Privacy and other policy boundaries still run first.
-Redacted text is never restored. A policy-withheld preview cannot authorize a
-write. G2 sender tests use the gateway's Mavis companion/private wearable payload,
-text and voice modes, and a valid suppressed active-task presence response.
-Ordinary controls still enforce the resolved two-sentence limit and remove
-prohibited or optional assistant prose.
+After privacy checks, CO preserves exact local previews and direct or recovered
+receipts through delivery and storage. Only the matching local action can supply
+them. A success requires current BMS proof. G2 text and voice tests cover both
+personas under active-task suppression. A lost reply is recovered once. After
+a timeout, failed lookup or rejection, ordinary questions resume without more
+lookups or writes. The two-sentence limit still applies to ordinary prose.
 
 A conversational `no`, including existing capitalization, whitespace and terminal
 punctuation variants, cancels a local save only when the latest canonical assistant
@@ -1336,12 +1332,11 @@ unchanged CR. It seeds synthetic Data/Mavis profiles in disposable PostgreSQL an
 runs three existing remote contract cases, two natural-language conversational
 cases and two command cases. The command cases assert zero provider calls for
 proposal and confirmation, and zero effects for real CR scope denial and
-ambiguous pending state; both save paths exercise orchestration, canonical
-messages, one confirmation/reservation/
-promotion, the actual BMS event and current version, duplicate delivery, and
-fresh-thread recall in both persona directions through G2-shaped requests. The
-model evidence for that decisive recall contains only `verified_saves`; ordinary
-messages and artifacts are removed from the test projection. History-only and
+ambiguous pending state. Both paths check canonical messages, one confirmation,
+reservation and promotion, the BMS event and version, and duplicate delivery.
+Command cases save on G2 and recall on Telegram. Conversational cases save on
+dev and recall on G2. Each direction uses another persona in a fresh thread.
+Only `verified_saves` reaches the model during recall. History-only and
 cancelled controls must have zero matching verified saves. This filtering is a
 test control, not a new production retrieval mode.
 
