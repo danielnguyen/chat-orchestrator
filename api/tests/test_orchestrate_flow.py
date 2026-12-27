@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic_ns
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import httpx
@@ -11556,6 +11557,9 @@ async def test_orchestrate_includes_companion_policy_and_trace(tmp_path):
         }
     )
     memory_store = FakeMemoryStore()
+    memory_store.resolve_profile = AsyncMock(return_value={
+        **await memory_store.resolve_profile(), "prompt_overlay": "BMS character text",
+    })
     litellm = FakeLiteLLM()
 
     await orchestrate_chat(
@@ -11582,7 +11586,10 @@ async def test_orchestrate_includes_companion_policy_and_trace(tmp_path):
     contents = [msg["content"] for msg in litellm.calls[0]["messages"]
                 if not msg["content"].startswith("\nPast-chat and saved-fact search") ]
     assert all("Conversational calibration" not in content for content in contents)
-    assert contents[:3] == ["contract text", "profile companion text", "scene text"]
+    assert contents[0].startswith("BMS character text\n")
+    assert contents[1:3] == ["contract text", "scene text"]
+    assert "profile companion text" not in contents
+    assert len(runtime.companion_response["overlays"]) == 3
     prompt_trace = memory_store.trace_calls[0]["payload"]["retrieval"]["prompt_assembly"]
     assert prompt_trace["included_layers"] == [
         "profile_overlay",
@@ -11614,16 +11621,22 @@ async def test_orchestrate_includes_companion_policy_and_trace(tmp_path):
         "unknown_requested_scene",
         "default_contract_applied",
     ]
-    assert companion_trace["companion_overlay_ids"] == ["contract-1", "profile-1", "scene-1"]
+    assert companion_trace["companion_overlay_ids"] == ["contract-1", "scene-1"]
+    assert [item["overlay_type"] for item in companion_trace["included_overlays"]] == [
+        "interaction_contract", "scene_policy",
+    ]
+    companion_layer = next(layer for layer in prompt_trace["layers"]
+                           if layer["name"] == "companion_policy")
+    assert companion_layer["metadata"]["included_overlays"] == companion_trace["included_overlays"]
     assert companion_trace["runtime_overlay_ids"] == []
     presentation = prompt_trace["presentation"]
     assert presentation["companion"]["status"] == "included"
-    assert presentation["companion"]["overlay_ids"] == ["contract-1", "profile-1", "scene-1"]
+    assert presentation["companion"]["overlay_ids"] == ["contract-1", "scene-1"]
     assert presentation["runtime"]["status"] == "disabled"
     assert presentation["routing"]["selected_model"] == "gpt-4o-mini"
     handoff = prompt_trace["handoff"]
     assert handoff["companion"]["status"] == "included"
-    assert handoff["companion"]["overlay_ids"] == ["contract-1", "profile-1", "scene-1"]
+    assert handoff["companion"]["overlay_ids"] == ["contract-1", "scene-1"]
     assert handoff["runtime"]["status"] == "disabled"
     assert handoff["routing"]["selected_model"] == "gpt-4o-mini"
     assert companion_trace["cognitive_runtime_compile_status"] == "included"
@@ -35120,7 +35133,7 @@ async def test_orchestrate_restricted_privacy_trace_sanitizes_context_references
         "companion_policy_warning_count": 1,
         "cognitive_runtime_compile_status": "included",
         "omission_reason": None,
-        "companion_overlay_count": 3,
+        "companion_overlay_count": 2,
         "runtime_overlay_count": 1,
     }
     assert prompt_trace["presentation"]["runtime"] == {
@@ -35130,7 +35143,7 @@ async def test_orchestrate_restricted_privacy_trace_sanitizes_context_references
     }
     assert prompt_trace["presentation"]["companion"] == {
         "status": "included",
-        "overlay_count": 3,
+        "overlay_count": 2,
         "omission_reason": None,
     }
     assert prompt_trace["handoff"]["runtime"] == {
@@ -35142,7 +35155,7 @@ async def test_orchestrate_restricted_privacy_trace_sanitizes_context_references
     }
     assert prompt_trace["handoff"]["companion"] == {
         "status": "included",
-        "overlay_count": 3,
+        "overlay_count": 2,
         "omission_reason": None,
         "compile_status": "included",
     }
@@ -35190,9 +35203,9 @@ async def test_orchestrate_restricted_privacy_trace_sanitizes_context_references
         "scene_source_present": True,
         "warning_count": 1,
         "companion_policy_warning_count": 1,
-        "companion_overlay_count": 3,
+        "companion_overlay_count": 2,
         "runtime_overlay_count": 1,
-        "included_overlay_count": 3,
+        "included_overlay_count": 2,
         "omitted_overlay_type_count": 0,
         "cognitive_runtime_compile_status": "included",
         "omission_reason": None,

@@ -5411,7 +5411,10 @@ async def _resolve_companion_policy(
         }
 
     compile_endpoint = response.get("_cognitive_runtime_compile_endpoint")
-    overlays = response.get("overlays")
+    overlays = [
+        overlay for overlay in response["overlays"]
+        if overlay["overlay_type"] != "companion_profile"
+    ]
     warnings = response.get("warnings", [])
     if not isinstance(warnings, list):
         warnings = ["malformed_companion_policy_warnings"]
@@ -5445,25 +5448,10 @@ async def _resolve_companion_policy(
     contract_trace = response.get("contract_trace")
     if isinstance(contract_trace, dict):
         base_trace["contract_trace"] = contract_trace
-    if not isinstance(overlays, list) or not overlays:
-        return None, {
-            **base_trace,
-            "status": "omitted",
-            "included": False,
-            "cognitive_runtime_compile_status": "omitted",
-            "cognitive_runtime_compile_error": "companion_overlays_missing",
-            "omission_reason": "companion_overlays_missing",
-        }
-
-    included_overlays = []
-    for overlay in overlays:
-        if isinstance(overlay, dict):
-            included_overlays.append(
-                {
-                    "overlay_id": overlay.get("overlay_id"),
-                    "overlay_type": overlay.get("overlay_type"),
-                }
-            )
+    included_overlays = [
+        {"overlay_id": overlay["overlay_id"], "overlay_type": overlay["overlay_type"]}
+        for overlay in overlays
+    ]
 
     return overlays, {
         **base_trace,
