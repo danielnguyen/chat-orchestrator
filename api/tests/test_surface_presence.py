@@ -567,7 +567,8 @@ async def test_orchestration_binds_only_validated_current_companion_policy(tmp_p
             "profile_id", "profile_version", "scene_id", "scene_source",
         )}
         system = [m["content"] for m in provider.calls[0]["messages"] if m["role"] == "system"]
-        assert "scene text" in system and "profile companion text" in system
+        assert "contract text" in system and "scene text" in system
+        assert "profile companion text" not in system
     else:
         assert "companion" not in presence and policy["included"] is False
     assert result.get("pending_action") is None
