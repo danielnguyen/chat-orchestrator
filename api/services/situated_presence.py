@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from services.privacy_context import resolve_privacy_surface
+
 _PRIVATE_SURFACE_CATEGORIES = {
     "desktop_private",
     "mobile_private",
@@ -52,7 +54,7 @@ _RESTRAINT_POLICIES = {
 
 
 def derive_situated_surface_context(
-    payload: dict[str, Any],
+    payload: dict[str, Any], *, normalize_surface: bool = False,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     supplied = payload.get("surface_context")
     surface_context = supplied if isinstance(supplied, dict) else {}
@@ -62,6 +64,9 @@ def derive_situated_surface_context(
         if isinstance(raw_category, str) and raw_category.strip()
         else None
     )
+
+    if raw_category is None and normalize_surface:
+        category = resolve_privacy_surface(payload)
 
     if category in _PRIVATE_SURFACE_CATEGORIES:
         visibility = "private"
@@ -74,7 +79,9 @@ def derive_situated_surface_context(
 
     source_fields: list[str] = []
     if category in _KNOWN_SURFACE_CATEGORIES or category == "unknown_surface":
-        source_fields.append("surface_context.surface_category")
+        source_fields.append(
+            "surface_context.surface_category" if raw_category is not None else "surface"
+        )
 
     constrained = category == "notification_preview"
     if surface_context.get("active_task_mode") is True:
@@ -152,6 +159,8 @@ def _compact_governance(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("situated_presence_governance_unavailable")
     return {
+        **({"profile_expression_allowed": _strict_bool(value["profile_expression_allowed"])}
+           if "profile_expression_allowed" in value else {}),
         "interaction_kind": _label(value.get("interaction_kind"), _INTERACTION_KINDS),
         "tension_level": _label(value.get("tension_level"), _TENSION_LEVELS),
         "commentary_allowed": _strict_bool(value.get("commentary_allowed")),
@@ -241,6 +250,7 @@ def _result_trace(
         "surface_context": surface_trace,
         "commentary_allowed": result.get("commentary_allowed"),
         "humor_allowed": result.get("humor_allowed"),
+        "profile_expression_allowed": result.get("profile_expression_allowed"),
         "emotional_attunement_allowed": result.get(
             "emotional_attunement_allowed"
         ),
@@ -269,6 +279,7 @@ async def resolve_situated_presence(
     payload: dict[str, Any],
     interaction_governance: dict[str, Any] | None,
     restraint: dict[str, Any] | None,
+    normalize_surface: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     activated = bool(
         runtime is not None
@@ -282,7 +293,9 @@ async def resolve_situated_presence(
             restraint_enabled=restraint_enabled,
         )
 
-    surface_projection, surface_trace = derive_situated_surface_context(payload)
+    surface_projection, surface_trace = derive_situated_surface_context(
+        payload, normalize_surface=normalize_surface,
+    )
     surface_allows = (
         surface_projection["visibility"] == "private"
         and surface_projection["constraint"] == "normal"
@@ -331,7 +344,9 @@ async def resolve_situated_presence(
         )
 
 
-def build_situated_presence_guidance(result: dict[str, Any] | None) -> str:
+def build_situated_presence_guidance(
+    result: dict[str, Any] | None, *, profile_expression_allowed: bool = False,
+) -> str:
     if not isinstance(result, dict):
         return ""
 
@@ -348,6 +363,8 @@ def build_situated_presence_guidance(result: dict[str, Any] | None) -> str:
         lines.append(
             "- Light playfulness is permitted inside the resolved style; do not force a joke."
         )
+    elif profile_expression_allowed:
+        lines.append("- Omit unsolicited jokes and teasing outside the requested answer.")
     else:
         lines.append("- Do not add jokes, teasing, or playful flourishes.")
 

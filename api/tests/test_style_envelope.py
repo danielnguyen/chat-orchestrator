@@ -123,19 +123,24 @@ def test_resolve_style_envelope_telegram_surface_emits_text_guidance_only():
 
 
 
-def test_resolve_style_envelope_voice_surface_emits_speakable_guidance():
+@pytest.mark.parametrize("saved,allowed,expected", [
+    (None, True, "none"), ("none", True, "none"), ("low", True, "low"),
+    ("medium", True, "medium"), ("medium", False, "none"),
+])
+def test_resolve_style_envelope_voice_surface_emits_speakable_guidance(saved, allowed, expected):
     envelope, trace = resolve_style_envelope(
         {
             "surface": "car",
             "surface_context": {"surface_type": "car", "interaction_mode": "voice_mediated"},
             "messages": [{"role": "user", "content": "hi"}],
         },
-        {"response_style": {}},
+        {"response_style": {"playfulness_budget": saved} if saved else {}},
+        profile_expression_allowed=allowed,
     )
 
     guidance = build_style_guidance_block(envelope, trace)
     assert envelope.sentence_length == "short"
-    assert envelope.playfulness_budget == "none"
+    assert envelope.playfulness_budget == expected
     assert envelope.analogy_density == "none"
     assert envelope.technical_density == "low"
     assert "spoken delivery" in guidance
@@ -234,8 +239,17 @@ def test_situated_surface_context_is_conservative_and_uses_typed_facts_only():
         }
     )
     unknown, trace = derive_situated_surface_context(
-        {"surface": "telegram", "client_id": "telegram"}
+        {"surface": "voice", "surface_context": {"surface_category": "unknown_surface"}},
+        normalize_surface=True,
     )
+    voice, _ = derive_situated_surface_context(
+        {"surface": "voice", "client_id": "voice:home-assistant", "scene": "companion"},
+        normalize_surface=True,
+    )
+    assert voice == {"visibility": "private", "constraint": "normal"}
+    assert derive_situated_surface_context({"surface": "voice"})[0] == {
+        "visibility": "unknown", "constraint": "unknown",
+    }
 
     assert private == {"visibility": "private", "constraint": "normal"}
     assert shared == {"visibility": "shared", "constraint": "normal"}
@@ -244,7 +258,7 @@ def test_situated_surface_context_is_conservative_and_uses_typed_facts_only():
     assert task == {"visibility": "private", "constraint": "constrained"}
     assert no_expansion == {"visibility": "private", "constraint": "constrained"}
     assert unknown == {"visibility": "unknown", "constraint": "unknown"}
-    assert trace["source_fields"] == []
+    assert trace["source_fields"] == ["surface_context.surface_category"]
 
 
 def test_spoken_output_alone_does_not_make_private_surface_constrained():

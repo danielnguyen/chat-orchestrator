@@ -90,7 +90,7 @@ from services.orchestrate import (
     orchestrate_chat,
 )
 from services.prompt_budget import estimate_messages_tokens
-from test_runtime_client import _exposure_batch_response, _interrupt_lifecycle
+from test_runtime_client import _exposure_batch_response, _history_policy, _interrupt_lifecycle
 
 BANNED_TRACE_TOKENS = [
     "R26",
@@ -190,6 +190,7 @@ class FakeMemoryStore:
         }
 
     def __init__(self):
+        self.response_style = {}
         self.resolve_conversation_calls = []
         self.exact_conversation_calls = []
         self.list_conversation_calls = []
@@ -438,7 +439,7 @@ class FakeMemoryStore:
             "prompt_overlay": "",
             "retrieval_policy": {},
             "routing_policy": {},
-            "response_style": {},
+            "response_style": self.response_style,
             "safety_policy": {},
             "tool_policy": {},
         }
@@ -39660,18 +39661,22 @@ async def test_timing_ordinary_dispatch_branch_class(tmp_path, spoken, command, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_provider", [False, True])
-@pytest.mark.parametrize("posture,allow,attunement,raw,expected", [
+@pytest.mark.parametrize("posture,allow,attunement,raw,expected,voice", [
     ("playful", True, "none", "Haha, tiny list. Check the first item.",
-     "Haha, tiny list. Check the first item."),
+     "Haha, tiny list. Check the first item.", False),
     ("brief", False, "brief", "That is rough. Check the backup first.",
-     "That is rough. Check the backup first."),
+     "That is rough. Check the backup first.", False),
     ("tactical", False, "none", "Haha, that's hilarious. Stop there. Check the logs first.",
-     "Stop there. Check the logs first."),
+     "Stop there. Check the logs first.", False),
     ("direct", False, "none", "By the way, a joke. Check the backup first.",
-     "Check the backup first."),
+     "Check the backup first.", False),
+    ("direct", False, "none", "Haha, calendars fear deadlines. Just kidding.",
+     "Haha, calendars fear deadlines.", True),
+    ("direct", False, "none", "Haha, by the way, a detour. Pick a date.",
+     "Pick a date.", True),
 ])
 async def test_situated_final_output_primary_and_fallback_persist_exact_enforced_answer(
-    tmp_path, fallback_provider, posture, allow, attunement, raw, expected,
+    tmp_path, fallback_provider, posture, allow, attunement, raw, expected, voice,
 ):
     rules, models = _write_default_route_files(tmp_path)
     if fallback_provider:
@@ -39685,15 +39690,29 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
     runtime = FakeRuntime(situated_presence_response=_situated_runtime_response(
         commentary=allow, humor=allow, attunement=attunement, posture=posture,
     ))
+    payload = _base_payload(conversation_id="conv-1",
+                            surface_context={"surface_category": "desktop_private"})
+    if voice:
+        payload = _base_payload(conversation_id="conv-1", surface="voice",
+                                client_id="voice:home-assistant", scene="companion")
+        memory.response_style = {"playfulness_budget": "medium"}
+        governance = runtime.interaction_governance_response
+        governance.update(request_id="rid-social-final", surface="voice")
+        governance["result"].update(
+            profile_expression_allowed=True, history_followup_policy=_history_policy(),
+        )
+        runtime.situated_presence_response["result"]["profile_expression_allowed"] = True
     provider = FakeLiteLLM(fail_first=fallback_provider, content=raw)
     result = await orchestrate_chat(
-        payload=_base_payload(conversation_id="conv-1",
-                              surface_context={"surface_category": "desktop_private"}),
+        payload=payload,
         memory_store=memory, litellm=provider, runtime=runtime,
         rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
         interaction_governance_enabled=True, restraint_enabled=True,
         response_action_mode="shadow", request_id="rid-social-final",
     )
+    if voice:
+        assert "in-character wit" in str(provider.calls[-1]["messages"])
+        assert runtime.situated_presence_calls[0]["surface_context"]["visibility"] == "private"
     assert result["answer"] == expected
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [expected]
     assert len(provider.calls) == (2 if fallback_provider else 1)

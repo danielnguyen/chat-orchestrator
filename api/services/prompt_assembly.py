@@ -831,7 +831,7 @@ def _sanitize_interaction_governance(governance: dict[str, Any] | None) -> dict[
 
 
 def build_interaction_governance_messages(
-    governance: dict[str, Any] | None,
+    governance: dict[str, Any] | None, *, profile_expression_allowed: bool = False,
 ) -> list[dict[str, str]]:
     sanitized = _sanitize_interaction_governance(governance)
 
@@ -844,7 +844,8 @@ def build_interaction_governance_messages(
             lines.append("- Prefer direct operational help and next concrete steps.")
 
     if sanitized.get("humor_allowed") is False:
-        lines.append("- Do not add jokes or playful commentary.")
+        lines.append("- Do not add unsolicited jokes or playful commentary."
+                     if profile_expression_allowed else "- Do not add jokes or playful commentary.")
     if sanitized.get("commentary_allowed") is False:
         lines.append("- Avoid extra meta-commentary.")
     if sanitized.get("clarifying_question_allowed") is True:
@@ -1461,7 +1462,12 @@ def assemble_prompt(
         )
     )
 
-    interaction_governance_messages = build_interaction_governance_messages(interaction_governance)
+    profile_expression_allowed = (
+        (style_trace or {}).get("guidance_flags", {}).get("profile_expression_allowed") is True
+    )
+    interaction_governance_messages = build_interaction_governance_messages(
+        interaction_governance, profile_expression_allowed=profile_expression_allowed,
+    )
     governance_trace_out = interaction_governance_trace(interaction_governance_trace_data)
     if interaction_governance_messages:
         messages.extend(interaction_governance_messages)
@@ -1615,7 +1621,7 @@ def assemble_prompt(
 
     situated_presence_trace_out = dict(situated_presence_trace_data or {})
     situated_presence_guidance = build_situated_presence_guidance(
-        situated_presence
+        situated_presence, profile_expression_allowed=profile_expression_allowed,
     )
     situated_presence_messages = (
         [{"role": "system", "content": situated_presence_guidance}]

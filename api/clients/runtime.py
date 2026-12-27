@@ -980,6 +980,16 @@ _SITUATED_REASON_ORDER = (
 )
 
 
+_GOVERNANCE_LABELS = {
+    "interaction_kind": _SITUATED_INTERACTION_KINDS,
+    "tension_level": _SITUATED_TENSION_LEVELS,
+    "privacy_sensitivity_hint": _SITUATED_PRIVACY_HINTS,
+    "response_posture": _SITUATED_RESPONSE_POSTURES,
+}
+_GOVERNANCE_BOOLEANS = {"commentary_allowed", "humor_allowed", "action_allowed",
+                        "requires_confirmation"}
+
+
 def _strict_situated_projection(
     value: Any,
     *,
@@ -1276,7 +1286,22 @@ def _validate_situated_presence_response(
         "reason_summary",
         "policy_version",
     }
+    negotiated = "profile_expression_allowed" in governance
+    if negotiated:
+        expected_result.add("profile_expression_allowed")
     if not isinstance(result, dict) or set(result) != expected_result:
+        raise RuntimeError("situated_presence_response_invalid")
+    if negotiated and (
+        type(result["profile_expression_allowed"]) is not bool
+        or (result["profile_expression_allowed"] and (
+            governance["profile_expression_allowed"] is not True
+            or not result.get("surface_allows_commentary")
+            or result.get("silence_preferred") is not False
+            or result.get("response_posture") not in {"direct", "reflective", "playful"}
+            or restraint["restraint_policy"] not in {"answer_normally", "suppress_proactive_output"}
+            or restraint["brevity_preferred"] or restraint["clarification_preferred"]
+        ))
+    ):
         raise RuntimeError("situated_presence_response_invalid")
     bool_fields = (
         "commentary_allowed",
@@ -1306,7 +1331,8 @@ def _validate_situated_presence_response(
         raise RuntimeError("situated_presence_response_invalid")
 
     if not _situated_presence_v1_result_is_coherent(
-        result=result,
+        result={key: value for key, value in result.items()
+                if key != "profile_expression_allowed"},
         surface_context=surface_context,
         governance=governance,
         restraint=restraint,
@@ -1450,7 +1476,7 @@ def _optional_uuid_ids_equivalent(actual: Any, expected: str | None) -> bool:
         return False
 
 
-class _HistoryFollowupPolicy(BaseModel):
+class _HistoryFollowupPolicyShape(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     status: str
@@ -1467,7 +1493,7 @@ class _HistoryFollowupPolicy(BaseModel):
     reason_codes: list[str] = Field(min_length=1, max_length=4)
 
     @model_validator(mode="after")
-    def validate_closed_policy(self):
+    def validate_labels(self):
         if self.status not in {
             "not_applicable",
             "accepted",
@@ -1492,6 +1518,12 @@ class _HistoryFollowupPolicy(BaseModel):
             raise ValueError("history_policy_reason_code_invalid")
         if len(self.reason_codes) != len(set(self.reason_codes)):
             raise ValueError("history_policy_reason_codes_duplicate")
+        return self
+
+
+class _HistoryFollowupPolicy(_HistoryFollowupPolicyShape):
+    @model_validator(mode="after")
+    def validate_closed_policy(self):
         projection = _HISTORY_PROJECTION.get(self.intent or "")
         if projection is None:
             if self.explanation_kind is not None or self.acquisition_question is not None:
@@ -1570,6 +1602,46 @@ class _HistoryFollowupPolicy(BaseModel):
         ):
             raise ValueError("not_applicable_history_policy_inconsistent")
         return self
+
+
+def validate_profile_expression_governance(
+    result: dict[str, Any], *, surface_context: dict[str, str],
+) -> None:
+    """Admit the negotiated extension only on a complete, consistent CR result."""
+    _strict_situated_projection(
+        result,
+        expected_keys={
+            *_GOVERNANCE_LABELS, *_GOVERNANCE_BOOLEANS, "confidence", "literal_command_confidence",
+            "clarifying_question_allowed", "persona_scope_hint", "reason_summary",
+            "history_followup_policy", "profile_expression_allowed",
+        },
+        labels=_GOVERNANCE_LABELS,
+        booleans=_GOVERNANCE_BOOLEANS | {
+            "clarifying_question_allowed", "profile_expression_allowed",
+        },
+        confidence=True,
+    )
+    literal_confidence = result["literal_command_confidence"]
+    persona = result["persona_scope_hint"]
+    reasons = result["reason_summary"]
+    if (
+        not isinstance(literal_confidence, float) or not 0.0 <= literal_confidence <= 1.0
+        or (persona is not None and (not isinstance(persona, str) or len(persona) > 64))
+        or not isinstance(reasons, list) or len(reasons) > 8
+        or any(not isinstance(reason, str) or not 1 <= len(reason) <= 64 for reason in reasons)
+    ):
+        raise ValueError("profile_expression_governance_invalid")
+    _HistoryFollowupPolicyShape.model_validate(result["history_followup_policy"])
+    # A positive extension cannot contradict CR's existing restrictive decisions.
+    if result["profile_expression_allowed"] and (
+        surface_context != {"visibility": "private", "constraint": "normal"}
+        or result["interaction_kind"] not in {"question", "brainstorm", "joke_or_playful"}
+        or result["tension_level"] != "low"
+        or result["privacy_sensitivity_hint"] != "normal"
+        or result["confidence"] < 0.60
+        or result["action_allowed"] or result["requires_confirmation"]
+    ):
+        raise ValueError("profile_expression_governance_inconsistent")
 
 
 def validate_history_followup_policy_response(
@@ -3424,6 +3496,7 @@ class RuntimeClient:
         recent_messages: list[dict[str, Any]] | None = None,
         surface_metadata_json: dict[str, Any] | None = None,
         history_followup_candidate: dict[str, Any] | None = None,
+        profile_expression_context: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "request_id": request_id,
@@ -3445,6 +3518,8 @@ class RuntimeClient:
             payload["recent_messages"] = recent_messages
         if surface_metadata_json is not None:
             payload["surface_metadata_json"] = surface_metadata_json
+        if profile_expression_context is not None:
+            payload["profile_expression_context"] = profile_expression_context
         if history_followup_candidate is not None:
             payload["history_followup_candidate"] = history_followup_candidate
         response = await self._post(
@@ -3636,31 +3711,14 @@ class RuntimeClient:
             booleans=set(),
             confidence=False,
         )
+        booleans = _GOVERNANCE_BOOLEANS
+        if "profile_expression_allowed" in interaction_governance:
+            booleans = booleans | {"profile_expression_allowed"}
         governance_projection = _strict_situated_projection(
             interaction_governance,
-            expected_keys={
-                "interaction_kind",
-                "tension_level",
-                "commentary_allowed",
-                "humor_allowed",
-                "action_allowed",
-                "requires_confirmation",
-                "privacy_sensitivity_hint",
-                "response_posture",
-                "confidence",
-            },
-            labels={
-                "interaction_kind": _SITUATED_INTERACTION_KINDS,
-                "tension_level": _SITUATED_TENSION_LEVELS,
-                "privacy_sensitivity_hint": _SITUATED_PRIVACY_HINTS,
-                "response_posture": _SITUATED_RESPONSE_POSTURES,
-            },
-            booleans={
-                "commentary_allowed",
-                "humor_allowed",
-                "action_allowed",
-                "requires_confirmation",
-            },
+            expected_keys={*_GOVERNANCE_LABELS, *booleans, "confidence"},
+            labels=_GOVERNANCE_LABELS,
+            booleans=booleans,
             confidence=True,
         )
         restraint_projection = _strict_situated_projection(

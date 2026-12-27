@@ -3101,6 +3101,9 @@ def _situated_response(request: dict[str, Any]) -> dict[str, Any]:
             )
         },
         "result": {
+            **({"profile_expression_allowed": request["interaction_governance"][
+                "profile_expression_allowed"]}
+               if "profile_expression_allowed" in request["interaction_governance"] else {}),
             "commentary_allowed": True,
             "humor_allowed": True,
             "emotional_attunement_allowed": "none",
@@ -3276,28 +3279,39 @@ def _valid_situated_case(case: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-async def test_situated_presence_posts_compact_projection_and_accepts_valid_result():
+@pytest.mark.parametrize("expression", [None, False, True])
+async def test_situated_presence_posts_compact_projection_and_accepts_valid_result(expression):
     client = RuntimeClient("http://runtime.local", None)
     request = _situated_request()
+    if expression is not None:
+        request["interaction_governance"]["profile_expression_allowed"] = expression
     calls: list[tuple[str, dict[str, Any]]] = []
+
+    reply = _situated_response(request)
 
     async def fake_post(path: str, *, json: dict[str, Any]):
         calls.append((path, json))
-        return _situated_response(request)
+        return reply
 
     client._post = fake_post  # type: ignore[method-assign]
     response = await client.evaluate_situated_presence(**request)
 
     assert response["result"]["humor_allowed"] is True
+    assert response["result"].get("profile_expression_allowed") is expression
     assert calls == [("/v1/runtime/situated-presence/evaluate", request)]
     assert "current_user_text" not in str(calls)
     assert "recent_messages" not in str(calls)
+    if expression is False:
+        reply["result"]["profile_expression_allowed"] = True
+        with pytest.raises(RuntimeError, match="situated_presence_response_invalid"):
+            await client.evaluate_situated_presence(**request)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mutate",
     [
+        lambda response: response["result"].update(profile_expression_allowed=True),
         lambda response: response.update(schema_version="wrong"),
         lambda response: response.update(owner_id="other"),
         lambda response: response["result"].update(extra=True),
@@ -3336,12 +3350,13 @@ async def test_situated_presence_rejects_malformed_or_loosening_results(mutate):
 
 
 @pytest.mark.asyncio
-async def test_situated_presence_rejects_non_strict_request_before_transport():
+@pytest.mark.parametrize("field", ["commentary_allowed", "profile_expression_allowed"])
+async def test_situated_presence_rejects_non_strict_request_before_transport(field):
     client = RuntimeClient("http://runtime.local", None)
     request = _situated_request()
     request["interaction_governance"] = {
         **request["interaction_governance"],
-        "commentary_allowed": 1,
+        field: 1,
     }
     calls = 0
 

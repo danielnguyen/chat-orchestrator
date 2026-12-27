@@ -1144,7 +1144,10 @@ async def test_presence_admitted_order_exact_scope_and_typed_projections(
     assert names.index("cr_turn_start") < names.index("cr_restraint")
     assert names.index("cr_restraint") < names.index("cr_presence")
     assert names.index("cr_presence") < names.index("situated_presence")
-    assert names.index("situated_presence") < names.index("user_message_persistence")
+    assert names.index("cr_presence") < names.index("user_message_persistence")
+    assert names.index("user_message_persistence") < names.index("profile_resolution")
+    assert names.index("profile_resolution") < names.index("situated_presence")
+    assert names.index("situated_presence") < names.index("provider_attempt")
     assert requests == [{
         "request_id": "presence-request", "owner_id": "owner-replay",
         "conversation_id": result["conversation_id"], "surface": "chat",
