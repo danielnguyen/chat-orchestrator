@@ -9,7 +9,7 @@ from services.response_shape import (
     clamp_response_shape_for_timing,
     resolve_response_shape,
 )
-from services.style_envelope import resolve_style_envelope
+from services.style_envelope import build_style_guidance_block, resolve_style_envelope
 
 BANNED_TOKENS = ["R26", "R27", "Cluster11", "11C"]
 
@@ -56,9 +56,14 @@ def test_ordinary_voice_keeps_complete_direct_answer(context, suppressed, text):
     assert shape.max_sentence_count is None
     assert trace["resolved_shape"]["max_sentence_count"] is None
     assert shape.spoken_output and shape.concise_first_answer and shape.avoid_markdown
-    assert "one or two short sentences before adding detail" in (
+    guidance = build_style_guidance_block(style, style_trace) + (
         build_response_shape_guidance_block(shape, trace)
     )
+    assert "one or two short sentences" not in guidance
+    assert "analogies" not in guidance and "technical detail light" not in guidance
+    assert guidance.count("spoken delivery") == 1
+    assert guidance.count("answer before") == 1
+    assert "minimal formatting" in guidance
     assert enforcement["length_clamped"] is False
     assert enforcement["removed_segment_count"] == (2 if suppressed else 1)
     assert enforcement["reason_codes"] == (

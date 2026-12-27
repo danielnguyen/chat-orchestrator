@@ -100,10 +100,9 @@ def resolve_style_envelope(
         source_fields.append("surface_context.surface_type")
 
     if spoken_output or active_task_mode:
-        heuristic_updates.update(
-            sentence_length="short", playfulness_budget="none",
-            analogy_density="none", technical_density="low",
-        )
+        heuristic_updates.update(sentence_length="short", playfulness_budget="none")
+    if active_task_mode or (spoken_output and surface_type != "voice"):
+        heuristic_updates.update(analogy_density="none", technical_density="low")
     if spoken_output:
         source_fields.append("surface_context.spoken_output")
     if active_task_mode:
@@ -207,26 +206,21 @@ def build_style_guidance_block(envelope: StyleEnvelope, trace: dict[str, Any]) -
             "- Keep the response compact and easy to scan in text without using "
             "speech-style phrasing."
         )
-    if flags.get("spoken_output"):
-        lines.append(
-            "- Write for spoken delivery with short, speakable sentences and minimal formatting."
-        )
-    if flags.get("active_task_mode"):
-        lines.append("- Lead with the answer, keep cognitive load low, and avoid optional detours.")
-
     if envelope.directness == "high":
         lines.append("- Be direct and decisive.")
     elif envelope.directness == "low":
         lines.append("- Use a gentler, less forceful tone.")
 
-    if envelope.sentence_length == "short" and not flags.get("spoken_output"):
+    if envelope.sentence_length == "short":
         lines.append("- Prefer short sentences.")
     elif envelope.sentence_length == "medium" and not flags.get("text_compact"):
         lines.append("- Keep sentences moderately concise.")
 
     if envelope.analogy_density == "none":
         lines.append("- Avoid analogies unless they are necessary.")
-    elif envelope.analogy_density == "low":
+    elif envelope.analogy_density == "low" and (
+        not flags.get("spoken_output") or "analogy_density" in envelope.model_fields_set
+    ):
         lines.append("- Use analogies sparingly.")
 
     if envelope.technical_density == "low":

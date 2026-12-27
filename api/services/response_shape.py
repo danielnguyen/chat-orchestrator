@@ -112,7 +112,7 @@ def resolve_response_shape(
                              else "surface")
 
     max_sentence_count: int | None = None
-    # Ordinary voice brevity is guidance; attention limits are resolved separately.
+    # Ordinary voice has no sentence bound; attention limits are resolved separately.
     # Keep the existing sentence bounds for other spoken surfaces.
     if spoken_output and surface_type != "voice":
         max_sentence_count = 2
@@ -255,8 +255,9 @@ def build_response_shape_guidance_block(shape: ResponseShape, trace: dict[str, A
         )
 
     if (trace.get("runtime_presence") or {}).get("applied") is True:
+        if not shape.concise_first_answer:
+            lines.append("- Answer the user's request directly.")
         lines.extend([
-            "- Answer the user's request directly.",
             "- Omit optional proactive suggestions, invitations, social asides, unrelated "
             "detours, and unnecessary follow-up prompts.",
             "- Preserve all information required to answer the request safely and correctly.",
@@ -282,11 +283,13 @@ def build_response_shape_guidance_block(shape: ResponseShape, trace: dict[str, A
     if shape.spoken_output:
         lines.extend(
             [
-                "- Write for spoken delivery with plain, speakable text.",
-                "- Prefer one or two short sentences before adding detail.",
+                "- Write for spoken delivery with clear, concise, speakable text "
+                "and minimal formatting.",
                 "- Avoid markdown-heavy formatting, tables, and long bullet lists.",
             ]
         )
+        if shape.max_sentence_count is not None:
+            lines.append("- Prefer one or two short sentences before adding detail.")
 
     if shape.concise_first_answer:
         lines.append("- Lead with the answer before any supporting detail.")
