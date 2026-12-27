@@ -39,6 +39,7 @@ from clients.runtime import (
     validate_presence_response,
     validate_prior_assistant_message,
     validate_prior_response_continuation,
+    validate_profile_expression_governance,
     validate_return_snapshot,
     validate_timing_request,
     validate_timing_response,
@@ -221,7 +222,6 @@ from services.response_shape import (
 )
 from services.routing_contract import routing_trace_metadata
 from services.situated_presence import (
-    _compact_governance,
     derive_situated_surface_context,
     resolve_situated_presence,
     situated_presence_disabled_trace,
@@ -6737,7 +6737,9 @@ async def _resolve_interaction_governance(
 
     if "profile_expression_allowed" in result:
         try:
-            _compact_governance(result)
+            validate_profile_expression_governance(
+                result, surface_context=profile_expression_context,
+            )
         except ValueError:
             result.pop("profile_expression_allowed")
 

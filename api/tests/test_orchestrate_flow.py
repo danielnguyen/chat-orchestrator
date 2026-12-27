@@ -90,7 +90,7 @@ from services.orchestrate import (
     orchestrate_chat,
 )
 from services.prompt_budget import estimate_messages_tokens
-from test_runtime_client import _exposure_batch_response, _interrupt_lifecycle, _situated_response
+from test_runtime_client import _exposure_batch_response, _history_policy, _interrupt_lifecycle
 
 BANNED_TRACE_TOKENS = [
     "R26",
@@ -39660,26 +39660,32 @@ async def test_timing_ordinary_dispatch_branch_class(tmp_path, spoken, command, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_provider", [False, True])
-@pytest.mark.parametrize("posture,allow,attunement,raw,expected,saved", [
+@pytest.mark.parametrize("posture,allow,attunement,raw,expected,saved,defect", [
     ("playful", True, "none", "Haha, tiny list. Check the first item.",
-     "Haha, tiny list. Check the first item.", None),
+     "Haha, tiny list. Check the first item.", None, None),
     ("brief", False, "brief", "That is rough. Check the backup first.",
-     "That is rough. Check the backup first.", None),
+     "That is rough. Check the backup first.", None, None),
     ("tactical", False, "none", "Haha, that's hilarious. Stop there. Check the logs first.",
-     "Stop there. Check the logs first.", None),
+     "Stop there. Check the logs first.", None, None),
     ("direct", False, "none", "By the way, a joke. Check the backup first.",
-     "Check the backup first.", None),
-    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. By the way, a detour.",
-     "Haha, deadlines hide well. Agree on an owner.", "medium"),
-    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. By the way, a detour.",
-     "Agree on an owner.", "none"),
+     "Check the backup first.", None, None),
+    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. "
+     "Just kidding. Haha! Haha, that is hilarious.",
+     "Haha, deadlines hide well. Agree on an owner.", "medium", None),
+    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. "
+     "Just kidding. Haha! Haha, that is hilarious.",
+     "Agree on an owner.", "none", None),
     ("playful", True, "none", "The answer is four. By the way, a detour.",
-     "The answer is four.", "absent"),
+     "The answer is four.", "absent", None),
     ("playful", True, "none", "The answer is four. By the way, a detour.",
-     "The answer is four.", "medium"),
+     "The answer is four.", "medium", None),
+    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner.",
+     "Agree on an owner.", "medium", "missing_field"),
+    ("direct", False, "none", "Agree on an owner.",
+     "Agree on an owner.", "medium", "confirmation"),
 ])
 async def test_situated_final_output_primary_and_fallback_persist_exact_enforced_answer(
-    tmp_path, fallback_provider, posture, allow, attunement, raw, expected, saved,
+    tmp_path, fallback_provider, posture, allow, attunement, raw, expected, saved, defect,
 ):
     rules, models = _write_default_route_files(tmp_path)
     if fallback_provider:
@@ -39706,34 +39712,33 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
         runtime.interaction_governance_response.update(
             request_id="rid-social-final", surface="voice",
         )
-        runtime.interaction_governance_response["result"]["profile_expression_allowed"] = True
+        runtime.interaction_governance_response["result"].update(
+            profile_expression_allowed=True, history_followup_policy=_history_policy(
+                status="not_applicable", intent=None, candidate_source=None, target_mode=None,
+                explanation_kind=None, history_lookup_allowed=False,
+                confidence_band="not_applicable", reason_codes=["no_candidate"],
+            ),
+        )
         runtime.situated_presence_response["result"]["profile_expression_allowed"] = True
+        runtime.restraint_response["result"].update(
+            restraint_policy="answer_normally", brevity_preferred=False,
+        )
     if playful_control:
         runtime.interaction_governance_response["result"].update(
             interaction_kind="joke_or_playful", response_posture="playful",
             commentary_allowed=True, humor_allowed=True,
         )
-        runtime.restraint_response["result"].update(
-            restraint_policy="answer_normally", brevity_preferred=False,
+        runtime.situated_presence_response = _situated_runtime_response(
+            commentary=False, humor=False, challenge="none", silence=True,
+            posture="silent_or_minimal", reason="surface_visibility_unknown",
         )
-        client = RuntimeClient("http://runtime.local", None)
-        original = runtime.evaluate_situated_presence
-
-        async def post(path, *, json):
-            await original(**json)
-            reply = _situated_response(json)
-            if json["surface_context"]["visibility"] == "unknown":
-                reply["result"].update(
-                    commentary_allowed=False, humor_allowed=False, challenge_allowed="none",
-                    silence_preferred=True, surface_allows_commentary=False,
-                    response_posture="silent_or_minimal", profile_expression_allowed=False,
-                    reason_summary=["surface_visibility_unknown", "surface_constraint_unknown",
-                                    "proactive_output_suppressed", "personalization_suppressed"],
-                )
-            return reply
-
-        client._post = post
-        runtime.evaluate_situated_presence = client.evaluate_situated_presence
+        runtime.situated_presence_response["result"].update(
+            surface_allows_commentary=False, profile_expression_allowed=False,
+        )
+    if defect == "missing_field":
+        runtime.interaction_governance_response["result"].pop("clarifying_question_allowed")
+    elif defect == "confirmation":
+        runtime.interaction_governance_response["result"]["requires_confirmation"] = True
 
     provider = FakeLiteLLM(fail_first=fallback_provider, content=raw)
     result = await orchestrate_chat(
@@ -39748,27 +39753,36 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
                                   "surface_category": "desktop_private"}})),
         memory_store=memory, litellm=provider, runtime=runtime,
         rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
-        interaction_governance_enabled=True, restraint_enabled=True,
+        interaction_governance_enabled=True, restraint_enabled=defect != "confirmation",
         response_action_mode="shadow", request_id="rid-social-final",
     )
     assert result["answer"] == expected
     if saved is not None:
         messages = str(provider.calls[-1]["messages"])
-        assert ("in-character wit" in messages) is (saved == "medium" and not playful_control)
-        assert ("Do not add jokes or playful commentary" in messages) is (saved == "none")
+        assert ("in-character wit" in messages) is (
+            saved == "medium" and not playful_control and defect is None
+        )
+        assert ("Do not add jokes or playful commentary" in messages) is (
+            saved == "none" or defect is not None
+        )
         assert runtime.interaction_governance_calls[0]["profile_expression_context"] == {
             "visibility": "private", "constraint": "normal",
         }
-        assert runtime.situated_presence_calls[0]["interaction_governance"][
-            "profile_expression_allowed"] is True
+        if defect != "confirmation":
+            assert runtime.situated_presence_calls[0]["interaction_governance"].get(
+                "profile_expression_allowed") is (True if defect is None else None)
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [expected]
     assert len(provider.calls) == (2 if fallback_provider else 1)
-    assert len(runtime.situated_presence_calls) == 1
-    assert (runtime.call_order.index("interaction_governance")
-            < runtime.call_order.index("restraint"))
-    assert runtime.call_order.index("restraint") < runtime.call_order.index("situated_presence")
+    assert len(runtime.situated_presence_calls) == (0 if defect == "confirmation" else 1)
+    if defect != "confirmation":
+        assert (runtime.call_order.index("interaction_governance")
+                < runtime.call_order.index("restraint"))
+        assert runtime.call_order.index("restraint") < runtime.call_order.index("situated_presence")
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
     if playful_control:
+        assert runtime.situated_presence_calls[0]["surface_context"] == {
+            "visibility": "unknown", "constraint": "unknown",
+        }
         policy = trace["situated_presence"]
         assert policy["status"] == "included"
         assert policy["commentary_allowed"] is policy["humor_allowed"] is False

@@ -1466,7 +1466,7 @@ def _optional_uuid_ids_equivalent(actual: Any, expected: str | None) -> bool:
         return False
 
 
-class _HistoryFollowupPolicy(BaseModel):
+class _HistoryFollowupPolicyShape(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     status: str
@@ -1483,7 +1483,7 @@ class _HistoryFollowupPolicy(BaseModel):
     reason_codes: list[str] = Field(min_length=1, max_length=4)
 
     @model_validator(mode="after")
-    def validate_closed_policy(self):
+    def validate_labels(self):
         if self.status not in {
             "not_applicable",
             "accepted",
@@ -1508,6 +1508,12 @@ class _HistoryFollowupPolicy(BaseModel):
             raise ValueError("history_policy_reason_code_invalid")
         if len(self.reason_codes) != len(set(self.reason_codes)):
             raise ValueError("history_policy_reason_codes_duplicate")
+        return self
+
+
+class _HistoryFollowupPolicy(_HistoryFollowupPolicyShape):
+    @model_validator(mode="after")
+    def validate_closed_policy(self):
         projection = _HISTORY_PROJECTION.get(self.intent or "")
         if projection is None:
             if self.explanation_kind is not None or self.acquisition_question is not None:
@@ -1586,6 +1592,52 @@ class _HistoryFollowupPolicy(BaseModel):
         ):
             raise ValueError("not_applicable_history_policy_inconsistent")
         return self
+
+
+def validate_profile_expression_governance(
+    result: dict[str, Any], *, surface_context: dict[str, str],
+) -> None:
+    """Admit the negotiated extension only on a complete, consistent CR result."""
+    _strict_situated_projection(
+        result,
+        expected_keys={
+            "interaction_kind", "tension_level", "literal_command_confidence",
+            "commentary_allowed", "humor_allowed", "clarifying_question_allowed",
+            "action_allowed", "requires_confirmation", "persona_scope_hint",
+            "privacy_sensitivity_hint", "response_posture", "confidence", "reason_summary",
+            "history_followup_policy", "profile_expression_allowed",
+        },
+        labels={
+            "interaction_kind": _SITUATED_INTERACTION_KINDS,
+            "tension_level": _SITUATED_TENSION_LEVELS,
+            "privacy_sensitivity_hint": _SITUATED_PRIVACY_HINTS,
+            "response_posture": _SITUATED_RESPONSE_POSTURES,
+        },
+        booleans={"commentary_allowed", "humor_allowed", "clarifying_question_allowed",
+                  "action_allowed", "requires_confirmation", "profile_expression_allowed"},
+        confidence=True,
+    )
+    literal_confidence = result["literal_command_confidence"]
+    persona = result["persona_scope_hint"]
+    reasons = result["reason_summary"]
+    if (
+        not isinstance(literal_confidence, float) or not 0.0 <= literal_confidence <= 1.0
+        or (persona is not None and (not isinstance(persona, str) or len(persona) > 64))
+        or not isinstance(reasons, list) or len(reasons) > 8
+        or any(not isinstance(reason, str) or not 1 <= len(reason) <= 64 for reason in reasons)
+    ):
+        raise ValueError("profile_expression_governance_invalid")
+    _HistoryFollowupPolicyShape.model_validate(result["history_followup_policy"])
+    # A positive extension cannot contradict CR's existing restrictive decisions.
+    if result["profile_expression_allowed"] and (
+        surface_context != {"visibility": "private", "constraint": "normal"}
+        or result["interaction_kind"] not in {"question", "brainstorm", "joke_or_playful"}
+        or result["tension_level"] != "low"
+        or result["privacy_sensitivity_hint"] != "normal"
+        or result["confidence"] < 0.60
+        or result["action_allowed"] or result["requires_confirmation"]
+    ):
+        raise ValueError("profile_expression_governance_inconsistent")
 
 
 def validate_history_followup_policy_response(

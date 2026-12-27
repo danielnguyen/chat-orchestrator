@@ -349,11 +349,15 @@ def enforce_situated_presence_output(
         segment_reasons: list[str] = []
         if not protected:
             lowered = stripped.lower().replace("’", "'")
-            if (not profile_expression_allowed and policy.get("humor_allowed") is not True
-                    and re.match(
+            humor = re.match(
                 r"^(?:(?:lol|lmao|ha(?:ha)+|hehe)\b|just kidding\b|"
                 r"that(?:'s| is) hilarious\b|[😂🤣])", lowered,
-            )):
+            )
+            # Only an opening marker attached to answer text can use the expression grant.
+            if policy.get("humor_allowed") is not True and humor and (
+                not profile_expression_allowed or index > 0
+                or not re.search(r"\w", lowered[humor.end():])
+            ):
                 segment_reasons.append("humor_disallowed")
             if suppress_commentary and re.match(
                 r"^(?:by the way|side note|random thought|fun fact)\b", lowered,
