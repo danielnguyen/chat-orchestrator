@@ -47,7 +47,7 @@ def style_trace_metadata(
 
 
 def resolve_style_envelope(
-    payload: dict[str, Any], profile: dict[str, Any]
+    payload: dict[str, Any], profile: dict[str, Any], *, profile_expression_allowed: bool = False,
 ) -> tuple[StyleEnvelope, dict[str, Any]]:
     surface_context = payload.get("surface_context") or {}
     if not isinstance(surface_context, dict):
@@ -68,6 +68,11 @@ def resolve_style_envelope(
     interaction_mode = surface_context.get("interaction_mode")
     spoken_output = surface_context.get("spoken_output")
     active_task_mode = bool(surface_context.get("active_task_mode"))
+    saved_playfulness = profile_style.get("playfulness_budget")
+    profile_expression_allowed = (
+        profile_expression_allowed is True and saved_playfulness in {"low", "medium"}
+        and requested_style.get("playfulness_budget") != "none" and not active_task_mode
+    )
 
     if interaction_mode is None and surface_type in VOICE_SURFACES:
         interaction_mode = "voice_mediated"
@@ -82,6 +87,7 @@ def resolve_style_envelope(
         "text_compact": surface_type in TEXT_COMPACT_SURFACES and not spoken_output,
         "spoken_output": spoken_output,
         "active_task_mode": active_task_mode,
+        "profile_expression_allowed": profile_expression_allowed,
     }
 
     if guidance_flags["text_compact"]:
@@ -92,7 +98,7 @@ def resolve_style_envelope(
         heuristic_updates.update(
             {
                 "sentence_length": "short",
-                "playfulness_budget": "none",
+                "playfulness_budget": saved_playfulness if profile_expression_allowed else "none",
                 "analogy_density": "none",
                 "technical_density": "low",
             }
@@ -117,6 +123,14 @@ def resolve_style_envelope(
     if requested_style:
         resolved = resolved.model_copy(update=requested_style)
         source_fields.append("surface_context.style_envelope")
+
+    if saved_playfulness == "none":
+        resolved = resolved.model_copy(update={"playfulness_budget": "none"})
+    elif profile_expression_allowed:
+        resolved = resolved.model_copy(update={
+            "playfulness_budget": ("low" if requested_style.get("playfulness_budget") == "low"
+                                   else saved_playfulness),
+        })
 
     included = bool(profile_style or heuristic_updates or requested_style)
     trace = style_trace_metadata(
@@ -143,9 +157,10 @@ def clamp_style_envelope(
     updates: dict[str, Any] = {}
     humor_allowed = situated_presence.get("humor_allowed") is True
     playfulness = envelope.playfulness_budget
-    if not humor_allowed:
+    expression_allowed = trace.get("guidance_flags", {}).get("profile_expression_allowed") is True
+    if not humor_allowed and not expression_allowed:
         updates["playfulness_budget"] = "none"
-    elif playfulness == "medium":
+    elif playfulness == "medium" and not expression_allowed:
         updates["playfulness_budget"] = "low"
 
     challenge = situated_presence.get("challenge_allowed")
@@ -165,8 +180,6 @@ def clamp_style_envelope(
         )
     elif posture in {"brief", "silent_or_minimal"}:
         updates.update({"sentence_length": "short", "analogy_density": "none"})
-        if not humor_allowed:
-            updates["playfulness_budget"] = "none"
 
     resolved = envelope.model_copy(update=updates)
     after = resolved.model_dump()
@@ -227,7 +240,13 @@ def build_style_guidance_block(envelope: StyleEnvelope, trace: dict[str, Any]) -
     elif envelope.technical_density == "high":
         lines.append("- Include technical detail when it materially helps.")
 
-    if envelope.playfulness_budget == "none":
+    if flags.get("profile_expression_allowed"):
+        frequency = "Occasional" if envelope.playfulness_budget == "low" else "More frequent"
+        lines.append(
+            f"- {frequency} in-character wit within the requested answer is permitted; "
+            "do not force jokes or add asides."
+        )
+    elif envelope.playfulness_budget == "none":
         lines.append("- Skip playful flourishes.")
     elif envelope.playfulness_budget == "medium":
         lines.append("- Light playfulness is acceptable when it fits the user request.")

@@ -307,7 +307,7 @@ def review_response(review_input: ResponseReviewInput) -> ResponseReview:
 
 
 def enforce_situated_presence_output(
-    candidate_text: str, policy: dict[str, Any] | None,
+    candidate_text: str, policy: dict[str, Any] | None, *, profile_expression_allowed: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Remove explicit optional social segments under the resolved presentation policy.
 
@@ -349,10 +349,11 @@ def enforce_situated_presence_output(
         segment_reasons: list[str] = []
         if not protected:
             lowered = stripped.lower().replace("’", "'")
-            if policy.get("humor_allowed") is not True and re.match(
+            if (not profile_expression_allowed and policy.get("humor_allowed") is not True
+                    and re.match(
                 r"^(?:(?:lol|lmao|ha(?:ha)+|hehe)\b|just kidding\b|"
                 r"that(?:'s| is) hilarious\b|[😂🤣])", lowered,
-            ):
+            )):
                 segment_reasons.append("humor_disallowed")
             if suppress_commentary and re.match(
                 r"^(?:by the way|side note|random thought|fun fact)\b", lowered,

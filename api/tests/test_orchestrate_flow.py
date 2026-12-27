@@ -39660,18 +39660,22 @@ async def test_timing_ordinary_dispatch_branch_class(tmp_path, spoken, command, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_provider", [False, True])
-@pytest.mark.parametrize("posture,allow,attunement,raw,expected", [
+@pytest.mark.parametrize("posture,allow,attunement,raw,expected,saved", [
     ("playful", True, "none", "Haha, tiny list. Check the first item.",
-     "Haha, tiny list. Check the first item."),
+     "Haha, tiny list. Check the first item.", None),
     ("brief", False, "brief", "That is rough. Check the backup first.",
-     "That is rough. Check the backup first."),
+     "That is rough. Check the backup first.", None),
     ("tactical", False, "none", "Haha, that's hilarious. Stop there. Check the logs first.",
-     "Stop there. Check the logs first."),
+     "Stop there. Check the logs first.", None),
     ("direct", False, "none", "By the way, a joke. Check the backup first.",
-     "Check the backup first."),
+     "Check the backup first.", None),
+    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. By the way, a detour.",
+     "Haha, deadlines hide well. Agree on an owner.", "medium"),
+    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. By the way, a detour.",
+     "Agree on an owner.", "none"),
 ])
 async def test_situated_final_output_primary_and_fallback_persist_exact_enforced_answer(
-    tmp_path, fallback_provider, posture, allow, attunement, raw, expected,
+    tmp_path, fallback_provider, posture, allow, attunement, raw, expected, saved,
 ):
     rules, models = _write_default_route_files(tmp_path)
     if fallback_provider:
@@ -39685,15 +39689,44 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
     runtime = FakeRuntime(situated_presence_response=_situated_runtime_response(
         commentary=allow, humor=allow, attunement=attunement, posture=posture,
     ))
+    if saved is not None:
+        resolve = memory.resolve_profile
+
+        async def profile(**kwargs):
+            resolved = await resolve(**kwargs)
+            resolved["response_style"] = {"playfulness_budget": saved}
+            return resolved
+
+        memory.resolve_profile = profile
+        runtime.interaction_governance_response.update(
+            request_id="rid-social-final", surface="voice",
+        )
+        runtime.interaction_governance_response["result"]["profile_expression_allowed"] = True
+        runtime.situated_presence_response["result"]["profile_expression_allowed"] = True
     provider = FakeLiteLLM(fail_first=fallback_provider, content=raw)
     result = await orchestrate_chat(
         payload=_base_payload(conversation_id="conv-1",
-                              surface_context={"surface_category": "desktop_private"}),
+                              surface="voice" if saved else "vscode",
+                              client_id="voice:home-assistant" if saved else "vscode",
+                              scene="companion",
+                              messages=[{"role": "user",
+                                         "content": "What makes a deadline credible?"}],
+                              **({} if saved else {"surface_context": {
+                                  "surface_category": "desktop_private"}})),
         memory_store=memory, litellm=provider, runtime=runtime,
         rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
         interaction_governance_enabled=True, restraint_enabled=True,
         response_action_mode="shadow", request_id="rid-social-final",
     )
+    if saved is not None:
+        messages = str(provider.calls[-1]["messages"])
+        assert ("in-character wit" in messages) is (saved == "medium")
+        assert ("Do not add jokes or playful commentary" in messages) is (saved == "none")
+        assert runtime.interaction_governance_calls[0]["profile_expression_context"] == {
+            "visibility": "private", "constraint": "normal",
+        }
+        assert runtime.situated_presence_calls[0]["interaction_governance"][
+            "profile_expression_allowed"] is True
     assert result["answer"] == expected
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [expected]
     assert len(provider.calls) == (2 if fallback_provider else 1)

@@ -1276,7 +1276,22 @@ def _validate_situated_presence_response(
         "reason_summary",
         "policy_version",
     }
+    negotiated = "profile_expression_allowed" in governance
+    if negotiated:
+        expected_result.add("profile_expression_allowed")
     if not isinstance(result, dict) or set(result) != expected_result:
+        raise RuntimeError("situated_presence_response_invalid")
+    if negotiated and (
+        type(result["profile_expression_allowed"]) is not bool
+        or (result["profile_expression_allowed"] and (
+            governance["profile_expression_allowed"] is not True
+            or not result.get("surface_allows_commentary")
+            or result.get("silence_preferred") is not False
+            or result.get("response_posture") not in {"direct", "reflective", "playful"}
+            or restraint["restraint_policy"] not in {"answer_normally", "suppress_proactive_output"}
+            or restraint["brevity_preferred"] or restraint["clarification_preferred"]
+        ))
+    ):
         raise RuntimeError("situated_presence_response_invalid")
     bool_fields = (
         "commentary_allowed",
@@ -1306,7 +1321,8 @@ def _validate_situated_presence_response(
         raise RuntimeError("situated_presence_response_invalid")
 
     if not _situated_presence_v1_result_is_coherent(
-        result=result,
+        result={key: value for key, value in result.items()
+                if key != "profile_expression_allowed"},
         surface_context=surface_context,
         governance=governance,
         restraint=restraint,
@@ -3424,6 +3440,7 @@ class RuntimeClient:
         recent_messages: list[dict[str, Any]] | None = None,
         surface_metadata_json: dict[str, Any] | None = None,
         history_followup_candidate: dict[str, Any] | None = None,
+        profile_expression_context: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "request_id": request_id,
@@ -3445,6 +3462,8 @@ class RuntimeClient:
             payload["recent_messages"] = recent_messages
         if surface_metadata_json is not None:
             payload["surface_metadata_json"] = surface_metadata_json
+        if profile_expression_context is not None:
+            payload["profile_expression_context"] = profile_expression_context
         if history_followup_candidate is not None:
             payload["history_followup_candidate"] = history_followup_candidate
         response = await self._post(
@@ -3636,9 +3655,12 @@ class RuntimeClient:
             booleans=set(),
             confidence=False,
         )
+        expression_keys = ({"profile_expression_allowed"}
+                           if "profile_expression_allowed" in interaction_governance else set())
         governance_projection = _strict_situated_projection(
             interaction_governance,
             expected_keys={
+                *expression_keys,
                 "interaction_kind",
                 "tension_level",
                 "commentary_allowed",
@@ -3656,6 +3678,7 @@ class RuntimeClient:
                 "response_posture": _SITUATED_RESPONSE_POSTURES,
             },
             booleans={
+                *expression_keys,
                 "commentary_allowed",
                 "humor_allowed",
                 "action_allowed",

@@ -221,6 +221,8 @@ from services.response_shape import (
 )
 from services.routing_contract import routing_trace_metadata
 from services.situated_presence import (
+    _compact_governance,
+    derive_situated_surface_context,
     resolve_situated_presence,
     situated_presence_disabled_trace,
 )
@@ -6657,6 +6659,7 @@ async def _resolve_interaction_governance(
     recent_messages: list[dict[str, str]],
     surface_metadata_json: dict[str, Any] | None,
     observe_turn_binding: bool = False,
+    profile_expression_context: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     if not enabled:
         return None, _interaction_governance_disabled_trace()
@@ -6683,6 +6686,7 @@ async def _resolve_interaction_governance(
             current_user_text=current_user_text or None,
             recent_messages=recent_messages,
             surface_metadata_json=surface_metadata_json,
+            profile_expression_context=profile_expression_context,
         )
     except Exception as e:
         return None, {
@@ -6715,16 +6719,34 @@ async def _resolve_interaction_governance(
             "omission_reason": "malformed_interaction_governance_response",
         }
 
+    turn_binding_validated = bool(runtime_session_id and runtime_turn_id) and all(
+        response.get(key) == value for key, value in {
+            "request_id": request_id, "owner_id": owner_id, "conversation_id": conversation_id,
+            "surface": surface, "runtime_session_id": runtime_session_id,
+            "runtime_turn_id": runtime_turn_id,
+        }.items()
+    )
+    result = dict(result)
+    if "profile_expression_allowed" in result and (
+        profile_expression_context is None or not turn_binding_validated
+        or type(result["profile_expression_allowed"]) is not bool
+        or set(response) != {"request_id", "owner_id", "conversation_id", "surface",
+                             "runtime_session_id", "runtime_turn_id", "result"}
+    ):
+        result.pop("profile_expression_allowed")
+
+    if "profile_expression_allowed" in result:
+        try:
+            _compact_governance(result)
+        except ValueError:
+            result.pop("profile_expression_allowed")
+
     reason_summary = result.get("reason_summary", [])
     if not isinstance(reason_summary, list):
         reason_summary = []
 
     return result, {
-        **({"turn_binding_validated": all(response.get(key) == value for key, value in {
-            "request_id": request_id, "owner_id": owner_id, "conversation_id": conversation_id,
-            "surface": surface, "runtime_session_id": runtime_session_id,
-            "runtime_turn_id": runtime_turn_id,
-        }.items())} if observe_turn_binding else {}),
+        **({"turn_binding_validated": turn_binding_validated} if observe_turn_binding else {}),
         "attempted": True,
         "status": "included",
         "included": True,
@@ -10060,6 +10082,9 @@ async def orchestrate_chat(
             recent_messages=recent_messages,
             surface_metadata_json=surface_metadata_json,
             observe_turn_binding=non_executing_conversation or on_processing_eligible is not None,
+            profile_expression_context=derive_situated_surface_context(
+                payload, normalize_surface=True,
+            )[0],
         )
         persona_containment, persona_containment_trace = await _resolve_persona_containment(
             runtime=runtime,
@@ -10256,20 +10281,6 @@ async def orchestrate_chat(
                 "profile_name": "unresolved", "selected_model": "not_called",
                 "answer": _CURRENT_INTERACTION_UNAVAILABLE, "status": "failed", "sources": [],
             }
-        situated_presence, situated_presence_trace = await resolve_situated_presence(
-            runtime=runtime,
-            interaction_governance_enabled=interaction_governance_enabled,
-            restraint_enabled=restraint_enabled,
-            request_id=request_id,
-            owner_id=payload["owner_id"],
-            conversation_id=conversation_id,
-            surface=surface,
-            runtime_session_id=runtime_session_trace.get("runtime_session_id"),
-            runtime_turn_id=turn_state_trace.get("runtime_turn_id"),
-            payload=payload,
-            interaction_governance=interaction_governance,
-            restraint=restraint,
-        )
         if persona_containment_enabled:
             relationship_projection = (
                 mandatory_policy.containment_policy.get("relationship_scope_projection")
@@ -10335,6 +10346,25 @@ async def orchestrate_chat(
             requested_profile=payload.get("requested_profile"),
             client_id=payload.get("client_id"),
         )
+        situated_presence, situated_presence_trace = await resolve_situated_presence(
+            runtime=runtime,
+            interaction_governance_enabled=interaction_governance_enabled,
+            restraint_enabled=restraint_enabled,
+            request_id=request_id,
+            owner_id=payload["owner_id"],
+            conversation_id=conversation_id,
+            surface=surface,
+            runtime_session_id=runtime_session_trace.get("runtime_session_id"),
+            runtime_turn_id=turn_state_trace.get("runtime_turn_id"),
+            payload=payload,
+            interaction_governance=interaction_governance,
+            restraint=restraint,
+            normalize_surface=(
+                (interaction_governance or {}).get("profile_expression_allowed") is True
+                and isinstance(profile.get("response_style"), dict)
+                and profile["response_style"].get("playfulness_budget") in {"low", "medium"}
+            ),
+        )
         effective_payload = apply_profile_to_request(profile, payload)
         # Conversational reads share the validated no-row default on known surfaces.
         # Presence, ambient listening and thread admission retain their own gates.
@@ -10358,7 +10388,16 @@ async def orchestrate_chat(
             effective_payload["retrieval"] = {
                 **(effective_payload.get("retrieval") or {}), "scope": "conversation",
             }
-        style_envelope, style_trace = resolve_style_envelope(effective_payload, profile)
+        style_envelope, style_trace = resolve_style_envelope(
+            effective_payload, profile,
+            profile_expression_allowed=(
+                (interaction_governance or {}).get("profile_expression_allowed") is True
+                and (not situated_presence_trace.get("activated") or (
+                    situated_presence_trace.get("status") == "included"
+                    and (situated_presence or {}).get("profile_expression_allowed") is True
+                ))
+            ),
+        )
         style_envelope, style_trace = clamp_style_envelope(
             style_envelope,
             style_trace,
@@ -14519,6 +14558,7 @@ async def orchestrate_chat(
         )
         answer, prompt.trace["situated_presence_enforcement"] = enforce_situated_presence_output(
             answer, None if preserve else situated_presence_trace,
+            profile_expression_allowed=style_trace["guidance_flags"]["profile_expression_allowed"],
         )
         answer, prompt.trace["runtime_presence_enforcement"] = enforce_runtime_presence_output(
             answer, None if preserve else runtime_presence_trace, response_shape_trace,
