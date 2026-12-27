@@ -46,6 +46,11 @@ def style_trace_metadata(
     }
 
 
+def profile_allows_wit(profile: dict[str, Any]) -> bool:
+    style = profile.get("response_style")
+    return isinstance(style, dict) and style.get("playfulness_budget") in ("low", "medium")
+
+
 def resolve_style_envelope(
     payload: dict[str, Any], profile: dict[str, Any], *, profile_expression_allowed: bool = False,
 ) -> tuple[StyleEnvelope, dict[str, Any]]:
@@ -70,7 +75,7 @@ def resolve_style_envelope(
     active_task_mode = bool(surface_context.get("active_task_mode"))
     saved_playfulness = profile_style.get("playfulness_budget")
     profile_expression_allowed = (
-        profile_expression_allowed is True and saved_playfulness in {"low", "medium"}
+        profile_expression_allowed is True and profile_allows_wit(profile)
         and requested_style.get("playfulness_budget") != "none" and not active_task_mode
     )
 
@@ -94,27 +99,15 @@ def resolve_style_envelope(
         heuristic_updates.update({"sentence_length": "medium", "formality_range": "neutral"})
         source_fields.append("surface_context.surface_type")
 
+    if spoken_output or active_task_mode:
+        heuristic_updates.update(
+            sentence_length="short", playfulness_budget="none",
+            analogy_density="none", technical_density="low",
+        )
     if spoken_output:
-        heuristic_updates.update(
-            {
-                "sentence_length": "short",
-                "playfulness_budget": saved_playfulness if profile_expression_allowed else "none",
-                "analogy_density": "none",
-                "technical_density": "low",
-            }
-        )
         source_fields.append("surface_context.spoken_output")
-
     if active_task_mode:
-        heuristic_updates.update(
-            {
-                "directness": "high",
-                "sentence_length": "short",
-                "playfulness_budget": "none",
-                "analogy_density": "none",
-                "technical_density": "low",
-            }
-        )
+        heuristic_updates["directness"] = "high"
         source_fields.append("surface_context.active_task_mode")
 
     if heuristic_updates:
@@ -158,10 +151,11 @@ def clamp_style_envelope(
     humor_allowed = situated_presence.get("humor_allowed") is True
     playfulness = envelope.playfulness_budget
     expression_allowed = trace.get("guidance_flags", {}).get("profile_expression_allowed") is True
-    if not humor_allowed and not expression_allowed:
-        updates["playfulness_budget"] = "none"
-    elif playfulness == "medium" and not expression_allowed:
-        updates["playfulness_budget"] = "low"
+    if not expression_allowed:
+        if not humor_allowed:
+            updates["playfulness_budget"] = "none"
+        elif playfulness == "medium":
+            updates["playfulness_budget"] = "low"
 
     challenge = situated_presence.get("challenge_allowed")
     if challenge == "none":

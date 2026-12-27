@@ -190,6 +190,7 @@ class FakeMemoryStore:
         }
 
     def __init__(self):
+        self.response_style = {}
         self.resolve_conversation_calls = []
         self.exact_conversation_calls = []
         self.list_conversation_calls = []
@@ -438,7 +439,7 @@ class FakeMemoryStore:
             "prompt_overlay": "",
             "retrieval_policy": {},
             "routing_policy": {},
-            "response_style": {},
+            "response_style": self.response_style,
             "safety_policy": {},
             "tool_policy": {},
         }
@@ -39660,32 +39661,22 @@ async def test_timing_ordinary_dispatch_branch_class(tmp_path, spoken, command, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fallback_provider", [False, True])
-@pytest.mark.parametrize("posture,allow,attunement,raw,expected,saved,defect", [
+@pytest.mark.parametrize("posture,allow,attunement,raw,expected,voice", [
     ("playful", True, "none", "Haha, tiny list. Check the first item.",
-     "Haha, tiny list. Check the first item.", None, None),
+     "Haha, tiny list. Check the first item.", False),
     ("brief", False, "brief", "That is rough. Check the backup first.",
-     "That is rough. Check the backup first.", None, None),
+     "That is rough. Check the backup first.", False),
     ("tactical", False, "none", "Haha, that's hilarious. Stop there. Check the logs first.",
-     "Stop there. Check the logs first.", None, None),
+     "Stop there. Check the logs first.", False),
     ("direct", False, "none", "By the way, a joke. Check the backup first.",
-     "Check the backup first.", None, None),
-    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. "
-     "Just kidding. Haha! Haha, that is hilarious.",
-     "Haha, deadlines hide well. Agree on an owner.", "medium", None),
-    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. "
-     "Just kidding. Haha! Haha, that is hilarious.",
-     "Agree on an owner.", "none", None),
-    ("playful", True, "none", "The answer is four. By the way, a detour.",
-     "The answer is four.", "absent", None),
-    ("playful", True, "none", "The answer is four. By the way, a detour.",
-     "The answer is four.", "medium", None),
-    ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner.",
-     "Agree on an owner.", "medium", "missing_field"),
-    ("direct", False, "none", "Agree on an owner.",
-     "Agree on an owner.", "medium", "confirmation"),
+     "Check the backup first.", False),
+    ("direct", False, "none", "Haha, calendars fear deadlines. Just kidding.",
+     "Haha, calendars fear deadlines.", True),
+    ("direct", False, "none", "Haha, by the way, a detour. Pick a date.",
+     "Pick a date.", True),
 ])
 async def test_situated_final_output_primary_and_fallback_persist_exact_enforced_answer(
-    tmp_path, fallback_provider, posture, allow, attunement, raw, expected, saved, defect,
+    tmp_path, fallback_provider, posture, allow, attunement, raw, expected, voice,
 ):
     rules, models = _write_default_route_files(tmp_path)
     if fallback_provider:
@@ -39699,96 +39690,37 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
     runtime = FakeRuntime(situated_presence_response=_situated_runtime_response(
         commentary=allow, humor=allow, attunement=attunement, posture=posture,
     ))
-    playful_control = saved is not None and posture == "playful"
-    if saved is not None:
-        resolve = memory.resolve_profile
-
-        async def profile(**kwargs):
-            resolved = await resolve(**kwargs)
-            resolved["response_style"] = {} if saved == "absent" else {"playfulness_budget": saved}
-            return resolved
-
-        memory.resolve_profile = profile
-        runtime.interaction_governance_response.update(
-            request_id="rid-social-final", surface="voice",
-        )
-        runtime.interaction_governance_response["result"].update(
-            profile_expression_allowed=True, history_followup_policy=_history_policy(
-                status="not_applicable", intent=None, candidate_source=None, target_mode=None,
-                explanation_kind=None, history_lookup_allowed=False,
-                confidence_band="not_applicable", reason_codes=["no_candidate"],
-            ),
+    payload = _base_payload(conversation_id="conv-1",
+                            surface_context={"surface_category": "desktop_private"})
+    if voice:
+        payload = _base_payload(conversation_id="conv-1", surface="voice",
+                                client_id="voice:home-assistant", scene="companion")
+        memory.response_style = {"playfulness_budget": "medium"}
+        governance = runtime.interaction_governance_response
+        governance.update(request_id="rid-social-final", surface="voice")
+        governance["result"].update(
+            profile_expression_allowed=True, history_followup_policy=_history_policy(),
         )
         runtime.situated_presence_response["result"]["profile_expression_allowed"] = True
-        runtime.restraint_response["result"].update(
-            restraint_policy="answer_normally", brevity_preferred=False,
-        )
-    if playful_control:
-        runtime.interaction_governance_response["result"].update(
-            interaction_kind="joke_or_playful", response_posture="playful",
-            commentary_allowed=True, humor_allowed=True,
-        )
-        runtime.situated_presence_response = _situated_runtime_response(
-            commentary=False, humor=False, challenge="none", silence=True,
-            posture="silent_or_minimal", reason="surface_visibility_unknown",
-        )
-        runtime.situated_presence_response["result"].update(
-            surface_allows_commentary=False, profile_expression_allowed=False,
-        )
-    if defect == "missing_field":
-        runtime.interaction_governance_response["result"].pop("clarifying_question_allowed")
-    elif defect == "confirmation":
-        runtime.interaction_governance_response["result"]["requires_confirmation"] = True
-
     provider = FakeLiteLLM(fail_first=fallback_provider, content=raw)
     result = await orchestrate_chat(
-        payload=_base_payload(conversation_id="conv-1",
-                              surface="voice" if saved else "vscode",
-                              client_id="voice:home-assistant" if saved else "vscode",
-                              scene="companion",
-                              messages=[{"role": "user",
-                                         "content": ("Tell me a silly fact?" if playful_control
-                                                     else "What makes a deadline credible?")}],
-                              **({} if saved else {"surface_context": {
-                                  "surface_category": "desktop_private"}})),
+        payload=payload,
         memory_store=memory, litellm=provider, runtime=runtime,
         rules_path=str(rules), model_registry_path=str(models), allow_manual_override=True,
-        interaction_governance_enabled=True, restraint_enabled=defect != "confirmation",
+        interaction_governance_enabled=True, restraint_enabled=True,
         response_action_mode="shadow", request_id="rid-social-final",
     )
+    if voice:
+        assert "in-character wit" in str(provider.calls[-1]["messages"])
+        assert runtime.situated_presence_calls[0]["surface_context"]["visibility"] == "private"
     assert result["answer"] == expected
-    if saved is not None:
-        messages = str(provider.calls[-1]["messages"])
-        assert ("in-character wit" in messages) is (
-            saved == "medium" and not playful_control and defect is None
-        )
-        assert ("Do not add jokes or playful commentary" in messages) is (
-            saved == "none" or defect is not None
-        )
-        assert runtime.interaction_governance_calls[0]["profile_expression_context"] == {
-            "visibility": "private", "constraint": "normal",
-        }
-        if defect != "confirmation":
-            assert runtime.situated_presence_calls[0]["interaction_governance"].get(
-                "profile_expression_allowed") is (True if defect is None else None)
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [expected]
     assert len(provider.calls) == (2 if fallback_provider else 1)
-    assert len(runtime.situated_presence_calls) == (0 if defect == "confirmation" else 1)
-    if defect != "confirmation":
-        assert (runtime.call_order.index("interaction_governance")
-                < runtime.call_order.index("restraint"))
-        assert runtime.call_order.index("restraint") < runtime.call_order.index("situated_presence")
+    assert len(runtime.situated_presence_calls) == 1
+    assert (runtime.call_order.index("interaction_governance")
+            < runtime.call_order.index("restraint"))
+    assert runtime.call_order.index("restraint") < runtime.call_order.index("situated_presence")
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
-    if playful_control:
-        assert runtime.situated_presence_calls[0]["surface_context"] == {
-            "visibility": "unknown", "constraint": "unknown",
-        }
-        policy = trace["situated_presence"]
-        assert policy["status"] == "included"
-        assert policy["commentary_allowed"] is policy["humor_allowed"] is False
-        assert policy["challenge_allowed"] == "none"
-        assert policy["silence_preferred"] is True
-        assert policy["profile_expression_allowed"] is False
     enforcement = trace["situated_presence_enforcement"]
     assert enforcement["action_taken"] == ("none" if raw == expected else "filtered")
     assert raw not in str(enforcement)

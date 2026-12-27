@@ -980,6 +980,16 @@ _SITUATED_REASON_ORDER = (
 )
 
 
+_GOVERNANCE_LABELS = {
+    "interaction_kind": _SITUATED_INTERACTION_KINDS,
+    "tension_level": _SITUATED_TENSION_LEVELS,
+    "privacy_sensitivity_hint": _SITUATED_PRIVACY_HINTS,
+    "response_posture": _SITUATED_RESPONSE_POSTURES,
+}
+_GOVERNANCE_BOOLEANS = {"commentary_allowed", "humor_allowed", "action_allowed",
+                        "requires_confirmation"}
+
+
 def _strict_situated_projection(
     value: Any,
     *,
@@ -1601,20 +1611,14 @@ def validate_profile_expression_governance(
     _strict_situated_projection(
         result,
         expected_keys={
-            "interaction_kind", "tension_level", "literal_command_confidence",
-            "commentary_allowed", "humor_allowed", "clarifying_question_allowed",
-            "action_allowed", "requires_confirmation", "persona_scope_hint",
-            "privacy_sensitivity_hint", "response_posture", "confidence", "reason_summary",
+            *_GOVERNANCE_LABELS, *_GOVERNANCE_BOOLEANS, "confidence", "literal_command_confidence",
+            "clarifying_question_allowed", "persona_scope_hint", "reason_summary",
             "history_followup_policy", "profile_expression_allowed",
         },
-        labels={
-            "interaction_kind": _SITUATED_INTERACTION_KINDS,
-            "tension_level": _SITUATED_TENSION_LEVELS,
-            "privacy_sensitivity_hint": _SITUATED_PRIVACY_HINTS,
-            "response_posture": _SITUATED_RESPONSE_POSTURES,
+        labels=_GOVERNANCE_LABELS,
+        booleans=_GOVERNANCE_BOOLEANS | {
+            "clarifying_question_allowed", "profile_expression_allowed",
         },
-        booleans={"commentary_allowed", "humor_allowed", "clarifying_question_allowed",
-                  "action_allowed", "requires_confirmation", "profile_expression_allowed"},
         confidence=True,
     )
     literal_confidence = result["literal_command_confidence"]
@@ -3707,35 +3711,14 @@ class RuntimeClient:
             booleans=set(),
             confidence=False,
         )
-        expression_keys = ({"profile_expression_allowed"}
-                           if "profile_expression_allowed" in interaction_governance else set())
+        booleans = _GOVERNANCE_BOOLEANS
+        if "profile_expression_allowed" in interaction_governance:
+            booleans = booleans | {"profile_expression_allowed"}
         governance_projection = _strict_situated_projection(
             interaction_governance,
-            expected_keys={
-                *expression_keys,
-                "interaction_kind",
-                "tension_level",
-                "commentary_allowed",
-                "humor_allowed",
-                "action_allowed",
-                "requires_confirmation",
-                "privacy_sensitivity_hint",
-                "response_posture",
-                "confidence",
-            },
-            labels={
-                "interaction_kind": _SITUATED_INTERACTION_KINDS,
-                "tension_level": _SITUATED_TENSION_LEVELS,
-                "privacy_sensitivity_hint": _SITUATED_PRIVACY_HINTS,
-                "response_posture": _SITUATED_RESPONSE_POSTURES,
-            },
-            booleans={
-                *expression_keys,
-                "commentary_allowed",
-                "humor_allowed",
-                "action_allowed",
-                "requires_confirmation",
-            },
+            expected_keys={*_GOVERNANCE_LABELS, *booleans, "confidence"},
+            labels=_GOVERNANCE_LABELS,
+            booleans=booleans,
             confidence=True,
         )
         restraint_projection = _strict_situated_projection(

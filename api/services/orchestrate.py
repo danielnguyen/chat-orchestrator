@@ -229,6 +229,7 @@ from services.situated_presence import (
 from services.style_envelope import (
     build_style_guidance_block,
     clamp_style_envelope,
+    profile_allows_wit,
     resolve_style_envelope,
 )
 from services.surface_presence import (
@@ -6719,28 +6720,24 @@ async def _resolve_interaction_governance(
             "omission_reason": "malformed_interaction_governance_response",
         }
 
+    binding = {
+        "request_id": request_id, "owner_id": owner_id, "conversation_id": conversation_id,
+        "surface": surface, "runtime_session_id": runtime_session_id,
+        "runtime_turn_id": runtime_turn_id,
+    }
     turn_binding_validated = bool(runtime_session_id and runtime_turn_id) and all(
-        response.get(key) == value for key, value in {
-            "request_id": request_id, "owner_id": owner_id, "conversation_id": conversation_id,
-            "surface": surface, "runtime_session_id": runtime_session_id,
-            "runtime_turn_id": runtime_turn_id,
-        }.items()
+        response.get(key) == value for key, value in binding.items()
     )
-    result = dict(result)
-    if "profile_expression_allowed" in result and (
-        profile_expression_context is None or not turn_binding_validated
-        or type(result["profile_expression_allowed"]) is not bool
-        or set(response) != {"request_id", "owner_id", "conversation_id", "surface",
-                             "runtime_session_id", "runtime_turn_id", "result"}
-    ):
-        result.pop("profile_expression_allowed")
-
     if "profile_expression_allowed" in result:
         try:
+            if (profile_expression_context is None or not turn_binding_validated
+                    or set(response) != {*binding, "result"}):
+                raise ValueError("unbound_profile_expression")
             validate_profile_expression_governance(
                 result, surface_context=profile_expression_context,
             )
         except ValueError:
+            result = dict(result)
             result.pop("profile_expression_allowed")
 
     reason_summary = result.get("reason_summary", [])
@@ -10348,6 +10345,8 @@ async def orchestrate_chat(
             requested_profile=payload.get("requested_profile"),
             client_id=payload.get("client_id"),
         )
+        governance = interaction_governance or {}
+        expression_granted = governance.get("profile_expression_allowed") is True
         situated_presence, situated_presence_trace = await resolve_situated_presence(
             runtime=runtime,
             interaction_governance_enabled=interaction_governance_enabled,
@@ -10362,11 +10361,9 @@ async def orchestrate_chat(
             interaction_governance=interaction_governance,
             restraint=restraint,
             normalize_surface=(
-                (interaction_governance or {}).get("profile_expression_allowed") is True
-                and interaction_governance.get("commentary_allowed") is False
-                and interaction_governance.get("humor_allowed") is False
-                and isinstance(profile.get("response_style"), dict)
-                and profile["response_style"].get("playfulness_budget") in {"low", "medium"}
+                expression_granted and profile_allows_wit(profile)
+                and governance.get("commentary_allowed") is False
+                and governance.get("humor_allowed") is False
             ),
         )
         effective_payload = apply_profile_to_request(profile, payload)
@@ -10395,8 +10392,7 @@ async def orchestrate_chat(
         style_envelope, style_trace = resolve_style_envelope(
             effective_payload, profile,
             profile_expression_allowed=(
-                (interaction_governance or {}).get("profile_expression_allowed") is True
-                and (not situated_presence_trace.get("activated") or (
+                expression_granted and (not situated_presence_trace.get("activated") or (
                     situated_presence_trace.get("status") == "included"
                     and (situated_presence or {}).get("profile_expression_allowed") is True
                 ))

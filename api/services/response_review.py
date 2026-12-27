@@ -306,6 +306,9 @@ def review_response(review_input: ResponseReviewInput) -> ResponseReview:
     )
 
 
+_LAUGHTER = re.compile(r"^(?:(?:(?:lol|lmao|ha(?:ha)+|hehe)\b|[😂🤣])[^\w😂🤣]*)+")
+
+
 def enforce_situated_presence_output(
     candidate_text: str, policy: dict[str, Any] | None, *, profile_expression_allowed: bool = False,
 ) -> tuple[str, dict[str, Any]]:
@@ -349,14 +352,13 @@ def enforce_situated_presence_output(
         segment_reasons: list[str] = []
         if not protected:
             lowered = stripped.lower().replace("’", "'")
-            humor = re.match(
-                r"^(?:(?:lol|lmao|ha(?:ha)+|hehe)\b|just kidding\b|"
-                r"that(?:'s| is) hilarious\b|[😂🤣])", lowered,
-            )
-            # Only an opening marker attached to answer text can use the expression grant.
-            if policy.get("humor_allowed") is not True and humor and (
-                not profile_expression_allowed or index > 0
-                or not re.search(r"\w", lowered[humor.end():])
+            # Inspect the answer behind a laugh without changing the retained text.
+            laughter = _LAUGHTER.match(lowered)
+            if profile_expression_allowed and index == 0 and laughter:
+                lowered = lowered[laughter.end():]
+            if policy.get("humor_allowed") is not True and (
+                (laughter and (index > 0 or not profile_expression_allowed or not lowered))
+                or re.match(r"^(?:just kidding\b|that(?:'s| is) hilarious\b)", lowered)
             ):
                 segment_reasons.append("humor_disallowed")
             if suppress_commentary and re.match(

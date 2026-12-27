@@ -3287,9 +3287,11 @@ async def test_situated_presence_posts_compact_projection_and_accepts_valid_resu
         request["interaction_governance"]["profile_expression_allowed"] = expression
     calls: list[tuple[str, dict[str, Any]]] = []
 
+    reply = _situated_response(request)
+
     async def fake_post(path: str, *, json: dict[str, Any]):
         calls.append((path, json))
-        return _situated_response(request)
+        return reply
 
     client._post = fake_post  # type: ignore[method-assign]
     response = await client.evaluate_situated_presence(**request)
@@ -3300,15 +3302,9 @@ async def test_situated_presence_posts_compact_projection_and_accepts_valid_resu
     assert "current_user_text" not in str(calls)
     assert "recent_messages" not in str(calls)
     if expression is False:
-        async def loosened_post(path, *, json):
-            reply = _situated_response(request)
-            reply["result"]["profile_expression_allowed"] = True
-            return reply
-
-        client._post = loosened_post
+        reply["result"]["profile_expression_allowed"] = True
         with pytest.raises(RuntimeError, match="situated_presence_response_invalid"):
             await client.evaluate_situated_presence(**request)
-
 
 
 @pytest.mark.asyncio
