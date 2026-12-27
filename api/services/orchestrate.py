@@ -10361,6 +10361,8 @@ async def orchestrate_chat(
             restraint=restraint,
             normalize_surface=(
                 (interaction_governance or {}).get("profile_expression_allowed") is True
+                and interaction_governance.get("commentary_allowed") is False
+                and interaction_governance.get("humor_allowed") is False
                 and isinstance(profile.get("response_style"), dict)
                 and profile["response_style"].get("playfulness_budget") in {"low", "medium"}
             ),

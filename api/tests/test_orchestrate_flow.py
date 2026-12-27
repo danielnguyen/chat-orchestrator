@@ -90,7 +90,7 @@ from services.orchestrate import (
     orchestrate_chat,
 )
 from services.prompt_budget import estimate_messages_tokens
-from test_runtime_client import _exposure_batch_response, _interrupt_lifecycle
+from test_runtime_client import _exposure_batch_response, _interrupt_lifecycle, _situated_response
 
 BANNED_TRACE_TOKENS = [
     "R26",
@@ -39673,6 +39673,10 @@ async def test_timing_ordinary_dispatch_branch_class(tmp_path, spoken, command, 
      "Haha, deadlines hide well. Agree on an owner.", "medium"),
     ("direct", False, "none", "Haha, deadlines hide well. Agree on an owner. By the way, a detour.",
      "Agree on an owner.", "none"),
+    ("playful", True, "none", "The answer is four. By the way, a detour.",
+     "The answer is four.", "absent"),
+    ("playful", True, "none", "The answer is four. By the way, a detour.",
+     "The answer is four.", "medium"),
 ])
 async def test_situated_final_output_primary_and_fallback_persist_exact_enforced_answer(
     tmp_path, fallback_provider, posture, allow, attunement, raw, expected, saved,
@@ -39689,12 +39693,13 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
     runtime = FakeRuntime(situated_presence_response=_situated_runtime_response(
         commentary=allow, humor=allow, attunement=attunement, posture=posture,
     ))
+    playful_control = saved is not None and posture == "playful"
     if saved is not None:
         resolve = memory.resolve_profile
 
         async def profile(**kwargs):
             resolved = await resolve(**kwargs)
-            resolved["response_style"] = {"playfulness_budget": saved}
+            resolved["response_style"] = {} if saved == "absent" else {"playfulness_budget": saved}
             return resolved
 
         memory.resolve_profile = profile
@@ -39703,6 +39708,33 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
         )
         runtime.interaction_governance_response["result"]["profile_expression_allowed"] = True
         runtime.situated_presence_response["result"]["profile_expression_allowed"] = True
+    if playful_control:
+        runtime.interaction_governance_response["result"].update(
+            interaction_kind="joke_or_playful", response_posture="playful",
+            commentary_allowed=True, humor_allowed=True,
+        )
+        runtime.restraint_response["result"].update(
+            restraint_policy="answer_normally", brevity_preferred=False,
+        )
+        client = RuntimeClient("http://runtime.local", None)
+        original = runtime.evaluate_situated_presence
+
+        async def post(path, *, json):
+            await original(**json)
+            reply = _situated_response(json)
+            if json["surface_context"]["visibility"] == "unknown":
+                reply["result"].update(
+                    commentary_allowed=False, humor_allowed=False, challenge_allowed="none",
+                    silence_preferred=True, surface_allows_commentary=False,
+                    response_posture="silent_or_minimal", profile_expression_allowed=False,
+                    reason_summary=["surface_visibility_unknown", "surface_constraint_unknown",
+                                    "proactive_output_suppressed", "personalization_suppressed"],
+                )
+            return reply
+
+        client._post = post
+        runtime.evaluate_situated_presence = client.evaluate_situated_presence
+
     provider = FakeLiteLLM(fail_first=fallback_provider, content=raw)
     result = await orchestrate_chat(
         payload=_base_payload(conversation_id="conv-1",
@@ -39710,7 +39742,8 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
                               client_id="voice:home-assistant" if saved else "vscode",
                               scene="companion",
                               messages=[{"role": "user",
-                                         "content": "What makes a deadline credible?"}],
+                                         "content": ("Tell me a silly fact?" if playful_control
+                                                     else "What makes a deadline credible?")}],
                               **({} if saved else {"surface_context": {
                                   "surface_category": "desktop_private"}})),
         memory_store=memory, litellm=provider, runtime=runtime,
@@ -39718,16 +39751,16 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
         interaction_governance_enabled=True, restraint_enabled=True,
         response_action_mode="shadow", request_id="rid-social-final",
     )
+    assert result["answer"] == expected
     if saved is not None:
         messages = str(provider.calls[-1]["messages"])
-        assert ("in-character wit" in messages) is (saved == "medium")
+        assert ("in-character wit" in messages) is (saved == "medium" and not playful_control)
         assert ("Do not add jokes or playful commentary" in messages) is (saved == "none")
         assert runtime.interaction_governance_calls[0]["profile_expression_context"] == {
             "visibility": "private", "constraint": "normal",
         }
         assert runtime.situated_presence_calls[0]["interaction_governance"][
             "profile_expression_allowed"] is True
-    assert result["answer"] == expected
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [expected]
     assert len(provider.calls) == (2 if fallback_provider else 1)
     assert len(runtime.situated_presence_calls) == 1
@@ -39735,6 +39768,13 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
             < runtime.call_order.index("restraint"))
     assert runtime.call_order.index("restraint") < runtime.call_order.index("situated_presence")
     trace = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"]
+    if playful_control:
+        policy = trace["situated_presence"]
+        assert policy["status"] == "included"
+        assert policy["commentary_allowed"] is policy["humor_allowed"] is False
+        assert policy["challenge_allowed"] == "none"
+        assert policy["silence_preferred"] is True
+        assert policy["profile_expression_allowed"] is False
     enforcement = trace["situated_presence_enforcement"]
     assert enforcement["action_taken"] == ("none" if raw == expected else "filtered")
     assert raw not in str(enforcement)
