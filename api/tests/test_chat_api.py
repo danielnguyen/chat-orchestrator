@@ -3738,6 +3738,16 @@ async def test_local_fact_save_in_authenticated_chat(
         if storage.failure:
             result = await chat('Another fact', arguments={'fact': 'Another fact'})
             assert result == prior_save_report(ref, expected)
+            if storage.failure == 'before_commit':
+                storage.failure, earlier = None, backend.value
+                assert await chat('save: Another fact') == local_preview(backend.value)
+                writes(1)
+                assert earlier['status'] == 'unknown' and backend.value['proposal_id'] != ref
+                assert await chat('yes') == _SAVED
+                assert storage.proof['proposal_id'] == backend.value['proposal_id']
+                assert storage.proof['summary'] == 'Another fact'
+                writes(2)
+                return
             assert await chat('save: Another fact') == result
             if storage.failure == 'lookup_unavailable':
                 storage.failure = None
