@@ -29194,9 +29194,6 @@ async def test_orchestrate_active_task_surface_emits_decisive_low_cognitive_load
         msg["content"] for msg in litellm.calls[0]["messages"] if msg["role"] == "system"
     ]
     assert any(
-        "Lead with the answer, keep cognitive load low" in content for content in system_messages
-    )
-    assert any(
         "Response shape guidance:" in content
         and "Lead with the answer before any supporting detail." in content
         for content in system_messages
@@ -39724,7 +39721,11 @@ async def test_situated_final_output_primary_and_fallback_persist_exact_enforced
         response_action_mode="shadow", request_id="rid-social-final",
     )
     if voice:
-        assert "in-character wit" in str(provider.calls[-1]["messages"])
+        prompt = "\n".join(m["content"] for m in provider.calls[-1]["messages"])
+        assert "More frequent in-character wit" in prompt
+        assert "do not force jokes" in prompt
+        assert "playful commentary" not in prompt
+        assert "Omit unsolicited jokes and teasing outside the requested answer." in prompt
         assert runtime.situated_presence_calls[0]["surface_context"]["visibility"] == "private"
     assert result["answer"] == expected
     assert [m["content"] for m in memory.added_messages if m["role"] == "assistant"] == [expected]

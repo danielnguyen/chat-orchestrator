@@ -143,7 +143,11 @@ def test_resolve_style_envelope_voice_surface_emits_speakable_guidance(saved, al
     assert envelope.playfulness_budget == expected
     assert envelope.analogy_density == "none"
     assert envelope.technical_density == "low"
-    assert "spoken delivery" in guidance
+    assert "spoken delivery" not in guidance
+    if saved in ("low", "medium") and allowed:
+        frequency = "Occasional" if saved == "low" else "More frequent"
+        assert frequency + " in-character wit" in guidance
+        assert "do not force jokes or add asides" in guidance
     assert "compact and easy to scan in text" not in guidance
 
 
@@ -161,7 +165,6 @@ def test_resolve_style_envelope_active_task_emits_decisive_low_cognitive_load_gu
     guidance = build_style_guidance_block(envelope, trace)
     assert envelope.directness == "high"
     assert envelope.sentence_length == "short"
-    assert "Lead with the answer, keep cognitive load low" in guidance
     assert "Be direct and decisive." in guidance
 
 

@@ -844,7 +844,7 @@ def build_interaction_governance_messages(
             lines.append("- Prefer direct operational help and next concrete steps.")
 
     if sanitized.get("humor_allowed") is False:
-        lines.append("- Do not add unsolicited jokes or playful commentary."
+        lines.append("- Omit unsolicited jokes and teasing outside the requested answer."
                      if profile_expression_allowed else "- Do not add jokes or playful commentary.")
     if sanitized.get("commentary_allowed") is False:
         lines.append("- Avoid extra meta-commentary.")

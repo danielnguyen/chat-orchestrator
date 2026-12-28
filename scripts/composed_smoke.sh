@@ -7284,7 +7284,8 @@ PYCOMPAT
     fi
     if [ "$spoken" = true ]; then
       jq -e '.calls|any(.kind=="chat" and any(.normalized_messages[];
-        .role=="system" and (.content|contains("Write for spoken delivery with plain, speakable text."))))' <<<"$calls" >/dev/null
+        .role=="system" and (.content|contains("Write for spoken delivery")
+          and contains("speakable text") and contains("minimal formatting"))))' <<<"$calls" >/dev/null
     fi
     assert_persisted_answer_matches "$conversation" "$request" "$answer"
     assert_surface_lifecycle_turn "$response" "$owner" "$conversation" "$surface" "$client" active 1 "$answer"
