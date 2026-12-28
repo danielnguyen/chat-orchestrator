@@ -1605,6 +1605,7 @@ def test_profile_expression_accepts_only_the_narrow_statement_fallback(history):
         ("history_followup_policy", {**history, "reason_codes": ["ambiguous_candidate"]}),
         ("history_followup_policy", {**history, "intent": "ambiguous_history_followup"}),
         ("history_followup_policy", {**history, "clarification_required": True}),
+        ("history_followup_policy", {**history, "confidence_band": "low"}),
     ):
         with pytest.raises(ValueError):
             validate_profile_expression_governance(

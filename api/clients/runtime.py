@@ -1643,6 +1643,7 @@ def validate_profile_expression_governance(
         and not history.history_lookup_allowed and not history.clarification_required
         and not history.new_verification_requested
         and not history.new_verification_allowed_after_history_resolution
+        and (history.candidate_source != "deterministic" or history.confidence_band == "high")
     )
     if ordinary_statement and result["profile_expression_allowed"]:
         if history.confidence_band == "not_applicable":
