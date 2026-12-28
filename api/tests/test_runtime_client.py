@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
-from clients.runtime import RuntimeClient
+from clients.runtime import RuntimeClient, validate_profile_expression_governance
 
 
 def _exposure_candidate(**overrides):
@@ -1573,6 +1573,48 @@ def _history_policy(**overrides):
     }
     policy.update(overrides)
     return policy
+
+
+@pytest.mark.parametrize("history", [
+    _history_policy(
+        status="not_applicable", intent=None, candidate_source=None, target_mode=None,
+        explanation_kind=None, history_lookup_allowed=False,
+        confidence_band="not_applicable", reason_codes=["no_candidate"],
+    ),
+    _history_policy(
+        status="not_applicable", intent="not_history_followup", explanation_kind=None,
+        history_lookup_allowed=False, reason_codes=["not_history_candidate"],
+    ),
+])
+def test_profile_expression_accepts_only_the_narrow_statement_fallback(history):
+    result = {
+        "interaction_kind": "ambiguous", "tension_level": "low",
+        "literal_command_confidence": 0.18, "commentary_allowed": False,
+        "humor_allowed": False, "clarifying_question_allowed": True,
+        "action_allowed": False, "requires_confirmation": False, "persona_scope_hint": None,
+        "privacy_sensitivity_hint": "normal", "response_posture": "silent_or_minimal",
+        "confidence": 0.45, "reason_summary": ["insufficient_signal"],
+        "profile_expression_allowed": True,
+        "history_followup_policy": history,
+    }
+    context = {"visibility": "private", "constraint": "normal"}
+    validate_profile_expression_governance(result, surface_context=context)
+    for field, value in (
+        ("confidence", 0.2), ("confidence", 0.8),
+        ("reason_summary", ["ambiguous_command"]), ("response_posture", "brief"),
+        ("history_followup_policy", {**history, "reason_codes": ["ambiguous_candidate"]}),
+        ("history_followup_policy", {**history, "intent": "ambiguous_history_followup"}),
+        ("history_followup_policy", {**history, "clarification_required": True}),
+        ("history_followup_policy", {**history, "confidence_band": "low"}),
+    ):
+        with pytest.raises(ValueError):
+            validate_profile_expression_governance(
+                {**result, field: value}, surface_context=context,
+            )
+    question = {**result, "interaction_kind": "question", "response_posture": "direct"}
+    with pytest.raises(ValueError):
+        validate_profile_expression_governance(question, surface_context=context)
+    validate_profile_expression_governance({**question, "confidence": 0.8}, surface_context=context)
 
 
 def _status_error(path: str, status_code: int) -> httpx.HTTPStatusError:
