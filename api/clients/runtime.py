@@ -1644,6 +1644,15 @@ def validate_profile_expression_governance(
         and not history.new_verification_requested
         and not history.new_verification_allowed_after_history_resolution
     )
+    if ordinary_statement and result["profile_expression_allowed"]:
+        if history.confidence_band == "not_applicable":
+            ordinary_statement = (
+                history.reason_codes == ["no_candidate"] and history.intent is None
+                and history.candidate_source is None and history.target_mode is None
+                and history.explanation_kind is None and history.acquisition_question is None
+            )
+        else:
+            _HistoryFollowupPolicy.model_validate(result["history_followup_policy"])
     # A positive extension cannot contradict CR's existing restrictive decisions.
     if result["profile_expression_allowed"] and (
         surface_context != {"visibility": "private", "constraint": "normal"}
