@@ -1631,14 +1631,28 @@ def validate_profile_expression_governance(
         or any(not isinstance(reason, str) or not 1 <= len(reason) <= 64 for reason in reasons)
     ):
         raise ValueError("profile_expression_governance_invalid")
-    _HistoryFollowupPolicyShape.model_validate(result["history_followup_policy"])
+    history = _HistoryFollowupPolicyShape.model_validate(result["history_followup_policy"])
+    ordinary_statement = (
+        result["interaction_kind"] == "ambiguous"
+        and result["response_posture"] == "silent_or_minimal"
+        and reasons == ["insufficient_signal"]
+        and result["confidence"] == 0.45
+        and result["clarifying_question_allowed"]
+        and not result["commentary_allowed"] and not result["humor_allowed"]
+        and history.status == "not_applicable"
+        and not history.history_lookup_allowed and not history.clarification_required
+        and not history.new_verification_requested
+        and not history.new_verification_allowed_after_history_resolution
+    )
     # A positive extension cannot contradict CR's existing restrictive decisions.
     if result["profile_expression_allowed"] and (
         surface_context != {"visibility": "private", "constraint": "normal"}
-        or result["interaction_kind"] not in {"question", "brainstorm", "joke_or_playful"}
+        or (not ordinary_statement and (
+            result["interaction_kind"] not in {"question", "brainstorm", "joke_or_playful"}
+            or result["confidence"] < 0.60
+        ))
         or result["tension_level"] != "low"
         or result["privacy_sensitivity_hint"] != "normal"
-        or result["confidence"] < 0.60
         or result["action_allowed"] or result["requires_confirmation"]
     ):
         raise ValueError("profile_expression_governance_inconsistent")
