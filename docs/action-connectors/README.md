@@ -390,5 +390,11 @@ structured confirmation contracts are unchanged.
 Before dispatch CO checks the current catalog, explicitly confirms the revision
 and asks CR to atomically consume approval. Only a valid dispatch reservation
 permits one MCP invocation. Timeouts, malformed results and lost outcome receipts
-remain uncertain; no retry occurs. Successful execution means the tool reported
-completion. Generic independent verification is unsupported.
+remain uncertain; no retry occurs. A valid non-error reply records `completed`
+with verification `unsupported`: it establishes that the invocation returned,
+not that the requested change happened. CO replies “The tool responded, but I
+couldn't confirm the change.” with at most one safe returned result link. Recovery
+uses the same neutral wording, without inventing a lost link. Only authoritative
+CR state supplies distinct partial or failed reports; MCP errors remain unknown.
+A later fresh proposal needs a matching canonical terminal report as well as
+CR's corresponding state, then its own preview and confirmation.

@@ -167,12 +167,13 @@ async def test_restart_revision_exact_arguments_and_duplicate(name, args):
     await fourth.recover(text="yes", recent=[{"role": "assistant", "content": third.answer}])
     assert gateway.calls == [revised]
     assert fourth.answer == (
-        "The tool reported completion.\n" + gateway.result["items"][0]["result_url"]
+        "The tool responded, but I couldn't confirm the change.\n"
+        + gateway.result["items"][0]["result_url"]
     )
     assert fourth.trace["verification_status"] == "unsupported"
     fifth = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
     await fifth.recover(text="yes", recent=[{"role": "assistant", "content": third.answer}])
-    assert gateway.calls == [revised] and "reported completion" in fifth.answer
+    assert gateway.calls == [revised] and "couldn't confirm the change" in fifth.answer
     assert [c["operation"] for c in backend.calls].count("dispatch") == 1
     await runtime.close()
 
@@ -183,7 +184,8 @@ def test_only_standalone_affirmation_can_confirm(text):
     assert reply_kind(text) == "other"
 
 
-@pytest.mark.parametrize("failure", ["dispatch", "outcome", "transport", "malformed", "schema"])
+@pytest.mark.parametrize("failure", ["dispatch", "outcome", "transport", "malformed",
+                                     "tool_error", "schema"])
 @pytest.mark.asyncio
 async def test_unknown_outcomes_and_catalog_change_never_retry(failure):
     name, args = CASES[0]
@@ -197,6 +199,8 @@ async def test_unknown_outcomes_and_catalog_change_never_retry(failure):
         backend.fail = failure
     elif failure == "schema":
         gateway.catalog = CatalogSnapshot()
+    elif failure == "tool_error":
+        gateway.result = {"status": "unavailable", "items": [], "reason_code": "mcp_tool_error"}
     else:
         gateway.result = TimeoutError() if failure == "transport" else {"status": "unavailable"}
     action = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
@@ -358,7 +362,7 @@ async def test_actual_cr_http_contract(name, args, tmp_path):
             ("Yes, but correct the requested field.", [
                 _ordinary_completion(_ordinary_call(tool, corrected, "revise")), final,
             ], "revision 2"),
-            ("yes", [], "reported completion"),
+            ("yes", [], "couldn't confirm the change"),
             ("yes", [], "no current change"),
         ]:
             result = await orchestrate_chat(
@@ -434,7 +438,8 @@ async def test_uncertain_history_prevents_automatic_replacement():
 
 
 @pytest.mark.parametrize("name,args", CASES)
-@pytest.mark.parametrize("loss", ["before_effect", "after_effect", "outcome", "final_reply"])
+@pytest.mark.parametrize("loss", ["before_effect", "after_effect", "outcome", "final_reply",
+                                  "partial", "failed"])
 @pytest.mark.asyncio
 async def test_lost_final_reply_cannot_prepare_replacement(name, args, loss):
     from services.mcp_actions import _COMPLETED, _UNKNOWN
@@ -463,6 +468,8 @@ async def test_lost_final_reply_cannot_prepare_replacement(name, args, loss):
     else:
         backend.fail = "outcome" if loss == "outcome" else None
         await action.execute()
+        if loss in {"partial", "failed"}:
+            backend.value["status"] = loss  # Authoritative recovery-only outcomes.
     await runtime.close()
     backend.fail = None
     runtime = backend.client()
@@ -470,7 +477,11 @@ async def test_lost_final_reply_cannot_prepare_replacement(name, args, loss):
     recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
     await recovered.recover(text="That timed out; try the same change again", recent=history)
     assert recovered.blocked
-    assert recovered.answer == (_COMPLETED if loss == "final_reply" else _UNKNOWN)
+    expected = actions._TERMINAL_REPORTS.get(
+        loss, _COMPLETED if loss == "final_reply" else _UNKNOWN,
+    )
+    assert recovered.answer == expected
+    assert "https://" not in recovered.answer
     await recovered.propose(gateway.catalog.tools[0], args)
     another = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
     await another.recover(text="yes", recent=history)
@@ -501,16 +512,28 @@ async def test_unresolvable_canonical_preview_blocks_replacement(reference):
     await runtime.close()
 
 
-@pytest.mark.parametrize("receipt", [
-    "The tool reported completion.",
-    "The tool reported completion. Independent verification is unsupported.",
-    "The tool reported completion.\nhttps://example.com/result",
+@pytest.mark.parametrize("state,receipt", [
+    ("completed", "The tool reported completion."),
+    ("completed", "The tool reported completion. Independent verification is unsupported."),
+    ("completed", "The tool reported completion.\nhttps://example.com/result"),
+    ("completed", "The tool responded, but I couldn't confirm the change."),
+    ("completed", "The tool responded, but I couldn't confirm the change.\nhttps://example.com/result"),
+    ("partial", "The earlier change was reported as partial. I couldn't confirm its effects."),
+    ("failed", "The earlier change was reported as failed. "
+     "I couldn't confirm whether it had any effect."),
+    ("cancelled", "The proposed change was cancelled. Nothing was sent."),
+    ("partial", "The tool reported completion."),
+    ("failed", "The earlier change was reported as partial. I couldn't confirm its effects."),
+    ("dispatch_unknown", "The tool reported completion."),
+    ("unknown", "The tool responded, but I couldn't confirm the change."),
+    ("unknown", "The earlier change was reported as partial. I couldn't confirm its effects."),
+    ("dispatch_unknown", "The earlier change was reported as failed. "
+     "I couldn't confirm whether it had any effect."),
 ])
-@pytest.mark.parametrize("state", ["dispatch_unknown", "completed", "cancelled"])
 @pytest.mark.parametrize("role", ["assistant", "user"])
 @pytest.mark.asyncio
 async def test_completion_prose_cannot_clear_unconfirmed_runtime_outcome(state, receipt, role):
-    from services.mcp_actions import _CANCELLED, _UNKNOWN
+    from services.mcp_actions import _UNKNOWN
 
     name, args = CASES[0]
     backend, gateway = ProposalHTTP(), Gateway(name, args)
@@ -521,7 +544,7 @@ async def test_completion_prose_cannot_clear_unconfirmed_runtime_outcome(state, 
     backend.value["status"] = state
     recent = [
         {"role": "assistant", "content": action.answer, "created_at": "1"},
-        {"role": role, "content": _CANCELLED if state == "cancelled" else receipt,
+        {"role": role, "content": receipt,
          "created_at": "2"},
     ]
     recent.extend([
@@ -530,31 +553,33 @@ async def test_completion_prose_cannot_clear_unconfirmed_runtime_outcome(state, 
     ])
     recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
     await recovered.recover(text="make a new change", recent=recent)
-    if state == "dispatch_unknown":
+    terminal = actions._TERMINAL_REPORTS.get(state)
+    matching = state == "completed" or receipt == terminal
+    if state in {"unknown", "dispatch_unknown"}:
         assert recovered.blocked and recovered.answer == _UNKNOWN
-    elif role == "user":
-        assert recovered.blocked
-        assert recovered.answer == (
-            _CANCELLED if state == "cancelled" else "The tool reported completion."
-        )
+    elif role == "user" or not matching:
+        assert recovered.blocked and recovered.answer == terminal
     else:
         assert not recovered.blocked and recovered.answer is None
+    await recovered.propose(gateway.catalog.tools[0], args)
+    assert sum(call["operation"] == "prepare" for call in backend.calls) == (
+        2 if role == "assistant" and matching else 1
+    )
     assert not gateway.calls
+    assert not any(call["operation"] == "dispatch" for call in backend.calls)
     await runtime.close()
 
 
-@pytest.mark.parametrize("state", ["completed", "cancelled"])
+@pytest.mark.parametrize("state", ["completed", "partial", "failed", "cancelled"])
 @pytest.mark.asyncio
 async def test_older_report_cannot_acknowledge_new_proposal(state):
-    from services.mcp_actions import _CANCELLED, _COMPLETED
-
     name, args = CASES[0]
     backend, gateway = ProposalHTTP(), Gateway(name, args)
     runtime = backend.client()
     await runtime.open()
     first = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
     await first.propose(gateway.catalog.tools[0], args)
-    terminal = _COMPLETED if state == "completed" else _CANCELLED
+    terminal = actions._TERMINAL_REPORTS[state]
     backend.value["status"] = state
     history = [
         {"role": "assistant", "content": first.answer, "created_at": "1"},
@@ -701,33 +726,40 @@ async def test_restored_read_cannot_clear_uncertain_effect(state):
     "The tool reported completion.\nhttps://example.com/result\nhttps://evil.example/",
     "The tool reported completion.\nhttps://user:password@example.com/result",
     "The tool reported completion.\n[Result](https://example.com/result)",
+    "The tool responded, but I couldn't confirm the change. Extra prose.",
+    "The tool responded, but I couldn't confirm the change.\nhttps://example.com/?token=secret",
+    "The tool responded, but I couldn't confirm the change.\nhttps://example.com/\nExtra prose",
+    "The earlier change was reported as partial. I couldn't confirm its effects. Extra prose.",
 ])
 def test_arbitrary_prose_and_links_are_not_terminal_receipts(receipt):
-    from services.mcp_actions import _COMPLETED, recovery_history
+    from services.mcp_actions import recovery_history
 
     reference, reports = recovery_history([
         {"content": receipt, "created_at": "2"},
         {"content": "Proposed change mcp_fixture, revision 1.\nDestination", "created_at": "1"},
     ])
-    assert reference == "mcp_fixture" and _COMPLETED not in reports
+    assert reference == "mcp_fixture" and not reports
 
 
-@pytest.mark.parametrize("url,visible", [
-    (None, False),
-    ("https://storage.example/container/result.txt?sv=2026-01-01&sp=r&se=2027-01-01"
+@pytest.mark.parametrize("payload,url,visible", [
+    ({"dry_run": True, "status": "preview"}, None, False),
+    ({"status": "queued"}, None, False),
+    ("Failed: no changes made", None, False),
+    ("Completed", None, False),
+    (None, "https://storage.example/container/result.txt?sv=2026-01-01&sp=r&se=2027-01-01"
      "&sig=synthetic-signing-secret", False),
-    ("https://storage.example/result?%73%69%67=synthetic-signing-secret", False),
-    ("https://storage.example/result#SIG=synthetic-signing-secret", False),
-    ("https://example.com/result?version=2&design=compact&signal=ready#range=A1", True),
+    (None, "https://storage.example/result?%73%69%67=synthetic-signing-secret", False),
+    (None, "https://storage.example/result#SIG=synthetic-signing-secret", False),
+    (None, "https://example.com/result?version=2&design=compact&signal=ready#range=A1", True),
 ])
 @pytest.mark.asyncio
-async def test_result_link_is_filtered_before_completion_and_recovers(url, visible):
+async def test_valid_reply_does_not_establish_effect_and_recovers(payload, url, visible, caplog):
     from services.mcp_actions import _COMPLETED
 
     name, args = CASES[0]
     backend, gateway = ProposalHTTP(), Gateway(name, args)
     gateway.result = MCPClient._project(types.CallToolResult(content=[types.TextContent(
-        type="text", text=json.dumps({"url": url}) if url else "Completed",
+        type="text", text=json.dumps({"url": url, "status": "preview"} if url else payload),
     )]), gateway.catalog.tools[0].name)
     assert gateway.result["items"][0]["result_url"] == (url if visible else None)
     runtime = backend.client()
@@ -740,6 +772,13 @@ async def test_result_link_is_filtered_before_completion_and_recovers(url, visib
         await action.recover(text="yes", recent=history)
         assert action.answer == _COMPLETED + ("\n" + url if visible else "")
         assert "synthetic-signing-secret" not in action.answer
+        assert action.trace == {"status": "completed", "external_call_count": 1,
+                                "verification_status": "unsupported"}
+        assert all(value not in caplog.text + json.dumps(action.trace) + action.answer
+                   for value in ("synthetic-signing-secret", "dry_run", "queued", "preview"))
+        outcome = next(call for call in backend.calls if call["operation"] == "outcome")
+        assert outcome["execution_status"] == "completed"
+        assert outcome["verification_status"] == "unsupported"
         assert backend.value["status"] == "completed"
         history.append({"role": "assistant", "content": action.answer, "created_at": "2"})
         recovered = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
@@ -1285,7 +1324,7 @@ async def test_colliding_remote_save_name_keeps_remote_execution(save_clients):
     await action.recover(text='yes', recent=confirmation_history(action.answer))
     assert gateway.calls == [arguments]
     assert not storage.calls
-    assert action.answer.startswith('The tool reported completion.')
+    assert action.answer.startswith("The tool responded, but I couldn't confirm the change.")
     assert action.trace['verification_status'] == 'unsupported'
 
 

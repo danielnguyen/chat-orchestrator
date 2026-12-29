@@ -2730,7 +2730,8 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                 assert "cancelled" in answer
             elif finish == "confirm":
                 assert answer == (
-                    "The tool reported completion.\n" + gateway.result["items"][0]["result_url"]
+                    "The tool responded, but I couldn't confirm the change.\n"
+                    + gateway.result["items"][0]["result_url"]
                 )
                 assert "unsupported" not in answer
             assert gateway.calls == expected_calls
@@ -2760,7 +2761,7 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                 assert sum(c["operation"] == "prepare" for c in backend.calls) == 2
                 assert gateway.calls == expected_calls
                 monkeypatch.setattr(main, "litellm", SequenceLiteLLM([]))
-                assert "reported completion" in await chat("yes"), validation_failures
+                assert "couldn't confirm the change" in await chat("yes"), validation_failures
                 expected_calls = [*expected_calls, args]
             duplicate = await chat("yes")
             assert ("unknown" if lost_final_reply else "no current change") in duplicate
