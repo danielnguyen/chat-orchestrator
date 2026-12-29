@@ -11841,6 +11841,18 @@ async def orchestrate_chat(
         privacy_prompt_suppressed = privacy_context_enabled and privacy_policy_requires_suppression(
             privacy_context
         )
+        # Keep canonical retrieval intact for evidence and confirmation consumers.
+        prompt_retrieval_bundle = {
+            **retrieval_bundle,
+            "bundle": {
+                **retrieval_bundle["bundle"],
+                "recent": [
+                    item for item in retrieval_bundle["bundle"].get("recent", [])
+                    if last_user_message_id is None
+                    or not _message_ids_equivalent(item.get("message_id"), last_user_message_id)
+                ],
+            },
+        }
         provider_retrieval_bundle = (
             _empty_retrieval_bundle(
                 request_id=request_id,
@@ -11848,7 +11860,7 @@ async def orchestrate_chat(
                 reason="privacy_prompt_suppression",
             )
             if privacy_prompt_suppressed
-            else retrieval_bundle
+            else prompt_retrieval_bundle
         )
         resume_context = _return_resume_context(
             turn_state_trace.get("return_after_gap"),
@@ -12436,7 +12448,7 @@ async def orchestrate_chat(
                             reason="privacy_prompt_suppression",
                         )
                         if privacy_prompt_suppressed
-                        else retrieval_bundle
+                        else prompt_retrieval_bundle
                     )
                     try:
                         prompt = assemble_prompt(
