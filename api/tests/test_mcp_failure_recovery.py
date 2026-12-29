@@ -5,7 +5,7 @@ import json
 
 import httpx
 import pytest
-from clients.mcp import CatalogSnapshot
+from clients.mcp import DISCOVER_MCP_TOOL, MCP_FAILURE_MESSAGES, CatalogSnapshot
 from services.orchestrate import _run_ordinary_reads
 from services.prompt_budget import estimate_provider_payload
 from test_chat_api import _delivery_post
@@ -74,7 +74,69 @@ async def test_sdk_failure_reaches_provider_without_false_denial(
     assert len(model_calls) == 2
     assert "PRIVATE" not in json.dumps(payloads) + json.dumps(trace)
     assert methods(protocol).count("tools/call") == 1
-    assert "cannot access your repository" not in answer["choices"][0]["message"]["content"]
+    assert answer["choices"][0]["message"]["content"] == MCP_FAILURE_MESSAGES[expected]
+
+
+async def test_invalid_read_recovers_small_category_totals_within_budget(protocol):
+    from test_mcp_actions import schema_for
+
+    broad = {"scope": "library", "category": "all", "detail": "full", "limit": 100}
+    protocol["catalog"] = [tool("library.read", schema_for(broad))]
+    gateway = client()
+    assert await gateway.refresh()
+    snapshot, model_calls = gateway.snapshot(), [{}]
+    name = snapshot.tools[0].name
+    totals = {"movies": 1234, "series": 567}
+
+    async def execute(name, arguments):
+        assert arguments["scope"] == "library"
+        protocol["result"] = {"content": [{"type": "image", "data": "aGVsbG8=",
+                                            "mimeType": "image/png"}]}
+        if arguments != broad:
+            assert arguments["detail"] == "minimal" and arguments["limit"] == 1
+            protocol["result"] = {"content": [{"type": "text", "text": json.dumps({
+                "total": totals[arguments["category"]], "rows": [{"id": 1}],
+                "complete": True, "degraded": False,
+            })}]}
+        return await gateway.call_tool(snapshot, name, arguments, request_id="totals")
+
+    async def infer(messages, tools):
+        assert estimate_provider_payload("model", messages, tools) <= 8000
+        receipts = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        if len(model_calls) == 1:
+            assert receipts[-1]["loaded"] == [name]
+            guidance = " ".join(m["content"] for m in messages if m["role"] == "system")
+            for term in ("totals or aggregates", "smallest sufficient", "filters",
+                         "page length", "incomplete coverage", "degraded sources",
+                         "read_personal_worksheet and check complete"):
+                assert term in guidance
+            response = _ordinary_completion(_ordinary_call(name, broad, "broad"))
+        elif len(model_calls) == 2:
+            assert receipts[-1]["reason_code"] == "mcp_invalid_data"
+            assert "smaller relevant read" in receipts[-1]["guidance"]
+            response = _ordinary_completion(*[_ordinary_call(name, {
+                **broad, "category": category, "detail": "minimal", "limit": 1,
+            }, category) for category in totals])
+        else:
+            assert tools == []
+            values = [json.loads(r["items"][0]["text"]) for r in receipts[-2:]]
+            assert all(len(v["rows"]) == 1 and v["complete"] for v in values)
+            response = {"choices": [{"message": {"content":
+                        f"{values[0]['total']} movies and {values[1]['total']} TV series."}}]}
+        model_calls.append({})
+        return response
+
+    answer, trace, sources = await _run_ordinary_reads(
+        completion=_ordinary_completion(_ordinary_call(
+            "discover_mcp_tools", {"names": [name]}, "discover")),
+        messages=[{"role": "user", "content": "How many movies and TV series are in my library?"}],
+        tools=[DISCOVER_MCP_TOOL], execute=execute, infer=infer, request_id="totals",
+        model_calls=model_calls, max_rounds=3, max_calls=5, max_inferences=4,
+        input_budget=8000, catalog=snapshot, model="model",
+    )
+    assert answer["choices"][0]["message"]["content"] == "1234 movies and 567 TV series."
+    assert trace["round_count"] == 3 and trace["call_count"] == 4 and len(model_calls) == 4
+    assert len(sources) == 2 and methods(protocol).count("tools/call") == 3
 
 
 @pytest.mark.parametrize("status,expected", [(400, "mcp_transport"), (401, "mcp_denied"),
