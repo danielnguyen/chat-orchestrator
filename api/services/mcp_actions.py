@@ -79,9 +79,19 @@ _RECOVERY_UNAVAILABLE = (
     "I could not safely recover or update the proposed change. "
     "No external write was attempted this turn. Its state must be checked again."
 )
-_COMPLETED = "The tool reported completion."
-_LEGACY_COMPLETED = _COMPLETED + " Independent verification is unsupported."
+_COMPLETED = "The tool responded, but I couldn't confirm the change."
+_LEGACY_COMPLETED = (
+    "The tool reported completion.",
+    "The tool reported completion. Independent verification is unsupported.",
+)
 _CANCELLED = "The proposed change was cancelled. Nothing was sent."
+_TERMINAL_REPORTS = {
+    "completed": _COMPLETED,
+    "partial": "The earlier change was reported as partial. I couldn't confirm its effects.",
+    "failed": ("The earlier change was reported as failed. "
+               "I couldn't confirm whether it had any effect."),
+    "cancelled": _CANCELLED,
+}
 _PREVIEW_REFERENCE = re.compile(
     r"^Proposed change ([A-Za-z0-9_-]{1,160}), revision [1-9][0-9]*\.\n"
 )
@@ -122,12 +132,15 @@ def recovery_history(assistants):
     reports = set()
     for text in messages:
         result = reported_save(text, reference)
-        if result or text == _CANCELLED:
-            reports.add(result or _CANCELLED)
-        elif text in (_COMPLETED, _LEGACY_COMPLETED):
-            reports.add(_COMPLETED)
-        elif text.startswith(_COMPLETED + "\n") and _safe_result_url(text.partition("\n")[2]):
-            reports.add(_COMPLETED)
+        if result:
+            reports.add(result)
+        else:
+            sentence, separator, url = text.partition("\n")
+            report = _COMPLETED if sentence in _LEGACY_COMPLETED else sentence
+            if report in _TERMINAL_REPORTS.values() and (
+                not separator or report == _COMPLETED and _safe_result_url(url)
+            ):
+                reports.add(report)
     if reference is None and reports.intersection(_SAVE_REPORTS):
         return "unknown", reports
     return reference, reports
@@ -356,9 +369,9 @@ class MCPActions:
                             self.answer = prior_save_report(retained_reference, self.answer)
                         return
                     self.pending = None
-                terminal = {"completed": _COMPLETED, "cancelled": _CANCELLED}.get(
-                    recovered["status"],
-                )
+                    if recovered["status"] != "cancelled":
+                        return
+                terminal = _TERMINAL_REPORTS.get(recovered["status"])
                 if terminal is None:
                     return
                 self.trace["status"] = recovered["status"]

@@ -1349,17 +1349,23 @@ private context when preparing a correction. Descriptors are not copied into
 traces. The `mcp_write` trace contains only bounded lifecycle status, external call
 count, unsupported verification status and an available bounded failure reason.
 
-Successful writes reply “The tool reported completion.” and, when available,
+A valid non-error write reply records `completed` with verification `unsupported`:
+the invocation returned, but its external effect is not established. CO replies
+“The tool responded, but I couldn't confirm the change.” and, when available,
 one safe direct result URL on the next line. The shared MCP projection selects
 an explicit destination field (`html_url`, `web_url`, `result_url`,
 `destination_url`, `permalink`, or `url`) from a bounded JSON result, its
 `result`/`data` envelope, or a standalone URL. It does not promote links from
 body prose, author metadata or instructions. URLs are never fetched, invented,
 or rendered under a tool-supplied label; credential-bearing URLs are omitted.
-No URL means just the completion sentence. Verification metadata stays internal.
-Legacy completion replies and new linked or unlinked replies remain recognizable
-in canonical history. Recovery from a lost reply reports completion without a
-link because CR does not retain the tool result.
+No URL means just the neutral sentence. A URL, preview, queued acknowledgement
+or arbitrary result text never establishes the effect. Verification metadata stays
+internal. Both historical completion sentences, historical linked replies and new
+linked or unlinked replies remain recognizable in canonical history. Recovery from
+a lost reply uses the same neutral sentence without a link because CR does not
+retain the tool result. Authoritative CR `partial` and `failed` outcomes receive
+distinct reports without claiming verification or absence of side effects; CO
+does not infer those states from MCP errors or result text.
 
 Discovery and preparation remain within the three-round, five-call,
 four-inference limits. Every inference, including correction and fallback,
@@ -1373,12 +1379,13 @@ The canonical preview retains CR's opaque proposal ID before confirmation can
 permit dispatch. If ID-free recovery finds no eligible proposal but history
 contains an unresolved preview, CO reads that ID within the current authorized
 scope. Consumed, unknown, missing or inaccessible state blocks a
-replacement; a recorded completion is reported without a second effect. This
-also covers process loss before the final assistant response was persisted.
-Once a matching terminal report follows that proposal's preview in canonical
-history, intervening conversation replies do not cause it to be repeated. CR must
-still confirm the terminal state; an older proposal's report cannot acknowledge
-a newer proposal or clear an uncertain outcome.
+replacement; a recorded completion is reported neutrally without another
+invocation. This also covers process loss before the final assistant response
+was persisted.
+Once a terminal report matching CR's authoritative state follows that proposal's
+preview in canonical history, intervening conversation replies do not cause it
+to be repeated. CR must still confirm the terminal state; an older proposal's
+report cannot acknowledge a newer proposal or clear an uncertain outcome.
 Arguments are always read from CR, never reconstructed from the preview. An
 older preview containing only a hashed reference fails closed if it cannot be
 resolved. Unknown outcomes still require checking the destination.
