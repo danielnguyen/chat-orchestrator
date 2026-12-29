@@ -44236,18 +44236,18 @@ async def test_recent_speaker_wire_roundtrip(
                 "owner_id", "role", "content", "client_id", "metadata", "message_id",
                 "policy_metadata", "history_root_lineage",
             }
+            body.setdefault("message_id", f"message-{len(saved) + 1}")
             saved.append(body)
-            return httpx.Response(200, json={
-                "message_id": body.get("message_id", f"message-{len(saved)}"),
-            })
+            return httpx.Response(200, json={"message_id": body["message_id"]})
         assert request.url.path == f"/v2/conversations/{conversation_id}/retrieve"
         assert body["containment_policy"]["enforcement_mode"] == "mandatory"
         recent = []
         for index, message in enumerate(saved):
-            item = {"message_id": f"message-{index + 1}", "owner_id": "owner",
+            message_id = message["message_id"]
+            item = {"message_id": message_id, "owner_id": "owner",
                     "conversation_id": conversation_id, "role": message["role"],
                     "content": message["content"], "evidence_role": "canonical",
-                    "source_ref": {"ref_type": "message", "ref_id": f"message-{index + 1}"},
+                    "source_ref": {"ref_type": "message", "ref_id": message_id},
                     "policy_metadata": _co2_policy_metadata()}
             reference = (message["metadata"] or {}).get("speaker_profile_ref")
             if expose_attribution and reference:
@@ -44279,7 +44279,7 @@ async def test_recent_speaker_wire_roundtrip(
     rules, models = _write_default_route_files(tmp_path)
     memory = SpeakerMemory()
     provider = FakeLiteLLM(content="The moon is made of imaginary marmalade.")
-    questions = ["Tell me a harmless moon joke.", "Who made that moon joke?",
+    questions = ["Tell me a harmless moon joke.", "Tell me a harmless moon joke.",
                  "What did Picard say?"]
     try:
         for index, name in enumerate(speakers):
@@ -44296,6 +44296,9 @@ async def test_recent_speaker_wire_roundtrip(
                 interaction_governance_enabled=True, persona_containment_enabled=True,
             )
             assert out["status"] == "ok", (out, memory.trace_calls)
+            dialogue = [m for m in provider.calls[-1]["messages"] if m["role"] != "system"]
+            assert [m["role"] for m in dialogue] == ["user", "assistant"] * index + ["user"]
+            assert [m["content"] for m in dialogue if m["role"] == "user"] == questions[:index + 1]
             assert len(runtime.persona_containment_calls) == 1
             boundary = memory.trace_calls[-1]["payload"]["retrieval"]["prompt_assembly"][
                 "result_boundary"
