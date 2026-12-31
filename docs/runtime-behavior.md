@@ -1374,11 +1374,13 @@ schemas or prepare a change, including a local save. Server-loaded pending
 revisions and standalone local saves retain their separate flows.
 
 Query discovery loads up to five matching schemas together. For `prepare_change`,
-it reserves one slot for the highest-ranked annotated write. Remaining matches
-keep query relevance first, using shared description terms with that write to
-break ties before tool name. This helps a related lookup survive competing reads;
-it does not establish a dependency or guarantee the model chooses it. Unmatched
-writes are excluded. Read-purpose ranking, explicit list/load and paging remain
+it reserves one slot for a relevant annotated write. A write must have the top
+query score or share additional description terms with the strongest matching
+reads. Those shared terms also break ties between equally relevant writes.
+Remaining matches keep query relevance first, using shared description terms
+with that write to break ties before tool name. This helps a related lookup
+survive competing reads; it does not establish a dependency or guarantee model choice.
+Unmatched writes are excluded. Read-purpose ranking, explicit list/load and paging remain
 available. Guidance favors finding a change and its needed lookup in one discovery.
 
 Discovery and preparation retain three ordinary rounds, five calls and four

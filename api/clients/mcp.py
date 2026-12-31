@@ -487,15 +487,24 @@ class CatalogSnapshot:
             if score:
                 scored.append((score, tool))
         scored.sort(key=lambda row: (-row[0], row[1].name))
-        if purpose == "prepare_change":
-            write = next((tool for _, tool in scored if tool.effect == "write"), None)
+        if purpose == "prepare_change" and scored:
+            top_score = scored[0][0]
+            related = {tool.name: set(re.findall(r"[^\W_]+", tool.description.casefold())) - words
+                       for _, tool in scored}
+            read_terms = set().union(*(related[tool.name] for score, tool in scored
+                                       if tool.effect == "read" and score == top_score))
+            # A weaker write needs support from the strongest matching reads;
+            # matching only an operation must not reserve a slot ahead of them.
+            write = max(
+                ((score, tool) for score, tool in scored if tool.effect == "write"
+                 and (score == top_score or related[tool.name] & read_terms)),
+                key=lambda row: (row[0], len(related[row[1].name] & read_terms)),
+                default=(0, None),
+            )[1]
             if write:
-                # Reserve one slot for the best matching change. Shared description
-                # terms break relevance ties so its lookup can survive a crowded cap.
-                related = set(re.findall(r"[^\W_]+", write.description.casefold())) - words
                 scored.sort(key=lambda row: (
                     row[1] != write, -row[0],
-                    -len(related & set(re.findall(r"[^\W_]+", row[1].description.casefold()))),
+                    -len(related[write.name] & related[row[1].name]),
                     row[1].name,
                 ))
         return [tool.name for _, tool in scored[:5]]

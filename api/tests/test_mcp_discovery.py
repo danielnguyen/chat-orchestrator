@@ -360,22 +360,37 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("domain", ["movie", "equipment"])
 @pytest.mark.parametrize("purpose", ["prepare_change", "read"])
-async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(domain, purpose):
-    snapshot = CatalogSnapshot.from_tools([
-        *[{"name": f"a_{i}", "description": f"Read {domain} reviews and statistics.",
+@pytest.mark.parametrize("two_words,has_write,misleading,reverse", [
+    (False, True, "vacation", False),
+    (True, True, "vacation", False),
+    (True, True, "zz_leave", True),
+    (True, False, "vacation", False),
+    (True, False, "zz_leave", True),
+])
+async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
+    domain, purpose, two_words, has_write, misleading, reverse,
+):
+    raw = [
+        *[{"name": f"a_{i}", "description": f"Check {domain} request availability." if two_words
+           else f"Read {domain} reviews and statistics.",
            "annotations": {"readOnlyHint": True},
-           "inputSchema": {"type": "object", "properties": {}}} for i in range(5)],
-        {"name": "z_find", "description": f"Find {domain} selection by exact name.",
+           "inputSchema": {"type": "object", "properties": {}}}
+          for i in range(4 if two_words else 5)],
+        {"name": "z_find", "description":
+         f"Find a {domain} by title and return a request selection."
+         if two_words else f"Find {domain} selection by exact name.",
          "annotations": {"readOnlyHint": True}, "inputSchema": {
              "type": "object", "properties": {"query": {"type": "string"}}}},
-        {"name": "z_apply", "description": f"Request {domain} selection.",
+        *([{"name": "z_apply", "description": f"Add a {domain} using a selection." if two_words
+            else f"Request {domain} selection.",
          "annotations": {"readOnlyHint": False}, "inputSchema": {
              "type": "object", "properties": {"selection": {"type": "string"}},
-             "required": ["selection"]}},
-        {"name": "unrelated", "description": "Change calendar appointments.",
+             "required": ["selection"]}}] if has_write else []),
+        {"name": misleading, "description": "Request annual leave.",
          "annotations": {"readOnlyHint": False},
          "inputSchema": {"type": "object", "properties": {}}},
-    ])
+    ]
+    snapshot = CatalogSnapshot.from_tools(raw[::-1] if reverse else raw)
     model_calls, executed, payloads = [{}], [], []
 
     async def execute(name, arguments):
@@ -389,7 +404,7 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(domain,
     async def infer(history, tools):
         model_calls.append({})
         payloads.append(copy.deepcopy(tools))
-        if purpose == "read":
+        if purpose == "read" or not has_write:
             assert all(snapshot.get(t["function"]["name"]).effect == "read"
                        for t in tools if t["function"]["name"] in snapshot.names)
             return completion()
@@ -403,7 +418,8 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(domain,
 
     _, trace, _ = await _run_ordinary_reads(
         completion=_ordinary_completion(_ordinary_call(DISCOVER_MCP_NAME, {
-            "purpose": purpose, "query": domain}, "discover")),
+            "purpose": purpose, "query": f"{domain} request" if two_words else domain,
+        }, "discover")),
         messages=[{"role": "user", "content": f"Please request this {domain}."}],
         tools=copy.deepcopy([DISCOVER_MCP_TOOL]), execute=execute, infer=infer,
         request_id="cutoff", model_calls=model_calls, max_rounds=3, max_calls=5,
@@ -411,8 +427,10 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(domain,
     )
     offered = {t["function"]["name"] for t in payloads[0]} & snapshot.names
     assert len(offered) <= 5
-    assert not any(snapshot.get(n).upstream_name == "unrelated" for n in offered)
-    if purpose == "prepare_change":
+    assert not any(snapshot.get(n).upstream_name == misleading for n in offered)
+    if two_words and not has_write:
+        assert any(snapshot.get(n).upstream_name == "z_find" for n in offered)
+    if purpose == "prepare_change" and has_write:
         assert [snapshot.get(n).upstream_name for n, _ in executed] == ["z_find", "z_apply"]
         assert trace["round_count"] == trace["call_count"] == len(model_calls) == 3
     else:

@@ -305,12 +305,17 @@ async def test_authenticated_write_preparation_recovery(
         json.dumps({missing: arguments[missing]})}]}}
     requests = []
     correcting = False
+    corrected_title = "North Wind, year 2026"
+    corrected_reply = f"The exact name is {corrected_title}."
 
     async def provider(request):
         assert request.url.host == "provider.example"
         assert request.headers["authorization"] == "Bearer provider-secret"
         body = json.loads(request.content)
         requests.append(body)
+        if correcting:
+            assert any(m["role"] == "user" and corrected_reply in m.get("content", "")
+                       for m in body["messages"])
         assert estimate_provider_payload(
             body["model"], body["messages"], body.get("tools", [])) <= 8000
         results = [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
@@ -326,7 +331,9 @@ async def test_authenticated_write_preparation_recovery(
             else:
                 response = _ordinary_completion(_ordinary_call(
                     identity if mode == "identity" else search,
-                    {} if mode == "identity" else {"query": "misheard title"}, "lookup"))
+                    {} if mode == "identity" else {
+                        "query": corrected_title if correcting else "misheard title",
+                    }, "lookup"))
         elif correcting and len(requests) == 3:
             selection = json.loads(results[-1]["items"][0]["text"])["selection"]
             assert selection == arguments["selection"]
@@ -463,10 +470,16 @@ async def test_authenticated_write_preparation_recovery(
             assert backend.value is None and len(requests) == before_yes
             correcting = True
             requests.clear()
-            protocol["result"] = {"content": [{"type": "text", "text": json.dumps(arguments)}]}
+            lookup_start = len(protocol["requests"])
+
+            def corrected_lookup(lookup_args):
+                result = arguments if lookup_args == {"query": corrected_title} else {"matches": []}
+                return {"content": [{"type": "text", "text": json.dumps(result)}]}
+
+            protocol["results"][name + ".search"] = corrected_lookup
             corrected = await _delivery_post(
                 main, surface=surface, delivery_wait_ms=15000,
-                messages=[{"role": "user", "content": "The exact name is North Wind, year 2026."}],
+                messages=[{"role": "user", "content": corrected_reply}],
             )
             assert corrected.json()["answer"] == memory.added_messages[-1]["content"]
             assert corrected.json()["answer"].startswith("Proposed change")
@@ -474,11 +487,22 @@ async def test_authenticated_write_preparation_recovery(
             assert len(requests) == 3
             assert [c["operation"] for c in backend.calls].count("prepare") == 1
             assert "dispatch" not in [c["operation"] for c in backend.calls]
+            fresh_calls = [json.loads(r.content)["params"]
+                           for r in protocol["requests"][lookup_start:]
+                           if r.method == "POST"
+                           and json.loads(r.content)["method"] == "tools/call"]
+            assert [(c["name"], c["arguments"]) for c in fresh_calls] == [
+                (name + ".search", {"query": corrected_title}),
+            ]
             for _ in range(2):
                 await _delivery_post(main, surface=surface, delivery_wait_ms=15000,
                                      messages=[{"role": "user", "content": "yes"}])
             assert len(requests) == 3
             assert [c["operation"] for c in backend.calls].count("dispatch") == 1
+            effects = [json.loads(r.content)["params"] for r in protocol["requests"]
+                       if r.method == "POST" and json.loads(r.content)["method"] == "tools/call"
+                       and json.loads(r.content)["params"]["name"] == name]
+            assert [c["arguments"] for c in effects] == [arguments]
         if mode in {"two_lookups", "early_claim", "terminal_claim"}:
             # No extra provider inference on approval; only a canonical preview can dispatch.
             follow_up = await _delivery_post(
