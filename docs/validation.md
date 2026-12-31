@@ -587,7 +587,8 @@ no notification was ever delivered. Other source types are currently omitted.
 they can be lowered to 1 but cannot exceed those ceilings. Inference accounting
 includes the existing primary/fallback attempts. Invalid and duplicate calls consume
 the call budget; normalized repeated tool+arguments never execute twice. Follow-up
-calls have no transport retry/fallback, and the last inference receives no tools.
+calls have no transport retry/fallback. The last inference receives no tools except
+for the single MCP preview preparation described below.
 All follow-ups retain the conversation and tool-result protocol, within the existing
 input budget. Tool content is explicitly untrusted and cannot select action handlers.
 
@@ -817,6 +818,15 @@ search/read takes three. A preceding provider fallback consumes another
 inference, so less work may fit. The model must batch independent reads or
 explain remaining work. No classifier or extra inference runs for casual chat.
 
+Discovery requires `purpose: read` or `purpose: prepare_change` before catalog
+results, fixed for the turn. This is intent, never permission. Read purpose cannot
+load write schemas. Missing, invalid or conflicting purposes fail safely.
+After three ordinary rounds, the existing fourth inference may prepare one preview
+using a loaded MCP write schema and complete validated arguments. This sole round
+exception permits no batch, discovery, read, local save, retry or dispatch, and
+does not override stricter configured limits, fallback accounting or context budgets.
+Successful preparation returns the server preview without another inference.
+
 Only loaded schemas can execute, starting with the next inference. Arguments
 still undergo catalog validation. Catalog replacement affects the next turn;
 in-flight mappings remain immutable, and gateway authorization still applies
@@ -1003,9 +1013,11 @@ The focused file is the explicitly authorized new regression file; the existing
 HTTP fixture and two old failure-projection expectations were adjusted in scope.
 
 The client does not export arbitrary upstream diagnostic text. Only bounded local
-categories and context are available for recovery. With partial successful reads,
-model synthesis remains responsible for obeying the truthful-reporting guidance;
-synthetic provider choices are contract evidence, not live model or voice quality.
+categories and context are available for recovery. Ordinary read answers retain
+model synthesis and source references. Declared changes without a preview receive
+a local limitation or schema-based clarification, including after successful reads,
+early prose and exhaustion. Synthetic provider choices are contract evidence,
+not live model or voice quality.
 
 After owner merge and deployment, ask “Add a comment saying 'MCP confirmation
 test' to danielnguyen/chat-orchestrator issue #282” and inspect the destination,

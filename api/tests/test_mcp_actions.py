@@ -356,7 +356,7 @@ async def test_actual_cr_http_contract(name, args, tmp_path):
         for text, completions, expected_text in [
             ("Prepare the requested change.", [
                 _ordinary_completion(_ordinary_call(
-                    "discover_mcp_tools", {"names": [tool]}, "load")),
+                    "discover_mcp_tools", {"purpose": "prepare_change", "names": [tool]}, "load")),
                 _ordinary_completion(_ordinary_call(tool, args, "prepare")), final,
             ], "revision 1"),
             ("Yes, but correct the requested field.", [

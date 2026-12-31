@@ -45718,7 +45718,7 @@ async def test_mcp_invalid_arguments_do_not_reach_gateway(tmp_path, arguments):
     rules, models = _mcp_route_files(tmp_path)
     gateway = ConversationMCPGateway()
     provider = SequenceLiteLLM([
-        _ordinary_completion(_ordinary_call("discover_mcp_tools", {
+        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"purpose": "read",
             "names": [gateway.names["planner_compare_career_scenarios"]],
         }, "load")),
 
@@ -45749,7 +45749,8 @@ async def test_mcp_mixed_action_unknown_duplicate_and_failure_preserve_read_budg
         {"source_ref": "mcp:fixture:second-comparison", "text": "PRIVATE source body"},
     ]}]
     provider = SequenceLiteLLM([
-        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"names": [name]}, "load")),
+        _ordinary_completion(_ordinary_call(
+            "discover_mcp_tools", {"purpose": "read", "names": [name]}, "load")),
 
         _ordinary_completion(
             _ordinary_call(name, args, "one"),
@@ -45836,7 +45837,8 @@ async def test_mcp_catalog_refresh_does_not_change_inflight_snapshot(tmp_path):
             return response
 
     provider = RefreshingProvider([
-        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"names": [name]}, "load")),
+        _ordinary_completion(_ordinary_call(
+            "discover_mcp_tools", {"purpose": "read", "names": [name]}, "load")),
 
         _ordinary_completion(_ordinary_call(name, arguments, "first")),
         _ordinary_completion(_ordinary_call(name, {**arguments, "jobChangeAge": 41}, "second")),
@@ -45913,7 +45915,7 @@ async def test_mcp_source_urls_preserve_canonical_references_without_search_attr
         "source_ref": result_ref, "text": f"The issue is open. {url}", "source_urls": [url],
     }]}]
     provider = SequenceLiteLLM([
-        _ordinary_completion(_ordinary_call("discover_mcp_tools", {
+        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"purpose": "read",
             "names": [gateway.names["github_issue_read"]],
         }, "load")),
 
@@ -46011,7 +46013,8 @@ async def test_telegram_mcp_attribution_guidance_preserves_results(tmp_path, cap
     gateway.responses = projections.copy()
     answer = "Synthetic answer with source names and any necessary limitation."
     provider = SequenceLiteLLM([
-        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"names": names}, "load")),
+        _ordinary_completion(_ordinary_call(
+            "discover_mcp_tools", {"purpose": "read", "names": names}, "load")),
         _ordinary_completion(
             _ordinary_call(names[0], {"owner": "danielnguyen", "repo": "chat-orchestrator",
                                     "issue_number": 7, "method": "get"}, "issue"),

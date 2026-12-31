@@ -421,7 +421,7 @@ async def test_discovery_read_followup_through_provider_http(protocol, monkeypat
         if len(requests) == 1:
             assert body["tools"] == [DISCOVER_MCP_TOOL]
             response = _ordinary_completion(_ordinary_call(
-                "discover_mcp_tools", {"names": [name]}, "discover"))
+                "discover_mcp_tools", {"purpose": "read", "names": [name]}, "discover"))
         elif len(requests) == 2:
             receipt = json.loads(body["messages"][-1]["content"])
             assert receipt["loaded"] == [name]

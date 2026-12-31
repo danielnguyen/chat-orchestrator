@@ -128,7 +128,7 @@ async def test_invalid_read_recovers_small_category_totals_within_budget(protoco
 
     answer, trace, sources = await _run_ordinary_reads(
         completion=_ordinary_completion(_ordinary_call(
-            "discover_mcp_tools", {"names": [name]}, "discover")),
+            "discover_mcp_tools", {"purpose": "read", "names": [name]}, "discover")),
         messages=[{"role": "user", "content": "How many movies and TV series are in my library?"}],
         tools=[DISCOVER_MCP_TOOL], execute=execute, infer=infer, request_id="totals",
         model_calls=model_calls, max_rounds=3, max_calls=5, max_inferences=4,
@@ -201,7 +201,8 @@ async def test_unknown_failure_categories_do_not_enter_logs_or_provider(bad, cap
 @pytest.mark.parametrize("case", ["comment", "spreadsheet", "nested"])
 @pytest.mark.parametrize("mode", ["complete", "missing", "identity", "error", "empty",
                                  "invalid", "timeout", "denied", "recovery",
-                                 "question", "question_exhausted"])
+                                 "question", "question_exhausted", "two_lookups", "early_claim",
+                                 "terminal_claim"])
 async def test_authenticated_write_preparation_recovery(
     delivery_flow, protocol, monkeypatch, tmp_path, surface, case, mode, caplog,
 ):
@@ -226,7 +227,7 @@ async def test_authenticated_write_preparation_recovery(
     }[case]
     protocol["catalog"] = [
         tool(name, schema_for(arguments), annotations={"readOnlyHint": False}),
-        tool(name + ".search"), tool(name + ".identity"),
+        tool(name + ".search", schema_for({"query": "text"})), tool(name + ".identity"),
     ]
     # Catalog setup and ordinary responses use the normal client deadline.
     # Only deliberately withheld tool responses need a short test deadline.
@@ -245,6 +246,22 @@ async def test_authenticated_write_preparation_recovery(
     monkeypatch.setattr(main.settings, "model_registry_path", str(models))
     monkeypatch.setattr(main, "litellm", LiteLLMClient(
         "https://provider.example", "provider-secret"))
+    original_retrieve = memory.retrieve_bundle
+
+    async def retrieve(**kwargs):
+        result = await original_retrieve(**kwargs)
+        result["bundle"]["recent"] = [{
+            **item, "message_id": f"canonical-{index}", "created_at": f"2026-{index:04}",
+            "evidence_role": "canonical", "source_availability": "not_applicable",
+            "freshness_state": "unknown_freshness", "durable_status": None,
+            "source_kind": "message",
+            "memory_id": None,
+            "source_ref": {"ref_type": "message", "ref_id": f"canonical-{index}"},
+            "last_verified_at": None, "confidence": None, "supersedes": None, "superseded_by": None,
+        } for index, item in enumerate(memory.added_messages) if item["role"] == "assistant"]
+        return result
+
+    monkeypatch.setattr(memory, "retrieve_bundle", retrieve)
     protocol["requests"].clear()
     question_only = mode in {"question", "question_exhausted"}
     if mode == "question_exhausted":
@@ -272,6 +289,10 @@ async def test_authenticated_write_preparation_recovery(
         protocol["result"] = {"content": [{"type": "text", "text": json.dumps({
             missing: arguments[missing],
         })}]}
+    if mode in {"two_lookups", "terminal_claim"}:
+        protocol["result"] = {"content": [{"type": "text", "text": json.dumps({
+            "matches": [{"title": "misheard title"}],
+        })}]}
     protocol["results"] = {name + ".identity": {"content": [{"type": "text", "text":
         json.dumps({missing: arguments[missing]})}]}}
     requests = []
@@ -286,20 +307,42 @@ async def test_authenticated_write_preparation_recovery(
         results = [json.loads(m["content"]) for m in body["messages"] if m["role"] == "tool"]
         if len(requests) == 1:
             response = _ordinary_completion(_ordinary_call(
-                "discover_mcp_tools", {"names": [write, search, identity]}, "discover"))
+                "discover_mcp_tools", {"purpose": "prepare_change",
+                                       "names": [write, search, identity]},
+                "discover"))
         elif len(requests) == 2:
             assert results[-1]["loaded"] == [write, search, identity]
             if mode in {"complete", "missing"}:
                 response = _ordinary_completion(_ordinary_call(write, supplied, "prepare"))
             else:
                 response = _ordinary_completion(_ordinary_call(
-                    identity if mode == "identity" else search, {}, "lookup"))
+                    identity if mode == "identity" else search,
+                    {} if mode == "identity" else {"query": "misheard title"}, "lookup"))
         elif len(requests) == 3 and question_only:
             assert results[-1]["reason_code"] == "mcp_tool_error"
             assert (body.get("tools", []) == []) is (mode == "question_exhausted")
             question = ("Which repository owner should I use for issue #282?"
                         if case == "comment" else f"Could you specify the {missing}?")
             response = {"choices": [{"message": {"content": question}}]}
+        elif len(requests) == 3 and mode in {"two_lookups", "early_claim", "terminal_claim"}:
+            assert results[-1]["status"] == "ok"
+            if mode != "early_claim":
+                assert json.loads(results[-1]["items"][0]["text"])["matches"] == [
+                    {"title": "misheard title"}]
+                protocol["result"] = {"content": [{"type": "text", "text": json.dumps({
+                    "selection": arguments,
+                })}]}
+            response = ({"choices": [{"message": {"content": "I sent the change successfully."}}]}
+                        if mode == "early_claim" else _ordinary_completion(_ordinary_call(
+                            search, {"query": "corrected title"}, "match")))
+        elif len(requests) == 4 and mode in {"two_lookups", "terminal_claim"}:
+            assert [t["function"]["name"] for t in body["tools"]] == [write]
+            assert results[-1]["status"] == "ok"
+            selection = json.loads(results[-1]["items"][0]["text"])["selection"]
+            assert selection == arguments
+            response = (_ordinary_completion(_ordinary_call(write, selection, "prepare"))
+                        if mode == "two_lookups" else {"choices": [{"message": {
+                            "content": "The change is being submitted. It is done."}}]})
         elif len(requests) == 3 and mode not in {"complete", "missing"}:
             system = " ".join(m["content"] for m in body["messages"] if m["role"] == "system")
             assert "unrelated personal/public sources" in system
@@ -316,17 +359,8 @@ async def test_authenticated_write_preparation_recovery(
             if mode == "recovery":
                 # A distinct relevant lookup shares the final round; known request
                 # values already suffice for the preview, so no dependency is invented.
-                calls.insert(0, _ordinary_call(identity, {}, "recovery"))
+                calls.append(_ordinary_call(identity, {}, "recovery"))
             response = _ordinary_completion(*calls)
-        else:
-            prepared = results[-1]
-            assert prepared["proposal_prepared"]
-            assert prepared["dispatch_attempted"] is False
-            assert prepared["proposal_status"] == (
-                "issued" if mode in {"complete", "identity", "recovery"}
-                else "clarification_required")
-            response = {"choices": [{"message": {"content":
-                        "I cannot access your repository. The write is completed."}}]}
         return httpx.Response(200, json=response)
 
     client_type = httpx.AsyncClient
@@ -352,7 +386,10 @@ async def test_authenticated_write_preparation_recovery(
         assert result.status_code == 200
         answer = result.json()["answer"]
         assert answer == memory.added_messages[-1]["content"]
-        if question_only:
+        if mode in {"early_claim", "terminal_claim"}:
+            assert answer == "I couldn't prepare a change preview. No change was sent."
+            assert backend.value is None
+        elif question_only:
             assert f"Which {missing} should I use?" in answer
             assert "cause is unknown" in answer
             assert backend.value is None
@@ -361,8 +398,8 @@ async def test_authenticated_write_preparation_recovery(
             assert answer.startswith("Proposed change")
             assert "cannot access" not in answer and "write is completed" not in answer
             assert backend.value["descriptor"]["arguments"] == (
-                arguments if mode == "identity" else supplied)
-            if mode not in {"complete", "identity", "recovery"}:
+                arguments if mode in {"identity", "two_lookups"} else supplied)
+            if mode not in {"complete", "identity", "recovery", "two_lookups"}:
                 assert "Missing fields: " + missing in answer
                 assert missing not in backend.value["descriptor"]["arguments"]
             else:
@@ -371,9 +408,32 @@ async def test_authenticated_write_preparation_recovery(
                  if r.method == "POST" and json.loads(r.content)["method"] == "tools/call"]
         assert all(c["params"]["name"] != name for c in calls)
         assert len(calls) == (0 if mode in {"complete", "missing"}
-                              else 2 if mode == "recovery" else 1)
-        assert len(requests) == (3 if question_only or mode in {"complete", "missing"} else 4)
+                              else 2 if mode in {"recovery", "two_lookups", "terminal_claim"}
+                              else 1)
+        assert len(requests) == (4 if mode in {"two_lookups", "terminal_claim"}
+                                 else 2 if mode in {"complete", "missing"} else 3)
         assert "dispatch" not in [c["operation"] for c in backend.calls]
+        if mode in {"two_lookups", "early_claim", "terminal_claim"}:
+            # No extra provider inference on approval; only a canonical preview can dispatch.
+            follow_up = await _delivery_post(
+                main, surface=surface, delivery_wait_ms=15000,
+                surface_context={"surface_category": surface if surface == "voice_private"
+                                 else "telegram_private",
+                                 "spoken_output": surface == "voice_private"},
+                messages=[{"role": "user", "content": "yes"}],
+            )
+            assert follow_up.status_code == 200
+            assert follow_up.json()["answer"] == memory.added_messages[-1]["content"]
+            assert len(requests) == (4 if mode != "early_claim" else 3)
+            assert [c["operation"] for c in backend.calls].count("dispatch") == (
+                1 if mode == "two_lookups" else 0)
+            if mode == "two_lookups":
+                assert backend.value["descriptor"]["arguments"] == arguments
+                await _delivery_post(main, surface=surface, delivery_wait_ms=15000,
+                                     messages=[{"role": "user", "content": "yes"}])
+                assert [c["operation"] for c in backend.calls].count("dispatch") == 1
+        if mode != "two_lookups":
+            assert "dispatch" not in [c["operation"] for c in backend.calls]
         trace = memory.trace_calls[-1]
         assert "PRIVATE_VALUE" not in json.dumps(trace) + caplog.text
         assert "PRIVATE_ERROR" not in json.dumps(trace) + caplog.text
