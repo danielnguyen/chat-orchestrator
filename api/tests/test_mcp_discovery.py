@@ -211,9 +211,11 @@ async def test_undiscovered_and_same_batch_load_calls_denied():
 
 
 @pytest.mark.parametrize("raw", [
-    "[]", '{"offset":true}', '{"offset":-1}', '{"names":["x","x"]}',
-    '{"names":["x"],"offset":1}', '{"names":null}', '{"extra":"write"}',
-    '{"offset":0,"offset":1}', '{"offset":NaN}',
+    "[]", '{"purpose":"read","offset":true}', '{"purpose":"read","offset":-1}',
+    '{"purpose":"read","names":["x","x"]}',
+    '{"purpose":"read","names":["x"],"offset":1}', '{"purpose":"read","names":null}',
+    '{"purpose":"read","extra":"write"}', '{"offset":0,"offset":1}',
+    '{"purpose":"read","offset":NaN}',
 ])
 def test_discovery_argument_contract(raw):
     with pytest.raises(ValueError):
@@ -356,7 +358,9 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
 
 
 @pytest.mark.parametrize("args", [
-    {"query": " "}, {"query": "records", "names": ["x"]}, {"query": "records", "offset": 1},
+    {"purpose": "read", "query": " "},
+    {"purpose": "read", "query": "records", "names": ["x"]},
+    {"purpose": "read", "query": "records", "offset": 1},
 ])
 def test_search_validation(args):
     with pytest.raises(ValueError):
