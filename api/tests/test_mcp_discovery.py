@@ -360,20 +360,29 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("domain", ["movie", "equipment"])
 @pytest.mark.parametrize("purpose", ["prepare_change", "read"])
-@pytest.mark.parametrize("two_words,has_write,misleading,reverse,leave_description", [
-    (False, True, "vacation", False, "Request annual leave."),
-    (True, True, "vacation", False, "Request annual leave."),
-    (True, True, "zz_leave", True, "Request annual leave."),
-    (True, False, "vacation", False, "Request annual leave."),
-    (True, False, "zz_leave", True, "Request annual leave."),
-    (True, True, "vacation", False, "Request a day of annual leave by date."),
-    (True, True, "zz_leave", True, "Request a day of annual leave by date."),
-    (True, False, "vacation", False, "Request a day of annual leave."),
-    (True, False, "zz_leave", True, "Request a day of annual leave."),
+@pytest.mark.parametrize("two_words,has_write,misleading,reverse,leave_description,nested", [
+    (False, True, "vacation", False, "Request annual leave.", False),
+    (True, True, "vacation", False, "Request annual leave.", False),
+    (True, True, "zz_leave", True, "Request annual leave.", False),
+    (True, False, "vacation", False, "Request annual leave.", False),
+    (True, False, "zz_leave", True, "Request annual leave.", False),
+    (True, True, "vacation", False, "Request a day of annual leave by date.", False),
+    (True, True, "zz_leave", True, "Request a day of annual leave by date.", False),
+    (True, False, "vacation", False, "Request a day of annual leave.", False),
+    (True, False, "zz_leave", True, "Request a day of annual leave.", False),
+    (False, True, "vacation", False, "Request annual leave.", True),
+    (True, True, "zz_leave", True, "Request a day of annual leave by date.", True),
 ])
 async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
-    domain, purpose, two_words, has_write, misleading, reverse, leave_description,
+    domain, purpose, two_words, has_write, misleading, reverse, leave_description, nested,
 ):
+    arguments = {"selection": "verified-choice"}
+    write_schema = {"type": "object", "properties": {"selection": {"type": "string"}},
+                    "required": ["selection"]}
+    if nested:
+        arguments = {"payload": arguments}
+        write_schema = {"type": "object", "properties": {"payload": write_schema},
+                        "required": ["payload"]}
     raw = [
         *[{"name": f"a_{i}", "description": f"Check {domain} request availability." if two_words
            else f"Read {domain} reviews and statistics.",
@@ -387,9 +396,8 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
              "type": "object", "properties": {"query": {"type": "string"}}}},
         *([{"name": "z_apply", "description": f"Add a {domain} using a selection." if two_words
             else f"Request {domain} selection.",
-         "annotations": {"readOnlyHint": False}, "inputSchema": {
-             "type": "object", "properties": {"selection": {"type": "string"}},
-             "required": ["selection"]}}] if has_write else []),
+         "annotations": {"readOnlyHint": False}, "inputSchema": write_schema}]
+          if has_write else []),
         {"name": misleading, "description": leave_description,
          "annotations": {"readOnlyHint": False},
          "inputSchema": {"type": "object", "properties": {"date": {"type": "string"}}}},
@@ -397,10 +405,10 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
     snapshot = CatalogSnapshot.from_tools(raw[::-1] if reverse else raw)
     model_calls, executed, payloads = [{}], [], []
 
-    async def execute(name, arguments):
-        executed.append((name, arguments))
+    async def execute(name, supplied):
+        executed.append((name, supplied))
         if snapshot.get(name).effect == "write":
-            assert arguments == {"selection": "verified-choice"}
+            assert supplied == arguments
             return {"status": "ok", "proposal_prepared": True, "items": []}
         return {"status": "ok", "items": [{"source_ref": "synthetic:lookup",
                                               "text": '{"selection":"verified-choice"}'}]}
@@ -415,10 +423,11 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
         # Scripted choices use only schemas actually offered by ordinary discovery.
         field = "query" if len(model_calls) == 2 else "selection"
         chosen = next(t for t in tools if t["function"]["name"] in snapshot.names
-                      and field in t["function"]["parameters"]["properties"])
-        return _ordinary_completion(_ordinary_call(chosen["function"]["name"], {
-            field: "exact name" if field == "query" else "verified-choice",
-        }, field))
+                      and field in (t["function"]["parameters"]["properties"].get(
+                          "payload", {}).get("properties", {}) if nested and field == "selection"
+                          else t["function"]["parameters"]["properties"]))
+        return _ordinary_completion(_ordinary_call(chosen["function"]["name"],
+            {"query": "exact name"} if field == "query" else arguments, field))
 
     _, trace, _ = await _run_ordinary_reads(
         completion=_ordinary_completion(_ordinary_call(DISCOVER_MCP_NAME, {

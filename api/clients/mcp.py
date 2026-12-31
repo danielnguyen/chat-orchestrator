@@ -491,12 +491,23 @@ class CatalogSnapshot:
             top_score = scored[0][0]
             related = {tool.name: set(re.findall(r"[^\W_]+", tool.description.casefold())) - words
                        for _, tool in scored}
+            def fields(schema_json):
+                names, pending = set(), [json.loads(schema_json)]
+                while pending:
+                    node = pending.pop()
+                    if not isinstance(node, dict):
+                        continue
+                    names.update(node.get("properties", {}))
+                    pending.extend(node.get("properties", {}).values())
+                    pending.extend(node.get(k) for k in ("items", "additionalProperties"))
+                    pending.extend(child for k in ("allOf", "anyOf", "oneOf")
+                                   for child in node.get(k, []))
+                return set(re.findall(r"[^\W_]+", " ".join(names).casefold()))
+
             # A shared input field can suggest a prerequisite; common prose cannot.
             for _, tool in scored:
                 if tool.effect == "write":
-                    related[tool.name] &= set(re.findall(
-                        r"[^\W_]+", " ".join(json.loads(tool.input_json).get(
-                            "properties", {})).casefold()))
+                    related[tool.name] &= fields(tool.input_json)
             read_terms = set().union(*(related[tool.name] for score, tool in scored
                                        if tool.effect == "read" and score == top_score))
             write = max(

@@ -1375,8 +1375,8 @@ revisions and standalone local saves retain their separate flows.
 
 Query discovery loads up to five matching schemas together. For `prepare_change`,
 it reserves one slot for a relevant annotated write. A write must have the top
-query score or share a described input field with the strongest matching reads.
-Those input terms also break ties between equally relevant writes; incidental
+query score or share a described input field, including nested fields, with the
+strongest matching reads. Those input terms also break ties between equally relevant writes; incidental
 prose overlap cannot reserve a slot. Remaining matches keep query relevance
 first, using those input terms to break ties before tool name. This helps a
 related lookup survive competing reads; it does not establish a dependency or
