@@ -357,6 +357,68 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
     assert len(receipts[1]["loaded"]) == 5
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["movie", "equipment"])
+@pytest.mark.parametrize("purpose", ["prepare_change", "read"])
+async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(domain, purpose):
+    snapshot = CatalogSnapshot.from_tools([
+        *[{"name": f"a_{i}", "description": f"Read {domain} reviews and statistics.",
+           "annotations": {"readOnlyHint": True},
+           "inputSchema": {"type": "object", "properties": {}}} for i in range(5)],
+        {"name": "z_find", "description": f"Find {domain} selection by exact name.",
+         "annotations": {"readOnlyHint": True}, "inputSchema": {
+             "type": "object", "properties": {"query": {"type": "string"}}}},
+        {"name": "z_apply", "description": f"Request {domain} selection.",
+         "annotations": {"readOnlyHint": False}, "inputSchema": {
+             "type": "object", "properties": {"selection": {"type": "string"}},
+             "required": ["selection"]}},
+        {"name": "unrelated", "description": "Change calendar appointments.",
+         "annotations": {"readOnlyHint": False},
+         "inputSchema": {"type": "object", "properties": {}}},
+    ])
+    model_calls, executed, payloads = [{}], [], []
+
+    async def execute(name, arguments):
+        executed.append((name, arguments))
+        if snapshot.get(name).effect == "write":
+            assert arguments == {"selection": "verified-choice"}
+            return {"status": "ok", "proposal_prepared": True, "items": []}
+        return {"status": "ok", "items": [{"source_ref": "synthetic:lookup",
+                                              "text": '{"selection":"verified-choice"}'}]}
+
+    async def infer(history, tools):
+        model_calls.append({})
+        payloads.append(copy.deepcopy(tools))
+        if purpose == "read":
+            assert all(snapshot.get(t["function"]["name"]).effect == "read"
+                       for t in tools if t["function"]["name"] in snapshot.names)
+            return completion()
+        # Scripted choices use only schemas actually offered by ordinary discovery.
+        field = "query" if len(model_calls) == 2 else "selection"
+        chosen = next(t for t in tools if t["function"]["name"] in snapshot.names
+                      and field in t["function"]["parameters"]["properties"])
+        return _ordinary_completion(_ordinary_call(chosen["function"]["name"], {
+            field: "exact name" if field == "query" else "verified-choice",
+        }, field))
+
+    _, trace, _ = await _run_ordinary_reads(
+        completion=_ordinary_completion(_ordinary_call(DISCOVER_MCP_NAME, {
+            "purpose": purpose, "query": domain}, "discover")),
+        messages=[{"role": "user", "content": f"Please request this {domain}."}],
+        tools=copy.deepcopy([DISCOVER_MCP_TOOL]), execute=execute, infer=infer,
+        request_id="cutoff", model_calls=model_calls, max_rounds=3, max_calls=5,
+        max_inferences=4, input_budget=8000, catalog=snapshot,
+    )
+    offered = {t["function"]["name"] for t in payloads[0]} & snapshot.names
+    assert len(offered) <= 5
+    assert not any(snapshot.get(n).upstream_name == "unrelated" for n in offered)
+    if purpose == "prepare_change":
+        assert [snapshot.get(n).upstream_name for n, _ in executed] == ["z_find", "z_apply"]
+        assert trace["round_count"] == trace["call_count"] == len(model_calls) == 3
+    else:
+        assert not executed and len(model_calls) == 2
+
+
 @pytest.mark.parametrize("args", [
     {"purpose": "read", "query": " "},
     {"purpose": "read", "query": "records", "names": ["x"]},

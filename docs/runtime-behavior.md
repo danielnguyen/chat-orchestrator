@@ -1373,6 +1373,14 @@ invalid or conflicting purposes stop discovery. Read intent cannot load write
 schemas or prepare a change, including a local save. Server-loaded pending
 revisions and standalone local saves retain their separate flows.
 
+Query discovery loads up to five matching schemas together. For `prepare_change`,
+it reserves one slot for the highest-ranked annotated write. Remaining matches
+keep query relevance first, using shared description terms with that write to
+break ties before tool name. This helps a related lookup survive competing reads;
+it does not establish a dependency or guarantee the model chooses it. Unmatched
+writes are excluded. Read-purpose ranking, explicit list/load and paging remain
+available. Guidance favors finding a change and its needed lookup in one discovery.
+
 Discovery and preparation retain three ordinary rounds, five calls and four
 inferences. The sole round exception allows the fourth inference, after all
 three ordinary rounds, to prepare one preview with a previously loaded MCP write
@@ -1434,12 +1442,14 @@ from dispatch, which still requires explicit latest-revision confirmation.
 For a declared change without a prepared proposal, a bounded local limitation
 replaces provider prose even after successful reads or early completion. Ordinary
 failed reads without usable source evidence retain their local failure response.
-A bounded provider question can instead nominate one required field from a
-loaded write schema. CO renders a neutral question for that field alongside the
-failure category, discarding the provider's surrounding prose and any proposed
-values. This keeps missing-detail clarification available without preparing a
-proposal, including on budget exhaustion. Ambiguous, optional or unloaded fields
-retain the generic failure response. A question grants no write authority.
+A bounded provider response can nominate one required field from a loaded write
+schema. CO renders a neutral question for that field alongside the failure
+category, discarding surrounding prose and proposed values. When a declared change
+has a loaded write but no usable field clarification, CO asks for the exact item
+name and identifying detail. An internal selection is never offered as the detail
+to supply. This also covers early prose and budget exhaustion without echoing a
+near-match, claiming a match, or inviting confirmation. Safety comes from local
+wording, regardless of provider punctuation. A question grants no write authority.
 This prevents a generic failure from becoming a claimed access denial or
 completed write. Ordinary reads retain normal model synthesis and source
 references. Canonical previews and uncertain-effect responses remain authoritative. No classifier,
