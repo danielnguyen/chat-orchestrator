@@ -1,6 +1,7 @@
 """Synthetic HTTP/provider contracts; no live inference or external writes."""
 import asyncio
 import copy
+import gc
 import json
 
 import httpx
@@ -212,6 +213,9 @@ async def test_authenticated_write_preparation_recovery(
     from test_mcp_actions import ProposalHTTP, schema_for
     from test_orchestrate_flow import _mcp_route_files
 
+    # Match the existing authenticated lifecycle suite: collect prior cases'
+    # garbage before exercising the real 50 ms validation deadline.
+    gc.collect()
     main, memory, _, _, _, _, _ = delivery_flow
     name, arguments, missing = {
         "comment": ("github.add_issue_comment", {
