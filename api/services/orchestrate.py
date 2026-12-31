@@ -3762,7 +3762,7 @@ async def _run_ordinary_reads(
         if not isinstance(message, dict):
             return stop("malformed_call")
         calls = message.get("tool_calls")
-        if isinstance(calls, list) and any(
+        if purpose != "read" and isinstance(calls, list) and any(
             isinstance(call, dict) and isinstance(call.get("function"), dict)
             and call["function"].get("name") == LOCAL_SAVE_NAME for call in calls
         ):
@@ -3806,7 +3806,9 @@ async def _run_ordinary_reads(
         if purposes:
             purpose = next(iter(purposes))
             if purpose == "read":
-                tools[:] = [tool for tool in tools if tool["function"]["name"] not in write_names]
+                trace.pop("local_save_attempted", None)
+                tools[:] = [tool for tool in tools if tool["function"]["name"] not in write_names
+                            and tool["function"]["name"] != LOCAL_SAVE_NAME]
         elif purpose is None and any(call["function"]["name"] in allowed & write_names
                                      for call in calls):
             # Direct corrections already have their server-loaded pending schema.
@@ -3838,6 +3840,8 @@ async def _run_ordinary_reads(
                 # Count denied, invalid and duplicate attempts too: no free retry loop.
                 trace["call_count"] += 1
                 if not isinstance(name, str) or name not in allowed:
+                    reason = "tool_denied"
+                elif name == LOCAL_SAVE_NAME and purpose == "read":
                     reason = "tool_denied"
                 elif (catalog is not None and name in catalog.names
                       and catalog.get(name).effect != "read" and purpose != "prepare_change"):

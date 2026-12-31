@@ -1370,8 +1370,8 @@ does not infer those states from MCP errors or result text.
 Discovery requires a turn-fixed `purpose`: `read` or `prepare_change`, declared
 before catalog results. It records intent only; it grants no permission. Missing,
 invalid or conflicting purposes stop discovery. Read intent cannot load write
-schemas or prepare an MCP change. Server-loaded pending revisions retain their
-direct correction path, and local saves retain their separate flow.
+schemas or prepare a change, including a local save. Server-loaded pending
+revisions and standalone local saves retain their separate flows.
 
 Discovery and preparation retain three ordinary rounds, five calls and four
 inferences. The sole round exception allows the fourth inference, after all

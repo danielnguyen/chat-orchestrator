@@ -820,7 +820,8 @@ explain remaining work. No classifier or extra inference runs for casual chat.
 
 Discovery requires `purpose: read` or `purpose: prepare_change` before catalog
 results, fixed for the turn. This is intent, never permission. Read purpose cannot
-load write schemas. Missing, invalid or conflicting purposes fail safely.
+load write schemas or prepare local saves. Standalone saves and direct revisions
+remain available. Missing, invalid or conflicting purposes fail safely.
 After three ordinary rounds, the existing fourth inference may prepare one preview
 using a loaded MCP write schema and complete validated arguments. This sole round
 exception permits no batch, discovery, read, local save, retry or dispatch, and
