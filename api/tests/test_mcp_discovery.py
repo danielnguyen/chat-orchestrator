@@ -360,15 +360,19 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("domain", ["movie", "equipment"])
 @pytest.mark.parametrize("purpose", ["prepare_change", "read"])
-@pytest.mark.parametrize("two_words,has_write,misleading,reverse", [
-    (False, True, "vacation", False),
-    (True, True, "vacation", False),
-    (True, True, "zz_leave", True),
-    (True, False, "vacation", False),
-    (True, False, "zz_leave", True),
+@pytest.mark.parametrize("two_words,has_write,misleading,reverse,leave_description", [
+    (False, True, "vacation", False, "Request annual leave."),
+    (True, True, "vacation", False, "Request annual leave."),
+    (True, True, "zz_leave", True, "Request annual leave."),
+    (True, False, "vacation", False, "Request annual leave."),
+    (True, False, "zz_leave", True, "Request annual leave."),
+    (True, True, "vacation", False, "Request a day of annual leave by date."),
+    (True, True, "zz_leave", True, "Request a day of annual leave by date."),
+    (True, False, "vacation", False, "Request a day of annual leave."),
+    (True, False, "zz_leave", True, "Request a day of annual leave."),
 ])
 async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
-    domain, purpose, two_words, has_write, misleading, reverse,
+    domain, purpose, two_words, has_write, misleading, reverse, leave_description,
 ):
     raw = [
         *[{"name": f"a_{i}", "description": f"Check {domain} request availability." if two_words
@@ -386,9 +390,9 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
          "annotations": {"readOnlyHint": False}, "inputSchema": {
              "type": "object", "properties": {"selection": {"type": "string"}},
              "required": ["selection"]}}] if has_write else []),
-        {"name": misleading, "description": "Request annual leave.",
+        {"name": misleading, "description": leave_description,
          "annotations": {"readOnlyHint": False},
-         "inputSchema": {"type": "object", "properties": {}}},
+         "inputSchema": {"type": "object", "properties": {"date": {"type": "string"}}}},
     ]
     snapshot = CatalogSnapshot.from_tools(raw[::-1] if reverse else raw)
     model_calls, executed, payloads = [{}], [], []
