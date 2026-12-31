@@ -1367,8 +1367,20 @@ retain the tool result. Authoritative CR `partial` and `failed` outcomes receive
 distinct reports without claiming verification or absence of side effects; CO
 does not infer those states from MCP errors or result text.
 
-Discovery and preparation remain within the three-round, five-call,
-four-inference limits. Every inference, including correction and fallback,
+Discovery requires a turn-fixed `purpose`: `read` or `prepare_change`, declared
+before catalog results. It records intent only; it grants no permission. Missing,
+invalid or conflicting purposes stop discovery. Read intent cannot load write
+schemas or prepare a change, including a local save. Server-loaded pending
+revisions and standalone local saves retain their separate flows.
+
+Discovery and preparation retain three ordinary rounds, five calls and four
+inferences. The sole round exception allows the fourth inference, after all
+three ordinary rounds, to prepare one preview with a previously loaded MCP write
+schema. It validates the whole call before acting and admits no batch, discovery,
+read, local save, retry or dispatch. Stricter configured limits, fallback accounting
+and context budgets still apply. A prepared preview ends generation after valid
+same-batch work finishes; CO returns the authoritative server preview.
+Every inference, including correction and fallback,
 retains full provider-payload budgeting. Confirmation needs no inference and makes
 at most one external MCP call. Runtime state operations are bounded separately:
 one lookup (plus one read by retained ID when lookup has no eligible proposal),
@@ -1419,8 +1431,9 @@ public sources are not prescribed as a repair for a connected-service failure.
 Preparation receipts distinguish issued and clarification-required proposals
 from dispatch, which still requires explicit latest-revision confirmation.
 
-When MCP reads fail and there is neither usable source evidence nor a prepared
-proposal, a bounded local failure response replaces ungrounded provider prose.
+For a declared change without a prepared proposal, a bounded local limitation
+replaces provider prose even after successful reads or early completion. Ordinary
+failed reads without usable source evidence retain their local failure response.
 A bounded provider question can instead nominate one required field from a
 loaded write schema. CO renders a neutral question for that field alongside the
 failure category, discarding the provider's surrounding prose and any proposed
@@ -1428,10 +1441,8 @@ values. This keeps missing-detail clarification available without preparing a
 proposal, including on budget exhaustion. Ambiguous, optional or unloaded fields
 retain the generic failure response. A question grants no write authority.
 This prevents a generic failure from becoming a claimed access denial or
-completed write. Partial successful reads
-retain normal model synthesis and source references; their truthful wording
-still depends on the provider following the supplied failure guidance. Canonical
-previews and uncertain-effect responses remain authoritative. No classifier,
+completed write. Ordinary reads retain normal model synthesis and source
+references. Canonical previews and uncertain-effect responses remain authoritative. No classifier,
 extra inference, retry, or increased context budget is introduced.
 
 ## Tool evidence on conversation follow-ups

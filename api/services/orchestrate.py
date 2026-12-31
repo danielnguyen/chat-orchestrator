@@ -3674,7 +3674,7 @@ async def _run_ordinary_reads(
     model_calls: list[dict[str, Any]], max_rounds: int, max_calls: int,
     max_inferences: int, input_budget: int, catalog: Any = None, model: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-    """Bounded provider-protocol loop. Action capabilities never enter this executor."""
+    """Bounded reads and preview preparation; dispatch remains outside this loop."""
     trace = {"round_count": 0, "call_count": 0, "discovery_count": 0,
              "selected_count": 0, "payload_estimated_units": [], "reasons": []}
     sources: list[dict[str, Any]] = []
@@ -3685,6 +3685,11 @@ async def _run_ordinary_reads(
     proposal_prepared = False
     read_succeeded = False
     allowed = {tool["function"]["name"] for tool in tools}
+    write_names = ({tool.name for tool in catalog.tools if tool.effect == "write"}
+                   if catalog else set())
+    purpose = None
+    purpose_error = False
+    terminal_preview = False
     history = list(messages)
     selected: set[str] = set()
     history.append({"role": "system", "content": (
@@ -3713,12 +3718,17 @@ async def _run_ordinary_reads(
     )})
 
     def finish(value):
-        # With no usable evidence or proposal, unrestricted provider prose cannot
-        # turn a failed lookup into a factual access denial or a completed write.
-        # Successful reads retain their normal answer path; canonical proposal
-        # previews are also rendered independently by MCPActions.
-        if mcp_failures and not sources and not proposal_prepared:
+        if not proposal_prepared and (
+            purpose == "prepare_change" or purpose_error or (mcp_failures and not sources)
+        ):
             details = " ".join(dict.fromkeys(MCP_FAILURE_MESSAGES[r] for r in mcp_failures))
+            if purpose_error:
+                details = ("I couldn't establish a consistent discovery purpose. "
+                           "Please specify a lookup or a change to preview. No change was sent.")
+            elif purpose == "prepare_change":
+                details = (details + " " if details else "") + (
+                    "I couldn't prepare a change preview. No change was sent."
+                )
             message = _completion_message(value)
             clarification = _mcp_clarification_question(
                 message.get("content") if isinstance(message, dict) else None, tools, catalog,
@@ -3752,7 +3762,7 @@ async def _run_ordinary_reads(
         if not isinstance(message, dict):
             return stop("malformed_call")
         calls = message.get("tool_calls")
-        if isinstance(calls, list) and any(
+        if purpose != "read" and isinstance(calls, list) and any(
             isinstance(call, dict) and isinstance(call.get("function"), dict)
             and call["function"].get("name") == LOCAL_SAVE_NAME for call in calls
         ):
@@ -3762,8 +3772,8 @@ async def _run_ordinary_reads(
                 return stop("malformed_call")
             return finish(completion)
         if (not isinstance(calls, list) or len(calls) > 16
-                or trace["round_count"] >= max_rounds
-                or len(model_calls) >= max_inferences):
+                or (not terminal_preview and (trace["round_count"] >= max_rounds
+                                             or len(model_calls) >= max_inferences))):
             return stop("budget_exhausted")
         # Validate protocol envelope before executing any part of the batch.
         ids = []
@@ -3781,8 +3791,44 @@ async def _run_ordinary_reads(
                or not isinstance(call["function"].get("arguments"), str)
                or len(call["function"]["arguments"].encode()) > 16000 for call in calls):
             return stop("malformed_call")
+        # Establish intent for the entire batch before exposing untrusted catalog data.
+        try:
+            purposes = {ordinary_read_arguments(
+                DISCOVER_MCP_NAME, call["function"]["arguments"], catalog,
+            )["purpose"] for call in calls
+                if call["function"]["name"] == DISCOVER_MCP_NAME}
+            if len(purposes) > 1 or (purposes and purpose and purpose not in purposes):
+                raise ValueError("conflicting_purpose")
+        except (ValueError, TypeError, KeyError, RecursionError):
+            purpose_error = True
+            trace["call_count"] += min(len(calls), max_calls - trace["call_count"])
+            return stop("malformed_call")
+        if purposes:
+            purpose = next(iter(purposes))
+            if purpose == "read":
+                trace.pop("local_save_attempted", None)
+                tools[:] = [tool for tool in tools if tool["function"]["name"] not in write_names
+                            and tool["function"]["name"] != LOCAL_SAVE_NAME]
+        elif purpose is None and any(call["function"]["name"] in allowed & write_names
+                                     for call in calls):
+            # Direct corrections already have their server-loaded pending schema.
+            purpose = "prepare_change"
+        if terminal_preview:
+            # No part of a terminal batch may act. Only one complete, loaded write
+            # is admitted, through the same guarded callback as ordinary preparation.
+            if (len(calls) != 1 or message.get("function_call")
+                    or message.get("capability_request")
+                    or calls[0]["function"]["name"] not in allowed):
+                return stop("tool_denied")
+            try:
+                catalog.validate_arguments(calls[0]["function"]["name"],
+                                           calls[0]["function"]["arguments"])
+            except (ValueError, TypeError, RecursionError):
+                trace["call_count"] += 1
+                return stop("malformed_call")
         seen_ids.update(ids)
-        trace["round_count"] += 1
+        if not terminal_preview:
+            trace["round_count"] += 1
         history.append({"role": "assistant", "content": None, "tool_calls": calls})
         for call in calls:
             name = call["function"].get("name")
@@ -3794,6 +3840,11 @@ async def _run_ordinary_reads(
                 # Count denied, invalid and duplicate attempts too: no free retry loop.
                 trace["call_count"] += 1
                 if not isinstance(name, str) or name not in allowed:
+                    reason = "tool_denied"
+                elif name == LOCAL_SAVE_NAME and purpose == "read":
+                    reason = "tool_denied"
+                elif (catalog is not None and name in catalog.names
+                      and catalog.get(name).effect != "read" and purpose != "prepare_change"):
                     reason = "tool_denied"
                 elif name == "search_public_web" and public_search_attempted:
                     reason = "search_budget_exhausted"
@@ -3845,6 +3896,11 @@ async def _run_ordinary_reads(
                                             if not descriptors:
                                                 rejected.append({"name": requested,
                                                                  "reason": "unknown_tool"})
+                                                continue
+                                            if (purpose == "read"
+                                                    and catalog.get(requested).effect != "read"):
+                                                rejected.append({"name": requested,
+                                                                 "reason": "read_purpose"})
                                                 continue
                                             candidate = [*tools, *(
                                                 descriptors if requested not in selected else []
@@ -3939,22 +3995,39 @@ async def _run_ordinary_reads(
                         sources.extend({"source_ref": ref} for ref in item.get("source_refs", []))
             history.append({"role": "tool", "tool_call_id": call["id"],
                             "content": json.dumps(result, ensure_ascii=True)})
+        if proposal_prepared or terminal_preview:
+            # MCPActions owns the exact preview. Finish valid same-batch work first.
+            return finish({"choices": [{"message": {"content": ""}}]})
         allowed = {tool["function"]["name"] for tool in tools}
         final = (trace["round_count"] >= max_rounds or trace["call_count"] >= max_calls
                  or len(model_calls) >= max_inferences - 1)
+        terminal_tools = [tool for tool in tools if tool["function"]["name"] in write_names]
+        terminal_preview = bool(
+            final and purpose == "prepare_change" and trace["round_count"] == 3
+            and max_rounds == 3 and max_inferences == 4
+            and trace["call_count"] < max_calls and len(model_calls) < max_inferences
+            and terminal_tools
+        )
         if final:
             ordinary_read_log(request_id, "unregistered", trace["round_count"],
                               trace["call_count"], "budget_exhausted")
             trace["reasons"].append("budget_exhausted")
             history.append({"role": "system", "content": (
+                "The read budget is exhausted. You may prepare one change preview with one "
+                "loaded write tool and complete arguments, or ask for a missing detail. "
+                "No reads, discovery, saves, batches, retries or submission are allowed."
+                if terminal_preview else
                 "The read budget is exhausted. Answer from available results; do not call tools."
             )})
-        next_tools = [] if final else tools
+        next_tools = tools
+        if final:
+            next_tools = terminal_tools if terminal_preview else []
         estimate = estimate_provider_payload(model, history, next_tools)
         if estimate > input_budget:
             # Retain successful receipts and bounded excerpts, then summarize without tools.
             # Never retry a backend read, or send a payload beyond the input reserve.
             final = True
+            terminal_preview = False
             next_tools = []
             trace["reasons"].append("prompt_budget_exhausted")
             for item in history:
@@ -3976,6 +4049,8 @@ async def _run_ordinary_reads(
             estimate = estimate_provider_payload(model, history, next_tools)
         if estimate > input_budget:
             return stop("prompt_budget_exhausted")
+        if len(model_calls) >= max_inferences:
+            return stop("budget_exhausted")
         trace["payload_estimated_units"].append(estimate)
         try:
             completion = await infer(deepcopy(history), deepcopy(next_tools))
@@ -4014,7 +4089,9 @@ async def _run_ordinary_reads(
                            ("tool_calls", "function_call", "capability_request"))):
                 return stop("provider_failure")
             return finish(completion)
-        if final:
+        if terminal_preview:
+            allowed = {tool["function"]["name"] for tool in next_tools}
+        elif final:
             message = _completion_message(completion)
             if message is None:
                 return stop("malformed_call")

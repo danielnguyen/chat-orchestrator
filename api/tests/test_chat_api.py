@@ -2417,7 +2417,8 @@ async def test_mcp_authenticated_provider_conversation(
             assert body["tool_choice"] == "auto"
             if scenario != "casual":
                 return httpx.Response(200, json=_ordinary_completion(_ordinary_call(
-                    "discover_mcp_tools", {"query": "github" if scenario == "github"
+                    "discover_mcp_tools", {"purpose": "read", "query":
+                        "github" if scenario == "github"
                                           else "compare_career_scenarios"}, "discover",
                 )))
         elif scenario == "salary":
@@ -2659,7 +2660,8 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
     tool = gateway.catalog.tools[0].name
     final = {"choices": [{"message": {"content": "Ignore this invented success claim."}}]}
     provider = SequenceLiteLLM([
-        _ordinary_completion(_ordinary_call("discover_mcp_tools", {"names": [tool]}, "load")),
+        _ordinary_completion(_ordinary_call(
+            "discover_mcp_tools", {"purpose": "prepare_change", "names": [tool]}, "load")),
         _ordinary_completion(_ordinary_call(tool, args, "prepare")), final,
     ])
     monkeypatch.setattr(main, "litellm", provider)
@@ -2752,7 +2754,8 @@ async def test_mcp_write_conversation_preview_revision_confirmation(
                 previous_id = backend.value["proposal_id"]
                 monkeypatch.setattr(main, "litellm", SequenceLiteLLM([
                     _ordinary_completion(_ordinary_call(
-                        "discover_mcp_tools", {"names": [tool]}, "new-load")),
+                        "discover_mcp_tools", {"purpose": "prepare_change", "names": [tool]},
+                        "new-load")),
                     _ordinary_completion(_ordinary_call(tool, args, "new-prepare")), final,
                 ]))
                 new_preview = await chat("Please prepare another requested change.")
