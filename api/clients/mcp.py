@@ -512,12 +512,13 @@ class CatalogSnapshot:
                     inputs = fields(tool.input_json) & (terms[tool.name] - words)
                     support[tool.name] = {
                         read.name: len(terms[tool.name] & terms[read.name]) / len(terms[tool.name])
-                        for score, read in scored if read.effect == "read" and score == top_score
-                        and inputs & terms[read.name]
+                        for _, read in scored if read.effect == "read" and inputs & terms[read.name]
                     }
             write = max(
                 ((score, tool) for score, tool in scored if tool.effect == "write"
-                 and (score == top_score or max(support[tool.name].values(), default=0) > 0.5)),
+                 and (score == top_score or any(
+                     read_score == top_score and support[tool.name].get(read.name, 0) > 0.5
+                     for read_score, read in scored))),
                 key=lambda row: (row[0], max(support[row[1].name].values(), default=0)),
                 default=(0, None),
             )[1]

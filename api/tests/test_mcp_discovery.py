@@ -361,25 +361,27 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
 @pytest.mark.parametrize("domain", ["movie", "equipment"])
 @pytest.mark.parametrize("purpose", ["prepare_change", "read"])
 @pytest.mark.parametrize(
-    "two_words,has_write,misleading,reverse,leave_description,nested,competing", [
-    (False, True, "vacation", False, "Request annual leave.", False, False),
-    (True, True, "vacation", False, "Request annual leave.", False, False),
-    (True, True, "zz_leave", True, "Request annual leave.", False, False),
-    (True, False, "vacation", False, "Request annual leave.", False, False),
-    (True, False, "zz_leave", True, "Request annual leave.", False, False),
-    (True, True, "vacation", False, "Request a day of annual leave by date.", False, False),
-    (True, True, "zz_leave", True, "Request a day of annual leave by date.", False, False),
-    (True, False, "vacation", False, "Request a day of annual leave.", False, False),
-    (True, False, "zz_leave", True, "Request a day of annual leave.", False, False),
-    (False, True, "vacation", False, "Request annual leave.", True, False),
-    (True, True, "zz_leave", True, "Request a day of annual leave by date.", True, False),
-    (True, True, "vacation", False, "Request a day of annual leave by date.", False, True),
-    (True, True, "zz_leave", True, "Request a day of annual leave by date.", False, True),
-    (True, False, "vacation", False, "Request a day of annual leave by date.", False, True),
-    (True, False, "zz_leave", True, "Request a day of annual leave by date.", False, True),
+    "operation,has_write,misleading,reverse,leave_description,nested,competing", [
+    (None, True, "vacation", False, "Request annual leave.", False, False),
+    ("request", True, "vacation", False, "Request annual leave.", False, False),
+    ("request", True, "zz_leave", True, "Request annual leave.", False, False),
+    ("request", False, "vacation", False, "Request annual leave.", False, False),
+    ("request", False, "zz_leave", True, "Request annual leave.", False, False),
+    ("request", True, "vacation", False, "Request a day of annual leave by date.", False, False),
+    ("request", True, "zz_leave", True, "Request a day of annual leave by date.", False, False),
+    ("request", False, "vacation", False, "Request a day of annual leave.", False, False),
+    ("request", False, "zz_leave", True, "Request a day of annual leave.", False, False),
+    (None, True, "vacation", False, "Request annual leave.", True, False),
+    ("request", True, "zz_leave", True, "Request a day of annual leave by date.", True, False),
+    ("request", True, "vacation", False, "Request a day of annual leave by date.", False, True),
+    ("request", True, "zz_leave", True, "Request a day of annual leave by date.", False, True),
+    ("request", False, "vacation", False, "Request a day of annual leave by date.", False, True),
+    ("request", False, "zz_leave", True, "Request a day of annual leave by date.", False, True),
+    ("add", True, "vacation", False, "Request annual leave.", False, False),
+    ("add", True, "zz_leave", True, "Request annual leave.", False, False),
 ])
 async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
-    domain, purpose, two_words, has_write, misleading, reverse, leave_description, nested,
+    domain, purpose, operation, has_write, misleading, reverse, leave_description, nested,
     competing,
 ):
     arguments = {"selection": "verified-choice"}
@@ -390,17 +392,17 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
         write_schema = {"type": "object", "properties": {"payload": write_schema},
                         "required": ["payload"]}
     raw = [
-        *[{"name": f"a_{i}", "description": f"Check {domain} request availability." if two_words
+        *[{"name": f"a_{i}", "description": f"Check {domain} request availability." if operation
            else f"Read {domain} reviews and statistics.",
            "annotations": {"readOnlyHint": True},
            "inputSchema": {"type": "object", "properties": {}}}
-          for i in range(4 if two_words else 5)],
+          for i in range(4 if operation else 5)],
         {"name": "z_find", "description":
          f"Find a {domain} by title and return a request selection."
-         if two_words else f"Find {domain} selection by exact name.",
+         if operation else f"Find {domain} selection by exact name.",
          "annotations": {"readOnlyHint": True}, "inputSchema": {
              "type": "object", "properties": {"query": {"type": "string"}}}},
-        *([{"name": "z_apply", "description": f"Add a {domain} using a selection." if two_words
+        *([{"name": "z_apply", "description": f"Add a {domain} using a selection." if operation
             else f"Request {domain} selection.",
          "annotations": {"readOnlyHint": False}, "inputSchema": write_schema}]
           if has_write else []),
@@ -439,7 +441,7 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
 
     _, trace, _ = await _run_ordinary_reads(
         completion=_ordinary_completion(_ordinary_call(DISCOVER_MCP_NAME, {
-            "purpose": purpose, "query": f"{domain} request" if two_words else domain,
+            "purpose": purpose, "query": f"{operation} {domain}" if operation else domain,
         }, "discover")),
         messages=[{"role": "user", "content": f"Please request this {domain}."}],
         tools=copy.deepcopy([DISCOVER_MCP_TOOL]), execute=execute, infer=infer,
@@ -449,7 +451,7 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
     offered = {t["function"]["name"] for t in payloads[0]} & snapshot.names
     assert len(offered) <= 5
     assert not any(snapshot.get(n).upstream_name == misleading for n in offered)
-    if two_words and not has_write:
+    if operation and not has_write:
         assert any(snapshot.get(n).upstream_name == "z_find" for n in offered)
     if purpose == "prepare_change" and has_write:
         assert [snapshot.get(n).upstream_name for n, _ in executed] == ["z_find", "z_apply"]
