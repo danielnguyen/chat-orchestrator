@@ -361,29 +361,45 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
 @pytest.mark.parametrize("domain", ["movie", "equipment"])
 @pytest.mark.parametrize("purpose", ["prepare_change", "read"])
 @pytest.mark.parametrize(
-    "operation,has_write,misleading,reverse,leave_description,nested,competing", [
-    (None, True, "vacation", False, "Request annual leave.", False, False),
-    ("request", True, "vacation", False, "Request annual leave.", False, False),
-    ("request", True, "zz_leave", True, "Request annual leave.", False, False),
-    ("request", False, "vacation", False, "Request annual leave.", False, False),
-    ("request", False, "zz_leave", True, "Request annual leave.", False, False),
-    ("request", True, "vacation", False, "Request a day of annual leave by date.", False, False),
-    ("request", True, "zz_leave", True, "Request a day of annual leave by date.", False, False),
-    ("request", False, "vacation", False, "Request a day of annual leave.", False, False),
-    ("request", False, "zz_leave", True, "Request a day of annual leave.", False, False),
-    (None, True, "vacation", False, "Request annual leave.", True, False),
-    ("request", True, "zz_leave", True, "Request a day of annual leave by date.", True, False),
-    ("request", True, "vacation", False, "Request a day of annual leave by date.", False, True),
-    ("request", True, "zz_leave", True, "Request a day of annual leave by date.", False, True),
-    ("request", False, "vacation", False, "Request a day of annual leave by date.", False, True),
-    ("request", False, "zz_leave", True, "Request a day of annual leave by date.", False, True),
-    ("add", True, "vacation", False, "Request annual leave.", False, False),
-    ("add", True, "zz_leave", True, "Request annual leave.", False, False),
+    "query_template,has_write,misleading,reverse,leave_description,"
+    "nested,competing,wording", [
+    ("{domain}", True, "vacation", False, "Request annual leave.", False, False, None),
+    ("request {domain}", True, "vacation", False, "Request annual leave.", False, False, None),
+    ("request {domain}", True, "zz_leave", True, "Request annual leave.", False, False, None),
+    ("request {domain}", False, "vacation", False, "Request annual leave.", False, False, None),
+    ("request {domain}", False, "zz_leave", True, "Request annual leave.", False, False, None),
+    ("request {domain}", True, "vacation", False,
+     "Request a day of annual leave by date.", False, False, None),
+    ("request {domain}", True, "zz_leave", True,
+     "Request a day of annual leave by date.", False, False, None),
+    ("request {domain}", False, "vacation", False,
+     "Request a day of annual leave.", False, False, None),
+    ("request {domain}", False, "zz_leave", True,
+     "Request a day of annual leave.", False, False, None),
+    ("{domain}", True, "vacation", False, "Request annual leave.", True, False, None),
+    ("request {domain}", True, "zz_leave", True,
+     "Request a day of annual leave by date.", True, False, None),
+    ("request {domain}", True, "vacation", False,
+     "Request a day of annual leave by date.", False, True, None),
+    ("request {domain}", True, "zz_leave", True,
+     "Request a day of annual leave by date.", False, True, None),
+    ("request {domain}", False, "vacation", False,
+     "Request a day of annual leave by date.", False, True, None),
+    ("request {domain}", False, "zz_leave", True,
+     "Request a day of annual leave by date.", False, True, None),
+    ("add {domain}", True, "vacation", False, "Request annual leave.", False, False, None),
+    ("add {domain}", True, "zz_leave", True, "Request annual leave.", False, False, None),
+    ("{domain} request", True, "vacation", False, "Request leave by date.", False, True, None),
+    ("{domain} request", False, "zz_leave", True, "Request leave by date.", False, True, None),
+    ("request {domain}", True, "vacation", False, "Request annual leave.", True, False, "verified"),
+    ("{domain} request", True, "zz_leave", True,
+     "Request annual leave.", False, False, "no_articles"),
 ])
 async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
-    domain, purpose, operation, has_write, misleading, reverse, leave_description, nested,
-    competing,
+    domain, purpose, query_template, has_write, misleading, reverse, leave_description, nested,
+    competing, wording,
 ):
+    operation = query_template != "{domain}"
     arguments = {"selection": "verified-choice"}
     write_schema = {"type": "object", "properties": {"selection": {"type": "string"}},
                     "required": ["selection"]}
@@ -412,6 +428,10 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
     ]
     if competing:
         raw[0]["description"] = f"Check {domain} request availability by date."
+    if wording == "verified":
+        raw[-2]["description"] = f"Add a {domain} using a verified selection."
+    elif wording == "no_articles":
+        raw[-3]["description"] = f"Find {domain} by title and return request selection."
     snapshot = CatalogSnapshot.from_tools(raw[::-1] if reverse else raw)
     model_calls, executed, payloads = [{}], [], []
 
@@ -441,7 +461,7 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
 
     _, trace, _ = await _run_ordinary_reads(
         completion=_ordinary_completion(_ordinary_call(DISCOVER_MCP_NAME, {
-            "purpose": purpose, "query": f"{operation} {domain}" if operation else domain,
+            "purpose": purpose, "query": query_template.format(domain=domain),
         }, "discover")),
         messages=[{"role": "user", "content": f"Please request this {domain}."}],
         tools=copy.deepcopy([DISCOVER_MCP_TOOL]), execute=execute, infer=infer,

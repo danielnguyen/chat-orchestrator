@@ -1374,13 +1374,16 @@ schemas or prepare a change, including a local save. Server-loaded pending
 revisions and standalone local saves retain their separate flows.
 
 Query discovery loads up to five matching schemas together. For `prepare_change`,
-it reserves one slot for a relevant annotated write. A write must have the top
-query score or share a described input field, including nested fields, with the
-strongest matching reads. Those input terms also break ties between equally relevant writes; incidental
-prose overlap cannot reserve a slot. Remaining matches keep query relevance
-first, using those input terms to break ties before tool name. This helps a
-related lookup survive competing reads; it does not establish a dependency or
-guarantee model choice.
+it reserves one slot for a relevant annotated write. Common operation words
+(such as add, request and update) still contribute to the full query score, but
+cannot qualify a write on their own when the query contains other terms.
+Operation-only queries retain their full matching behavior. A qualifying write
+must have the top query score or share a described input field, including nested
+fields, with a strongest matching read. Shared input-field counts break ties
+between equally relevant writes and between equally relevant reads, so a write
+can retain a lower-scoring prerequisite. Description length, filler words and
+word order do not affect that field comparison. This is a discovery hint, not a
+verified dependency or a guarantee of model choice.
 Unmatched writes are excluded. Read-purpose ranking, explicit list/load and paging remain
 available. Guidance favors finding a change and its needed lookup in one discovery.
 

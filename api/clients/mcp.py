@@ -488,7 +488,13 @@ class CatalogSnapshot:
                 scored.append((score, tool))
         scored.sort(key=lambda row: (-row[0], row[1].name))
         if purpose == "prepare_change" and scored:
-            top_score = scored[0][0]
+            subjects = words - {"add", "append", "change", "create", "delete", "edit", "insert",
+                                "make", "modify", "post", "remove", "rename", "replace", "request",
+                                "save", "send", "set", "submit", "update"} or words
+            scored = [(score, tool) for score, tool in scored if tool.effect != "write"
+                      or any(word in f"{tool.upstream_name} {tool.description}".casefold()
+                             for word in subjects)]
+            top_score = max((score for score, _ in scored), default=0)
             terms = {tool.name: set(re.findall(r"[^\W_]+", tool.description.casefold()))
                      for _, tool in scored}
             def fields(schema_json):
@@ -504,20 +510,20 @@ class CatalogSnapshot:
                                    for child in node.get(k, []))
                 return set(re.findall(r"[^\W_]+", " ".join(names).casefold()))
 
-            # A weaker write needs one strong read covering most of its description
-            # and a described input field, rather than scattered field mentions.
+            # Common operation words cannot qualify a write when the query names
+            # another concept. Described input fields suggest prerequisite reads.
             support = {}
             for _, tool in scored:
                 if tool.effect == "write":
                     inputs = fields(tool.input_json) & (terms[tool.name] - words)
                     support[tool.name] = {
-                        read.name: len(terms[tool.name] & terms[read.name]) / len(terms[tool.name])
+                        read.name: len(inputs & terms[read.name])
                         for _, read in scored if read.effect == "read" and inputs & terms[read.name]
                     }
             write = max(
                 ((score, tool) for score, tool in scored if tool.effect == "write"
                  and (score == top_score or any(
-                     read_score == top_score and support[tool.name].get(read.name, 0) > 0.5
+                     read_score == top_score and support[tool.name].get(read.name, 0)
                      for read_score, read in scored))),
                 key=lambda row: (row[0], max(support[row[1].name].values(), default=0)),
                 default=(0, None),
