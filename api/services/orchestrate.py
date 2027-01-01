@@ -11994,6 +11994,7 @@ async def orchestrate_chat(
                 "content": ((runtime_overlay or {}).get("content", "") + "\n" + guidance),
             }
         signals = _compute_signals(effective_payload, retrieval_bundle)
+        signals["profile_name"] = profile["profile_name"]
         registry = _load_model_registry(model_registry_path)
 
         override_requested = effective_payload.get("model_override")
