@@ -394,6 +394,10 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
     ("request {domain}", True, "vacation", False, "Request annual leave.", True, False, "verified"),
     ("{domain} request", True, "zz_leave", True,
      "Request annual leave.", False, False, "no_articles"),
+    ("request a {domain}", True, "vacation", False,
+     "Request leave by date.", False, True, None),
+    ("a {domain} request", False, "zz_leave", True,
+     "Request leave by date.", True, True, None),
 ])
 async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
     domain, purpose, query_template, has_write, misleading, reverse, leave_description, nested,

@@ -1377,8 +1377,10 @@ Query discovery loads up to five matching schemas together. For `prepare_change`
 it reserves one slot for a relevant annotated write. Common operation words
 (such as add, request and update) still contribute to the full query score, but
 cannot qualify a write on their own when the query contains other terms.
-Operation-only queries retain their full matching behavior. A qualifying write
-must have the top query score or share a described input field, including nested
+Subject matches require whole words in the tool name or description; an article
+cannot match inside an unrelated word. Operation-only queries retain their full
+matching behavior. A qualifying write must have the top query score or share a
+described input field, including nested
 fields, with a strongest matching read. Shared input-field counts break ties
 between equally relevant writes and between equally relevant reads, so a write
 can retain a lower-scoring prerequisite. Description length, filler words and

@@ -490,10 +490,11 @@ class CatalogSnapshot:
         if purpose == "prepare_change" and scored:
             subjects = words - {"add", "append", "change", "create", "delete", "edit", "insert",
                                 "make", "modify", "post", "remove", "rename", "replace", "request",
-                                "save", "send", "set", "submit", "update"} or words
+                                "save", "send", "set", "submit", "update"}
             scored = [(score, tool) for score, tool in scored if tool.effect != "write"
-                      or any(word in f"{tool.upstream_name} {tool.description}".casefold()
-                             for word in subjects)]
+                      or not subjects
+                      or subjects & set(re.findall(
+                          r"[^\W_]+", f"{tool.upstream_name} {tool.description}".casefold()))]
             top_score = max((score for score, _ in scored), default=0)
             terms = {tool.name: set(re.findall(r"[^\W_]+", tool.description.casefold()))
                      for _, tool in scored}
