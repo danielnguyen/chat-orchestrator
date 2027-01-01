@@ -360,21 +360,27 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("domain", ["movie", "equipment"])
 @pytest.mark.parametrize("purpose", ["prepare_change", "read"])
-@pytest.mark.parametrize("two_words,has_write,misleading,reverse,leave_description,nested", [
-    (False, True, "vacation", False, "Request annual leave.", False),
-    (True, True, "vacation", False, "Request annual leave.", False),
-    (True, True, "zz_leave", True, "Request annual leave.", False),
-    (True, False, "vacation", False, "Request annual leave.", False),
-    (True, False, "zz_leave", True, "Request annual leave.", False),
-    (True, True, "vacation", False, "Request a day of annual leave by date.", False),
-    (True, True, "zz_leave", True, "Request a day of annual leave by date.", False),
-    (True, False, "vacation", False, "Request a day of annual leave.", False),
-    (True, False, "zz_leave", True, "Request a day of annual leave.", False),
-    (False, True, "vacation", False, "Request annual leave.", True),
-    (True, True, "zz_leave", True, "Request a day of annual leave by date.", True),
+@pytest.mark.parametrize(
+    "two_words,has_write,misleading,reverse,leave_description,nested,competing", [
+    (False, True, "vacation", False, "Request annual leave.", False, False),
+    (True, True, "vacation", False, "Request annual leave.", False, False),
+    (True, True, "zz_leave", True, "Request annual leave.", False, False),
+    (True, False, "vacation", False, "Request annual leave.", False, False),
+    (True, False, "zz_leave", True, "Request annual leave.", False, False),
+    (True, True, "vacation", False, "Request a day of annual leave by date.", False, False),
+    (True, True, "zz_leave", True, "Request a day of annual leave by date.", False, False),
+    (True, False, "vacation", False, "Request a day of annual leave.", False, False),
+    (True, False, "zz_leave", True, "Request a day of annual leave.", False, False),
+    (False, True, "vacation", False, "Request annual leave.", True, False),
+    (True, True, "zz_leave", True, "Request a day of annual leave by date.", True, False),
+    (True, True, "vacation", False, "Request a day of annual leave by date.", False, True),
+    (True, True, "zz_leave", True, "Request a day of annual leave by date.", False, True),
+    (True, False, "vacation", False, "Request a day of annual leave by date.", False, True),
+    (True, False, "zz_leave", True, "Request a day of annual leave by date.", False, True),
 ])
 async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
     domain, purpose, two_words, has_write, misleading, reverse, leave_description, nested,
+    competing,
 ):
     arguments = {"selection": "verified-choice"}
     write_schema = {"type": "object", "properties": {"selection": {"type": "string"}},
@@ -402,6 +408,8 @@ async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
          "annotations": {"readOnlyHint": False},
          "inputSchema": {"type": "object", "properties": {"date": {"type": "string"}}}},
     ]
+    if competing:
+        raw[0]["description"] = f"Check {domain} request availability by date."
     snapshot = CatalogSnapshot.from_tools(raw[::-1] if reverse else raw)
     model_calls, executed, payloads = [{}], [], []
 

@@ -489,8 +489,8 @@ class CatalogSnapshot:
         scored.sort(key=lambda row: (-row[0], row[1].name))
         if purpose == "prepare_change" and scored:
             top_score = scored[0][0]
-            related = {tool.name: set(re.findall(r"[^\W_]+", tool.description.casefold())) - words
-                       for _, tool in scored}
+            terms = {tool.name: set(re.findall(r"[^\W_]+", tool.description.casefold()))
+                     for _, tool in scored}
             def fields(schema_json):
                 names, pending = set(), [json.loads(schema_json)]
                 while pending:
@@ -504,23 +504,27 @@ class CatalogSnapshot:
                                    for child in node.get(k, []))
                 return set(re.findall(r"[^\W_]+", " ".join(names).casefold()))
 
-            # A shared input field can suggest a prerequisite; common prose cannot.
+            # A weaker write needs one strong read covering most of its description
+            # and a described input field, rather than scattered field mentions.
+            support = {}
             for _, tool in scored:
                 if tool.effect == "write":
-                    related[tool.name] &= fields(tool.input_json)
-            read_terms = set().union(*(related[tool.name] for score, tool in scored
-                                       if tool.effect == "read" and score == top_score))
+                    inputs = fields(tool.input_json) & (terms[tool.name] - words)
+                    support[tool.name] = {
+                        read.name: len(terms[tool.name] & terms[read.name]) / len(terms[tool.name])
+                        for score, read in scored if read.effect == "read" and score == top_score
+                        and inputs & terms[read.name]
+                    }
             write = max(
                 ((score, tool) for score, tool in scored if tool.effect == "write"
-                 and (score == top_score or related[tool.name] & read_terms)),
-                key=lambda row: (row[0], len(related[row[1].name] & read_terms)),
+                 and (score == top_score or max(support[tool.name].values(), default=0) > 0.5)),
+                key=lambda row: (row[0], max(support[row[1].name].values(), default=0)),
                 default=(0, None),
             )[1]
             if write:
                 scored.sort(key=lambda row: (
                     row[1] != write, -row[0],
-                    -len(related[write.name] & related[row[1].name]),
-                    row[1].name,
+                    -support[write.name].get(row[1].name, 0), row[1].name,
                 ))
         return [tool.name for _, tool in scored[:5]]
 
