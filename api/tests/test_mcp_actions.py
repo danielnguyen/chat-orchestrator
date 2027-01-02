@@ -512,6 +512,291 @@ async def test_unresolvable_canonical_preview_blocks_replacement(reference):
     await runtime.close()
 
 
+@pytest_asyncio.fixture
+async def unavailable_recovery_chat(tmp_path, monkeypatch):
+    from services.orchestrate import orchestrate_chat
+    from test_orchestrate_flow import (
+        FakeMemoryStore,
+        FakeRuntime,
+        SequenceLiteLLM,
+        _base_payload,
+        _mcp_route_files,
+    )
+
+    backend, gateway = ProposalHTTP(), Gateway(*CASES[0])
+    storage = ConversationalMemoryHTTP()
+    runtime_client, bms = backend.client(), storage.client()
+    await runtime_client.open()
+    await bms.open()
+    memory, runtime = FakeMemoryStore(), FakeRuntime()
+    runtime.mcp_proposal = runtime_client.mcp_proposal
+    for name in ('evaluate_conversational_fact', 'promote_conversational_fact',
+                 'get_conversational_save'):
+        monkeypatch.setattr(memory, name, getattr(bms, name), raising=False)
+    initial = MCPActions(runtime=runtime_client, mcp=gateway, scope=scope())
+    await initial.propose(gateway.catalog.tools[0], CASES[0][1])
+    retained = preview(backend.value)
+    proposal = copy.deepcopy(backend.value)
+    backend.value = None
+    backend.calls.clear()
+    memory.added_messages.append({
+        'owner_id': 'owner', 'conversation_id': 'conv-1', 'role': 'assistant',
+        'content': retained, 'message_id': str(uuid4()),
+    })
+    state = {'failure': 'missing', 'profile': 'Mavis', 'responses': [], 'proposal': proposal}
+    original_respond = backend.respond
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert body['owner_id'] == 'owner' and body['conversation_id'] == 'conv-1'
+        assert body['surface'] == 'telegram'
+        assert body['runtime_session_id'] == 'rtsession_1'
+        assert body['runtime_turn_id'] == 'rtturn_1'
+        assert body['active_persona_id'] == 'technical_architect'
+        if body['operation'] == 'read' and (
+            state['failure'] == 'transport' or body.get('proposal_id')
+            and state['failure'] in {'id_transport', 'id_not_found'}
+        ):
+            backend.calls.append(body)
+            if state['failure'] != 'id_not_found':
+                state['responses'].append('transport')
+                raise httpx.ReadTimeout('synthetic private recovery detail')
+            response = httpx.Response(200, json={'status': 'not_found', 'dispatch_allowed': False})
+        else:
+            response = original_respond(request)
+        state['responses'].append((response.status_code, response.json().get('status')))
+        return response
+
+    # Keep RuntimeClient's actual HTTP/status handling; replace only the transport.
+    await runtime_client.close()
+    runtime_client = RuntimeClient('https://runtime.example', None, client_factory=lambda **kw:
+                                   httpx.AsyncClient(**kw, transport=httpx.MockTransport(respond)))
+    await runtime_client.open()
+    runtime.mcp_proposal = runtime_client.mcp_proposal
+    original_retrieve, original_profile = memory.retrieve_bundle, memory.resolve_profile
+
+    async def retrieve(**kw):
+        result = await original_retrieve(**kw)
+        result['bundle']['recent'] = [{
+            **item, 'message_id': item.get('message_id', f'canonical-{index}'),
+            'created_at': f'2026-{index:04}', 'evidence_role': 'canonical',
+            'source_availability': 'not_applicable', 'freshness_state': 'unknown_freshness',
+            'durable_status': None, 'memory_id': None, 'source_kind': 'message',
+            'source_ref': {'ref_type': 'message',
+                           'ref_id': item.get('message_id', f'canonical-{index}')},
+            'supersedes': None, 'superseded_by': None,
+        } for index, item in enumerate(memory.added_messages)]
+        return result
+
+    async def profile(**kw):
+        result = await original_profile(**kw)
+        version = 6 if state['profile'] == 'Mavis' else 1
+        result.update(profile_name=state['profile'], profile_version=version,
+                      effective_profile_ref=f"owner:{state['profile']}:{version}")
+        return result
+
+    monkeypatch.setattr(memory, 'retrieve_bundle', retrieve)
+    monkeypatch.setattr(memory, 'resolve_profile', profile)
+    rules, models = _mcp_route_files(tmp_path)
+    rules.write_text(rules.read_text().replace('rules:\n', (
+        'rules:\n  - id: mavis\n    when: {profile_name: Mavis}\n'
+        '    then: {selected_model: synthetic-astra, provider: cloud, fallbacks: []}\n'
+    )))
+    models.write_text(models.read_text() + (
+        '  synthetic-astra:\n    provider: cloud\n    tools: true\n'
+        '    max_context_tokens: 128000\n'
+    ))
+
+    async def chat(text, completions, *, admitted=True):
+        provider = SequenceLiteLLM(completions)
+        result = await orchestrate_chat(
+            payload=_base_payload(conversation_id='conv-1', surface='telegram',
+                                  messages=[{'role': 'user', 'content': text}]),
+            memory_store=memory, runtime=runtime, mcp=gateway, litellm=provider,
+            rules_path=str(rules), model_registry_path=str(models),
+            allow_manual_override=True, request_id=uuid4().hex,
+            memory_hygiene_enabled=True,
+        )
+        assert (result['status'] != 'failed') == admitted, result
+        if admitted:
+            assert memory.added_messages[-1]['content'] == result['answer']
+        return result, provider
+
+    try:
+        yield state, chat, backend, gateway, memory, storage, retained
+    finally:
+        await runtime_client.close()
+        await bms.close()
+
+
+@pytest.mark.parametrize('profile', ['Mavis', 'ordinary'])
+@pytest.mark.parametrize('failure', [
+    'missing', 'transport', 'id_transport', 'id_not_found', 'fresh',
+])
+@pytest.mark.asyncio
+async def test_unavailable_prior_proposal_keeps_ordinary_chat_available(
+    unavailable_recovery_chat, profile, failure,
+):
+    state, chat, backend, gateway, memory, storage, retained = unavailable_recovery_chat
+    state.update(profile=profile, failure=failure)
+    if failure == 'fresh':
+        memory.added_messages.clear()
+    for question, answer in [('What is two plus two?', 'Four.'),
+                             ('What is three plus three?', 'Six.')]:
+        result, provider = await chat(question, [
+            {'choices': [{'message': {'content': answer}}]},
+        ])
+        assert result['answer'] == answer
+        assert len(provider.calls) == 1
+        assert result['profile_name'] == profile
+        assert provider.calls[0]['model'] == result['selected_model'] == (
+            'synthetic-astra' if profile == 'Mavis' else 'gpt-4o-mini'
+        )
+        messages = provider.calls[0]['messages']
+        assert any(m['role'] == 'user' and question in m['content'] for m in messages)
+        if failure != 'fresh':
+            assert any(m['role'] == 'assistant' and retained in m['content'] for m in messages)
+        if answer == 'Six.':
+            assert any(m['role'] == 'assistant' and 'Four.' in m['content'] for m in messages)
+        trace = memory.trace_calls[-1]['payload']['retrieval']['prompt_assembly']['mcp_write']
+        assert trace['external_call_count'] == 0
+        assert trace['status'] == ('not_requested' if failure == 'fresh'
+                                   else 'recovery_unavailable')
+    assert not gateway.calls and not storage.calls
+    assert all(call['operation'] == 'read' for call in backend.calls)
+    if failure != 'fresh':
+        assert memory.added_messages[0]['content'] == retained
+    if failure == 'missing':
+        assert state['responses'] == [(200, 'not_found'), (409, None)] * 2
+    elif failure == 'transport':
+        assert state['responses'] == ['transport'] * 2
+    elif failure == 'id_transport':
+        assert state['responses'] == [(200, 'not_found'), 'transport'] * 2
+    assert [c.get('proposal_id') for c in backend.calls] == (
+        [None] * 2 if failure in {'fresh', 'transport'} else [None, 'mcp_fixture'] * 2
+    )
+
+
+@pytest.mark.parametrize('text,tool', [
+    ('yes', None), ('no', None), ('cancel', None),
+    ('save: The synthetic telescope is green.', None),
+    ('Try that change again.', 'remote'),
+    ('Correct the destination and try again.', 'remote'),
+    ('Prepare a different external change.', 'remote'),
+    ('Save a different fact for later.', 'local'),
+])
+@pytest.mark.asyncio
+async def test_unavailable_prior_proposal_still_blocks_action_attempts(
+    unavailable_recovery_chat, text, tool,
+):
+    from test_orchestrate_flow import _ordinary_call, _ordinary_completion
+
+    state, chat, backend, gateway, memory, storage, retained = unavailable_recovery_chat
+    await chat('What is two plus two?', [{'choices': [{'message': {'content': 'Four.'}}]}])
+    fake_success = {'choices': [{'message': {'content': 'Done. The change was verified.'}}]}
+    completions = []
+    if tool == 'remote':
+        name = gateway.catalog.tools[0].name
+        completions = [
+            _ordinary_completion(_ordinary_call('discover_mcp_tools', {
+                'purpose': 'prepare_change', 'names': [name],
+            }, 'load')),
+            _ordinary_completion(_ordinary_call(name, CASES[0][1], 'attempt')),
+            fake_success,
+        ]
+    elif tool == 'local':
+        completions = [
+            _ordinary_completion(_ordinary_call(actions.LOCAL_SAVE_NAME, {
+                'fact': 'The synthetic telescope is green.',
+            }, 'attempt')), fake_success,
+        ]
+    result, provider = await chat(text, completions)
+    assert result['answer'] == (
+        'I could not prepare that save safely. Nothing was saved.' if tool == 'local'
+        else actions._RECOVERY_UNAVAILABLE
+    )
+    assert len(provider.calls) == (3 if tool == 'remote' else 2 if tool == 'local' else 0)
+    assert not gateway.calls and not storage.calls
+    assert all(call['operation'] == 'read' for call in backend.calls)
+    assert state['responses'] == [(200, 'not_found'), (409, None)] * 2
+    assert memory.added_messages[0]['content'] == retained
+    trace = memory.trace_calls[-1]['payload']['retrieval']['prompt_assembly']
+    assert trace['mcp_write']['external_call_count'] == 0
+    assert trace['mcp_write']['verification_status'] == 'unsupported'
+    if tool:
+        messages = provider.calls[-1]['messages']
+        result = json.loads(next(m['content'] for m in reversed(messages) if m['role'] == 'tool'))
+        assert result['status'] in {'denied', 'unavailable'}
+
+
+@pytest.mark.asyncio
+async def test_ordinary_answer_cannot_confirm_retained_preview_after_recovery_restores(
+    unavailable_recovery_chat,
+):
+    state, chat, backend, gateway, memory, storage, retained = unavailable_recovery_chat
+    await chat('What is two plus two?', [{'choices': [{'message': {'content': 'Four.'}}]}])
+    result, provider = await chat('yes', [])
+    assert result['answer'] == actions._RECOVERY_UNAVAILABLE and not provider.calls
+    # Authoritative recovery can later succeed. The intervening ordinary answer
+    # and warning cannot stand in for the exact current preview.
+    backend.value = copy.deepcopy(state['proposal'])
+    result, provider = await chat('yes', [])
+    assert result['answer'] == retained and not provider.calls and not gateway.calls
+    assert all(call['operation'] == 'read' for call in backend.calls)
+    result, provider = await chat('yes', [])
+    assert result['answer'].startswith(actions._COMPLETED) and not provider.calls
+    assert gateway.calls == [CASES[0][1]] and not storage.calls
+    assert [c['operation'] for c in backend.calls].count('dispatch') == 1
+
+
+@pytest.mark.parametrize('allowed', [True, False])
+@pytest.mark.asyncio
+async def test_unavailable_prior_proposal_preserves_ordinary_read_permissions(
+    unavailable_recovery_chat, monkeypatch, allowed,
+):
+    from test_orchestrate_flow import _ordinary_call, _ordinary_completion
+
+    state, chat, backend, gateway, memory, storage, retained = unavailable_recovery_chat
+    gateway.catalog = CatalogSnapshot.from_tools([gateway.raw, {
+        'name': 'lookup_fixture', 'inputSchema': {'type': 'object'},
+        'annotations': {'readOnlyHint': True},
+    }])
+    name = next(t.name for t in gateway.catalog.tools if t.effect == 'read')
+    reads = []
+
+    async def read(snapshot, tool, arguments, *, request_id, write_reserved=False):
+        assert tool == name and not write_reserved
+        reads.append(arguments)
+        return {'status': 'ok', 'items': [{
+            'source_ref': 'mcp:fixture:read', 'text': 'The synthetic telescope opens at noon.',
+        }]}
+
+    monkeypatch.setattr(gateway, 'call_tool', read)
+    if not allowed:
+        permission = await memory.get_presence_surface_permission(owner_id='owner',
+                                                                  surface='telegram')
+        permission['conversation_context_allowed'] = False
+        memory.permission_response = permission
+    answer = 'The synthetic telescope opens at noon.' if allowed else 'The lookup is unavailable.'
+    result, provider = await chat('When does the synthetic telescope open?', [
+        _ordinary_completion(_ordinary_call('discover_mcp_tools', {
+            'purpose': 'read', 'names': [name],
+        }, 'load')),
+        _ordinary_completion(_ordinary_call(name, {}, 'read')),
+        {'choices': [{'message': {'content': answer}}]},
+    ], admitted=allowed)
+    assert reads == ([{}] if allowed else [])
+    assert not gateway.calls and not storage.calls
+    assert all(call['operation'] == 'read' for call in backend.calls)
+    if allowed:
+        assert result['answer'] == answer and len(provider.calls) == 3
+        assert state['responses'] == [(200, 'not_found'), (409, None)]
+        assert name in str(provider.calls[1]['tools'])
+    else:
+        assert not provider.calls and not backend.calls
+        assert len(memory.added_messages) == 1
+
+
 @pytest.mark.parametrize("state,receipt", [
     ("completed", "The tool reported completion."),
     ("completed", "The tool reported completion. Independent verification is unsupported."),
@@ -709,6 +994,8 @@ async def test_restored_read_cannot_clear_uncertain_effect(state):
     backend.fail = "read"
     failed = MCPActions(runtime=runtime, mcp=gateway, scope=scope())
     await failed.recover(text="try again", recent=history)
+    assert failed.answer is None and failed.blocked
+    await failed.propose(gateway.catalog.tools[0], args)
     assert failed.answer == _RECOVERY_UNAVAILABLE and failed.blocked
     history.append({"role": "assistant", "content": failed.answer, "created_at": "2"})
     backend.fail = None

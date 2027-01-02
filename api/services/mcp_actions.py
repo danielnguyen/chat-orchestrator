@@ -321,6 +321,8 @@ class MCPActions:
                 self.answer = _UNKNOWN
                 self.trace["status"] = "prior_outcome_unknown"
                 recovered = await self.request("read", proposal_id=retained_reference)
+                if recovered["status"] == "not_found":
+                    raise ValueError("retained_proposal_unavailable")
                 if (recovered.get("proposal_id") != retained_reference
                         or recovered["dispatch_allowed"]):
                     return
@@ -437,14 +439,13 @@ class MCPActions:
                 await self.execute()
         except Exception:
             self.blocked = True
-            # Reads and confirmation cannot execute the tool. Fail closed for
-            # this turn but retain the preview handle for a later scoped read.
-            # execute() handles reservation/effect uncertainty separately.
+            # Unavailable state blocks writes, not ordinary conversation. Keep
+            # the canonical preview for later recovery; execute() owns effect uncertainty.
             self.trace["status"] = "recovery_unavailable"
             self.answer = (
-                _RECOVERY_UNAVAILABLE if retained_reference is not None
-                or (self.mcp is not None and kind != "other")
-                else None
+                _RECOVERY_UNAVAILABLE if for_write or kind != "other" and (
+                    retained_reference is not None or self.mcp is not None
+                ) else None
             )
 
     async def propose(self, tool, arguments):
@@ -453,7 +454,10 @@ class MCPActions:
             await self.recover(text="", recent=self.recent, for_write=True)
         if self.blocked or self.changed or self.answer is not None:
             if self.answer is None:
-                self.answer = "Write policy or pending state is unavailable. No change was sent."
+                self.answer = (
+                    _RECOVERY_UNAVAILABLE if self.trace["status"] == "recovery_unavailable"
+                    else "Write policy or pending state is unavailable. No change was sent."
+                )
             return {"status": "unavailable", "items": []}
         self.changed = True
         if tool.effect != "write":
