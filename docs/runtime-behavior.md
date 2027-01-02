@@ -1373,6 +1373,22 @@ invalid or conflicting purposes stop discovery. Read intent cannot load write
 schemas or prepare a change, including a local save. Server-loaded pending
 revisions and standalone local saves retain their separate flows.
 
+Query discovery loads up to five matching schemas together. For `prepare_change`,
+it reserves one slot for a relevant annotated write. Common operation words
+(such as add, request and update) still contribute to the full query score, but
+cannot qualify a write on their own when the query contains other terms.
+Subject matches require whole words in the tool name or description; an article
+cannot match inside an unrelated word. Operation-only queries retain their full
+matching behavior. A qualifying write must have the top query score or share a
+described input field, including nested
+fields, with a strongest matching read. Shared input-field counts break ties
+between equally relevant writes and between equally relevant reads, so a write
+can retain a lower-scoring prerequisite. Description length, filler words and
+word order do not affect that field comparison. This is a discovery hint, not a
+verified dependency or a guarantee of model choice.
+Unmatched writes are excluded. Read-purpose ranking, explicit list/load and paging remain
+available. Guidance favors finding a change and its needed lookup in one discovery.
+
 Discovery and preparation retain three ordinary rounds, five calls and four
 inferences. The sole round exception allows the fourth inference, after all
 three ordinary rounds, to prepare one preview with a previously loaded MCP write
@@ -1434,12 +1450,14 @@ from dispatch, which still requires explicit latest-revision confirmation.
 For a declared change without a prepared proposal, a bounded local limitation
 replaces provider prose even after successful reads or early completion. Ordinary
 failed reads without usable source evidence retain their local failure response.
-A bounded provider question can instead nominate one required field from a
-loaded write schema. CO renders a neutral question for that field alongside the
-failure category, discarding the provider's surrounding prose and any proposed
-values. This keeps missing-detail clarification available without preparing a
-proposal, including on budget exhaustion. Ambiguous, optional or unloaded fields
-retain the generic failure response. A question grants no write authority.
+A bounded provider response can nominate one required field from a loaded write
+schema. CO renders a neutral question for that field alongside the failure
+category, discarding surrounding prose and proposed values. When a declared change
+has a loaded write but no usable field clarification, CO asks for the exact item
+name and identifying detail. An internal selection is never offered as the detail
+to supply. This also covers early prose and budget exhaustion without echoing a
+near-match, claiming a match, or inviting confirmation. Safety comes from local
+wording, regardless of provider punctuation. A question grants no write authority.
 This prevents a generic failure from becoming a claimed access denial or
 completed write. Ordinary reads retain normal model synthesis and source
 references. Canonical previews and uncertain-effect responses remain authoritative. No classifier,

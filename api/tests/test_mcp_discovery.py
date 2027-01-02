@@ -357,6 +357,133 @@ async def test_search_no_matches_and_ambiguous_matches_remain_explicit():
     assert len(receipts[1]["loaded"]) == 5
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["movie", "equipment"])
+@pytest.mark.parametrize("purpose", ["prepare_change", "read"])
+@pytest.mark.parametrize(
+    "query_template,has_write,misleading,reverse,leave_description,"
+    "nested,competing,wording", [
+    ("{domain}", True, "vacation", False, "Request annual leave.", False, False, None),
+    ("request {domain}", True, "vacation", False, "Request annual leave.", False, False, None),
+    ("request {domain}", True, "zz_leave", True, "Request annual leave.", False, False, None),
+    ("request {domain}", False, "vacation", False, "Request annual leave.", False, False, None),
+    ("request {domain}", False, "zz_leave", True, "Request annual leave.", False, False, None),
+    ("request {domain}", True, "vacation", False,
+     "Request a day of annual leave by date.", False, False, None),
+    ("request {domain}", True, "zz_leave", True,
+     "Request a day of annual leave by date.", False, False, None),
+    ("request {domain}", False, "vacation", False,
+     "Request a day of annual leave.", False, False, None),
+    ("request {domain}", False, "zz_leave", True,
+     "Request a day of annual leave.", False, False, None),
+    ("{domain}", True, "vacation", False, "Request annual leave.", True, False, None),
+    ("request {domain}", True, "zz_leave", True,
+     "Request a day of annual leave by date.", True, False, None),
+    ("request {domain}", True, "vacation", False,
+     "Request a day of annual leave by date.", False, True, None),
+    ("request {domain}", True, "zz_leave", True,
+     "Request a day of annual leave by date.", False, True, None),
+    ("request {domain}", False, "vacation", False,
+     "Request a day of annual leave by date.", False, True, None),
+    ("request {domain}", False, "zz_leave", True,
+     "Request a day of annual leave by date.", False, True, None),
+    ("add {domain}", True, "vacation", False, "Request annual leave.", False, False, None),
+    ("add {domain}", True, "zz_leave", True, "Request annual leave.", False, False, None),
+    ("{domain} request", True, "vacation", False, "Request leave by date.", False, True, None),
+    ("{domain} request", False, "zz_leave", True, "Request leave by date.", False, True, None),
+    ("request {domain}", True, "vacation", False, "Request annual leave.", True, False, "verified"),
+    ("{domain} request", True, "zz_leave", True,
+     "Request annual leave.", False, False, "no_articles"),
+    ("request a {domain}", True, "vacation", False,
+     "Request leave by date.", False, True, None),
+    ("a {domain} request", False, "zz_leave", True,
+     "Request leave by date.", True, True, None),
+])
+async def test_query_discovery_keeps_change_and_related_lookup_at_cutoff(
+    domain, purpose, query_template, has_write, misleading, reverse, leave_description, nested,
+    competing, wording,
+):
+    operation = query_template != "{domain}"
+    arguments = {"selection": "verified-choice"}
+    write_schema = {"type": "object", "properties": {"selection": {"type": "string"}},
+                    "required": ["selection"]}
+    if nested:
+        arguments = {"payload": arguments}
+        write_schema = {"type": "object", "properties": {"payload": write_schema},
+                        "required": ["payload"]}
+    raw = [
+        *[{"name": f"a_{i}", "description": f"Check {domain} request availability." if operation
+           else f"Read {domain} reviews and statistics.",
+           "annotations": {"readOnlyHint": True},
+           "inputSchema": {"type": "object", "properties": {}}}
+          for i in range(4 if operation else 5)],
+        {"name": "z_find", "description":
+         f"Find a {domain} by title and return a request selection."
+         if operation else f"Find {domain} selection by exact name.",
+         "annotations": {"readOnlyHint": True}, "inputSchema": {
+             "type": "object", "properties": {"query": {"type": "string"}}}},
+        *([{"name": "z_apply", "description": f"Add a {domain} using a selection." if operation
+            else f"Request {domain} selection.",
+         "annotations": {"readOnlyHint": False}, "inputSchema": write_schema}]
+          if has_write else []),
+        {"name": misleading, "description": leave_description,
+         "annotations": {"readOnlyHint": False},
+         "inputSchema": {"type": "object", "properties": {"date": {"type": "string"}}}},
+    ]
+    if competing:
+        raw[0]["description"] = f"Check {domain} request availability by date."
+    if wording == "verified":
+        raw[-2]["description"] = f"Add a {domain} using a verified selection."
+    elif wording == "no_articles":
+        raw[-3]["description"] = f"Find {domain} by title and return request selection."
+    snapshot = CatalogSnapshot.from_tools(raw[::-1] if reverse else raw)
+    model_calls, executed, payloads = [{}], [], []
+
+    async def execute(name, supplied):
+        executed.append((name, supplied))
+        if snapshot.get(name).effect == "write":
+            assert supplied == arguments
+            return {"status": "ok", "proposal_prepared": True, "items": []}
+        return {"status": "ok", "items": [{"source_ref": "synthetic:lookup",
+                                              "text": '{"selection":"verified-choice"}'}]}
+
+    async def infer(history, tools):
+        model_calls.append({})
+        payloads.append(copy.deepcopy(tools))
+        if purpose == "read" or not has_write:
+            assert all(snapshot.get(t["function"]["name"]).effect == "read"
+                       for t in tools if t["function"]["name"] in snapshot.names)
+            return completion()
+        # Scripted choices use only schemas actually offered by ordinary discovery.
+        field = "query" if len(model_calls) == 2 else "selection"
+        chosen = next(t for t in tools if t["function"]["name"] in snapshot.names
+                      and field in (t["function"]["parameters"]["properties"].get(
+                          "payload", {}).get("properties", {}) if nested and field == "selection"
+                          else t["function"]["parameters"]["properties"]))
+        return _ordinary_completion(_ordinary_call(chosen["function"]["name"],
+            {"query": "exact name"} if field == "query" else arguments, field))
+
+    _, trace, _ = await _run_ordinary_reads(
+        completion=_ordinary_completion(_ordinary_call(DISCOVER_MCP_NAME, {
+            "purpose": purpose, "query": query_template.format(domain=domain),
+        }, "discover")),
+        messages=[{"role": "user", "content": f"Please request this {domain}."}],
+        tools=copy.deepcopy([DISCOVER_MCP_TOOL]), execute=execute, infer=infer,
+        request_id="cutoff", model_calls=model_calls, max_rounds=3, max_calls=5,
+        max_inferences=4, input_budget=8000, catalog=snapshot,
+    )
+    offered = {t["function"]["name"] for t in payloads[0]} & snapshot.names
+    assert len(offered) <= 5
+    assert not any(snapshot.get(n).upstream_name == misleading for n in offered)
+    if operation and not has_write:
+        assert any(snapshot.get(n).upstream_name == "z_find" for n in offered)
+    if purpose == "prepare_change" and has_write:
+        assert [snapshot.get(n).upstream_name for n, _ in executed] == ["z_find", "z_apply"]
+        assert trace["round_count"] == trace["call_count"] == len(model_calls) == 3
+    else:
+        assert not executed and len(model_calls) == 2
+
+
 @pytest.mark.parametrize("args", [
     {"purpose": "read", "query": " "},
     {"purpose": "read", "query": "records", "names": ["x"]},

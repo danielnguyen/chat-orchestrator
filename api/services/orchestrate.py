@@ -3638,10 +3638,9 @@ def _ordinary_read_completion(message: Any, read_names=ORDINARY_READ_NAMES) -> b
     )
 
 
-def _mcp_clarification_question(content, tools, catalog):
+def _mcp_clarification_question(content, tools, catalog, *, requested_change=False):
     """Project a requested field, never the provider's unverified surrounding prose."""
-    if (catalog is None or not isinstance(content, str) or len(content) > 400
-            or not re.fullmatch(r"[^?\r\n]{1,399}\?", content.strip())):
+    if catalog is None:
         return None
 
     def fields(schema):
@@ -3656,15 +3655,21 @@ def _mcp_clarification_question(content, tools, catalog):
                 yield re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).replace("_", " ").lower()
 
     mentioned = set()
-    question = content.lower().replace("_", " ")
+    question = (content.lower().replace("_", " ")
+                if isinstance(content, str) and len(content) <= 400 else "")
+    loaded_write = False
     for descriptor in tools:
         tool = catalog.get(descriptor["function"]["name"])
         if tool is not None and tool.effect == "write":
+            loaded_write = True
             for label in fields(json.loads(tool.input_json)):
                 if re.search(r"\b" + re.escape(label) + r"\b", question):
                     mentioned.add(label)
-    if len(mentioned) == 1:
+    if len(mentioned) == 1 and mentioned != {"selection"}:
         return f"Which {mentioned.pop()} should I use?"
+    if requested_change and loaded_write:
+        return ("What is the exact name of the item you want to change, "
+                "and any detail needed to identify it?")
     return None
 
 
@@ -3732,6 +3737,7 @@ async def _run_ordinary_reads(
             message = _completion_message(value)
             clarification = _mcp_clarification_question(
                 message.get("content") if isinstance(message, dict) else None, tools, catalog,
+                requested_change=purpose == "prepare_change",
             )
             value = {"choices": [{"message": {"content":
                      details + (" " + clarification if clarification else "")}}]}
@@ -3867,7 +3873,7 @@ async def _run_ordinary_reads(
                                 if name == DISCOVER_MCP_NAME:
                                     trace["discovery_count"] += 1
                                     names = (
-                                        catalog.search(arguments["query"])
+                                        catalog.search(arguments["query"], purpose=purpose)
                                         if arguments.get("query") else arguments.get("names", [])
                                     )
                                     if not names and arguments.get("query"):
