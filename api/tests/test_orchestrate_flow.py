@@ -7067,6 +7067,65 @@ async def test_orchestrate_applies_spec_shaped_retrieval_policy(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["hi", "def example(): pass"], ids=["chat", "code"])
+@pytest.mark.parametrize(
+    ("requested_profile", "resolved_profile", "expected_model"),
+    [
+        pytest.param(None, "profile-special", "chat_special", id="resolved-default"),
+        pytest.param("profile-special", "profile-ordinary", "chat_ordinary", id="not-resolved"),
+        pytest.param(None, "profile-ordinary", "chat_ordinary", id="ordinary-nonmatch"),
+    ],
+)
+async def test_orchestrate_routes_by_resolved_profile(
+    tmp_path, message, requested_profile, resolved_profile, expected_model,
+):
+    rules = tmp_path / "rules.yaml"
+    models = tmp_path / "models.yaml"
+    rules.write_text(json.dumps({"rules": [
+        {
+            "id": "special-profile",
+            "when": {"profile_name": "profile-special"},
+            "then": {"selected_model": "chat_special", "provider": "cloud", "fallbacks": []},
+        },
+        {
+            "id": "default",
+            "when": {},
+            "then": {"selected_model": "chat_ordinary", "provider": "cloud", "fallbacks": []},
+        },
+    ]}), encoding="utf-8")
+    models.write_text(json.dumps({"models": {
+        model: {"provider": "cloud", "max_context_tokens": 128000}
+        for model in ("chat_special", "chat_ordinary")
+    }}), encoding="utf-8")
+
+    class ProfileMemoryStore(FakeMemoryStore):
+        async def resolve_profile(self, **kwargs):
+            profile = await super().resolve_profile(**kwargs)
+            return {**profile, "profile_name": resolved_profile}
+
+    memory_store = ProfileMemoryStore()
+    litellm = FakeLiteLLM()
+    payload = _base_payload(messages=[{"role": "user", "content": message}])
+    if requested_profile is not None:
+        payload["requested_profile"] = requested_profile
+
+    out = await orchestrate_chat(
+        payload=payload,
+        memory_store=memory_store,
+        litellm=litellm,
+        rules_path=str(rules),
+        model_registry_path=str(models),
+        allow_manual_override=True,
+        request_id="rid-profile-route",
+    )
+
+    assert memory_store.profile_calls[0]["requested_profile"] == requested_profile
+    assert out["profile_name"] == resolved_profile
+    assert out["selected_model"] == expected_model
+    assert [call["model"] for call in litellm.calls] == [expected_model]
+
+
+@pytest.mark.asyncio
 async def test_orchestrate_rejects_cloud_override_when_profile_is_local_only(tmp_path):
     rules = tmp_path / "rules.yaml"
     models = tmp_path / "models.yaml"
